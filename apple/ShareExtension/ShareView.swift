@@ -35,7 +35,9 @@ struct ShareView: View {
         }
         .alert(ShareCopy.failedTitle, isPresented: failed) {
             Button(ShareCopy.tryAgain) { model.send() }
-            Button(ShareCopy.sendLater) { model.sendLater() }
+            if model.canSendLater {
+                Button(ShareCopy.sendLater) { model.sendLater() }
+            }
             Button(ShareCopy.cancel, role: .cancel) {}
         } message: {
             Text(model.failure ?? "")
