@@ -38,7 +38,10 @@ Three rules keep it clean, and they're what make another platform cheap:
    with its own localization (`apple/Shared/Copy/`). Times cross as milliseconds and are formatted
    natively.
 3. **Platform services come in through traits.** Secrets go through `SecretStore`, which the app
-   implements (the Keychain on Apple platforms). The core never calls a platform API.
+   implements (the Keychain on Apple platforms); DNS SRV lookups for XMPP servers can go through
+   `SrvResolver` (`ClientConfig.srv_resolver`; on Apple platforms dnssd, in
+   `Shared/Platform/SrvLookup.swift`), since iOS has no resolv.conf for the core's own resolver.
+   The core never calls a platform API.
 
 ## Accounts and networks
 
@@ -80,27 +83,54 @@ network, and is the only door the app needs.
   group), contact requests and group invitations, one `ConversationSummary` each with `id` the
   address, rebuilt when the engine reports a change and coalesced (~24 ms) like Matrix's. A
   request from someone I asked to be a contact is accepted on its own. Unread counts come from
-  read markers. Pins, their order, notification modes and drafts live on the device
-  (`state.rs`, `state.json` in the account's folder); archive is the engine's.
+  read markers. Pins, their order and marked-unread follow the account to its other devices
+  through a private PEP node (`urn:xenia:pins:0`, whitelist access, one item per conversation;
+  see xenia-xmpp's `marks.rs`), saved first and sent when connected. Notification modes and
+  drafts stay on the device on purpose (`state.rs`, `state.json` in the account's folder): a
+  chat muted on the phone may ring on the Mac, and a draft belongs to where it was typed.
+  Archive is the engine's. Group invitations wait in the engine's database (an invitation's
+  password in the secret store) until accepted or declined, across relaunches; ones that came
+  while away arrive from the archive as invitations, not messages.
+- **Renaming** a group renames it for everyone (its `muc#roomconfig_roomname`) when I own it
+  (XEP-0045 leaves configuration to owners); otherwise it renames my bookmark only. Renaming a
+  chat renames the contact in my roster. `ConversationSummary.renames_only_for_me` says which,
+  so the app can say so beside the name.
 - **Timelines** (`timeline.rs`): local history first, the server's archive (MAM) when it runs
   out. Rows are built and laid out on the core's runtime with the shared rules
   (`timeline/layout.rs`), coalesced (~12 ms). Corrections, retractions, reactions, replies,
   receipts and markers update rows in place; text is XEP-0393 styling (`text::parse_styling`);
   files are `MediaInfo` whose source is a handle naming the message (`xmpp-file:<id>`), never
   the file's address, since an encrypted file's key is in it.
-- **Search** walks the history this device has.
+- **Search** walks the history this device has, every conversation. When the server can search
+  its archive by words (XEP-0431, `urn:xmpp:fulltext:0`; Quark can), it's asked too, but only
+  about one-to-one conversations that aren't encrypted (it can't read encrypted ones and would
+  only learn the words; groups aren't in my archive). Results merge newest first, a message
+  found in both places once, as this device's copy; one only the server has names its archive
+  id (`xmpp-archive:<id>`), and a timeline opened on it pages back to it.
+- **Thumbnails**: XMPP servers don't scale photos (and can't, for encrypted ones), so
+  `load_thumbnail` downloads the photo once and scales it here (`thumbnails.rs`, the `image`
+  crate with JPEG, PNG, GIF and WebP only), bounded before decoding: at most 40 MB, 12000 px a
+  side, 50 MP and 256 MB of decoder memory. Thumbnails come in four sizes (160, 320, 640 and
+  1280 px on the long side) cached beside the download; other photo formats (HEIC) come whole
+  up to 20 MB, as before; anything else isn't decoded at all.
+- **Receipts**: with "Send read receipts" off (`set_send_read_receipts`), neither delivery
+  receipts (XEP-0184) nor read markers (XEP-0333) go out; conversations are still marked read
+  here. The setting is saved in each account's `state.json`, so the extensions follow it too.
 - **Accounts**: `AccountCredentials::Xmpp` signs in, `XmppSignUp` registers on a server
   (in-band, with an optional invitation token), `XmppInviteLink` signs up from a scanned link.
   `parse_onboarding_link` says what a scanned code is; `Messenger::sign_up_with_link`,
   `redeem_contact_link` and `contact_link` act on them. Registration failures are
   `RegistrationClosed`, `UsernameTaken`, `InvalidUsername`, `WeakPassword` and `InviteInvalid`.
 - **Capabilities** are said truthfully per account: push only when the server has a push app
-  server, attachments only with an upload service; no marked-unread, message pins, reports,
-  permalinks or people search.
+  server, attachments only with an upload service; no message pins, reports, permalinks or
+  people search.
 - **The session lock.** Only one process runs an account's XMPP session: two would each
   advance the OMEMO ratchets and archive cursors behind the other's back. Whoever runs it holds
   `session.lock` (an exclusive file lock) in the account's folder. The app takes it when it
-  connects and lets go while paused; an extension waits two seconds at most.
+  connects and lets go while paused; an extension waits two seconds at most. What an extension
+  can't send because the app holds the session (a share, or a reply typed into a notification,
+  which also goes there when the server can't be reached from the extension) goes to the share
+  outbox for the app (see "Sharing").
 
 ### Organizing
 
@@ -168,7 +198,8 @@ Generated into `apple/XeniaCore/Generated`; the Rust doc comments are the refere
   `reorder_accounts`, `check_matrix_server`, `matrix(account)`.
 - Device: `pause`, `resume`, `network_changed`, `set_notification_context` (with the open
   `ConversationRef`), `set_send_read_receipts`, `set_show_membership_changes`,
-  `register_push`, `unregister_push`, `storage_usage`, `clear_media_cache`.
+  `register_push`, `unregister_push`, `storage_usage`, `clear_media_cache`,
+  `send_handed_off` (an extension left something in the outbox).
 - Lists: `list_state()`, `set_list_query(query)`; organizing: `organize_settings`,
   `suggested_categories`, `set_organize_mode`, `add_category`, `update_category`,
   `remove_category`, `reorder_categories`, `set_organize_settings`, `set_account_category`.
@@ -286,8 +317,23 @@ server has everything, or once the outbox holds what's left.
 
 XMPP accounts are in the sheet too: their conversations come from the engine's database, and
 sending takes the account's session lock and connects for as long as the share takes. Files
-upload from disk as they're read (encrypted with AES-GCM when the conversation is), so XMPP
-shares never go to the outbox.
+upload from disk as they're read (encrypted with AES-GCM when the conversation is). When the
+app holds the session (it's running), the share goes to the outbox instead (`HandedOff`), and
+so does a reply typed into a notification (`PushDecoder::send_reply` returns once it's there).
+Entries are in the protected data folder, 0700 folders and 0600 files; the app sends them
+through the engine, which encrypts them as the conversation is, exactly like anything typed in
+the app. The app sends them:
+
+- when the account connects or comes back;
+- when told: the extension posts the Darwin notification `dev.xenia.outbox` after a share
+  comes back `HandedOff` and after `send_reply` (harmless when nothing was handed over), and
+  the app observes it (`CFNotificationCenterGetDarwinNotifyCenter`) and calls
+  `Messenger::send_handed_off()`;
+- and otherwise within ten seconds: while connected, each XMPP account looks at the outbox
+  folder's modification time every ten seconds (and tries again a minute later what couldn't
+  be sent).
+
+A group message waits briefly for the group to be joined again after a connect.
 
 ## Storage and secrets
 
@@ -353,7 +399,13 @@ builds use thin LTO.
   `QUARK_BIN`): two XMPP accounts on one Messenger and their lists, OMEMO chats and timeline
   rows through corrections, reactions, replies and retractions, sign-up openly and by
   invitation, contact codes, undecided devices, push app server registration with a stand-in
-  gateway, and the extension fetching while the app holds the session or doesn't.
+  gateway, the extension fetching while the app holds the session or doesn't, shares and
+  replies the extension hands to a running app (sent encrypted, the outbox emptied), the
+  receipts setting reaching the extensions, group invitations across a relaunch, renaming as
+  owner and as member, pins, their order and marked-unread across two devices, thumbnails,
+  the server's full-text search merged with this device's, and removing the avatar. Its unit
+  tests cover thumbnails' limits (a decompression bomb is refused before decoding), the
+  outbox's order, retries and permissions, and the platform SRV records' checks.
 - `cargo test -p xenia-xmpp`: the engine against Quark (see its README).
 - `node --test` in `services/push-gateway`: payloads, APNs environments, provider tokens,
   which failures drop a pusher, and the XMPP relay's signatures and account labels.
