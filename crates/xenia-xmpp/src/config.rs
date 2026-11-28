@@ -194,4 +194,10 @@ impl AccountConfig {
     pub fn room_password_key(&self, room: &BareJid) -> String {
         format!("xenia.xmpp.{}.room.{}.password", self.jid, room)
     }
+
+    /// The secret store key holding the password an invitation to a room came with, until the
+    /// invitation is answered.
+    pub fn invite_password_key(&self, room: &BareJid) -> String {
+        format!("xenia.xmpp.{}.invite.{}.password", self.jid, room)
+    }
 }

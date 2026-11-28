@@ -41,7 +41,7 @@ const NODE_BOOKMARKS: &str = "urn:xmpp:bookmarks:1";
 
 /// Publish options for private data: only we can read it, every item is kept, and nothing is
 /// pushed to us on login (XEP-0402 §3.1, XEP-0223).
-const PRIVATE_NODE: &[(&str, &str)] = &[
+pub(crate) const PRIVATE_NODE: &[(&str, &str)] = &[
     ("pubsub#persist_items", "true"),
     ("pubsub#max_items", "max"),
     ("pubsub#send_last_published_item", "never"),
@@ -202,6 +202,21 @@ async fn save_avatar(inner: &Inner, jid: &BareJid, hash: &str, mime: Option<Stri
     Ok(())
 }
 
+/// Someone (or we) removed their avatar: it goes from the database and its file from disk.
+async fn forget_avatar(inner: &Inner, jid: &BareJid) {
+    let key = jid.to_string();
+    match inner.store.call(move |c| store::avatar_remove(c, &key)).await {
+        Ok(Some(hash)) => {
+            if let Some(path) = avatar_path(inner, &hash) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+        Ok(None) => {}
+        Err(error) => tracing::debug!(%error, "couldn't forget an avatar"),
+    }
+    inner.emit(XmppEvent::AvatarChanged { jid: jid.clone() });
+}
+
 async fn known_avatar(inner: &Inner, jid: &BareJid) -> Option<String> {
     let key = jid.to_string();
     inner.store.call(move |c| store::avatar_get(c, &key)).await.ok().flatten().map(|(hash, _)| hash)
@@ -298,12 +313,8 @@ pub(crate) async fn handle_event(inner: &Arc<Inner>, message: &Message) {
                         }
                     });
                 }
-                None => {
-                    // Empty metadata: they removed their avatar.
-                    let key = from.to_string();
-                    let _ = inner.store.call(move |c| store::set_profile(c, &key, None, Some(None))).await;
-                    inner.emit(XmppEvent::AvatarChanged { jid: from });
-                }
+                // Empty metadata: they removed their avatar.
+                None => forget_avatar(inner, &from).await,
             }
         }
         node if node == ns::NICK => {
@@ -319,6 +330,9 @@ pub(crate) async fn handle_event(inner: &Arc<Inner>, message: &Message) {
             {
                 set_nickname(inner, &from, Some(name)).await;
             }
+        }
+        crate::marks::NODE_MARKS if own => {
+            crate::marks::on_event(inner, published, retracted.into_iter().map(|id| id.0).collect()).await;
         }
         crate::omemo::DEVICE_LIST_NODE => {
             let items = published.into_iter().filter_map(|i| Some((i.id.map(|id| id.0), i.payload?))).collect();
@@ -397,6 +411,24 @@ impl XmppAccount {
         publish(&self.inner, ns::AVATAR_METADATA, Some(&hash), AvatarMetadata { infos: vec![info] }.into(), &[])
             .await?;
         save_avatar(&self.inner, self.jid(), &hash, Some(mime.to_owned()), bytes).await
+    }
+
+    /// Removes our avatar: empty metadata (XEP-0084 §4.5), which contacts take as no avatar,
+    /// and the photo out of our vCard (XEP-0153) for clients that read it there. The rest of
+    /// the vCard is saved back as it was.
+    pub async fn remove_avatar(&self) -> Result<()> {
+        publish(&self.inner, ns::AVATAR_METADATA, None, AvatarMetadata { infos: Vec::new() }.into(), &[]).await?;
+        match self.inner.link.iq_get(None, VCardQuery).await {
+            Ok(Some(mut card)) if card.is("vCard", ns::VCARD) => {
+                if card.remove_child("PHOTO", ns::VCARD).is_some() {
+                    self.inner.link.iq_set(None, card).await?;
+                }
+            }
+            Ok(_) | Err(XmppError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        forget_avatar(&self.inner, self.jid()).await;
+        Ok(())
     }
 
     /// Publishes our nickname (XEP-0172), which contacts show when they haven't named us.

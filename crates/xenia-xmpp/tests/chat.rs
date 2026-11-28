@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Client, TestServer};
-use xenia_xmpp::{BareJid, ChatState, SendOptions, SendState, XmppEvent};
+use xenia_xmpp::{ArchiveSearch, BareJid, ChatState, SendOptions, SendState, XmppEvent};
 
 async fn pair(server: &TestServer) -> (Client, Client) {
     server.create_user("alice").await;
@@ -201,4 +201,67 @@ async fn pausing_and_resuming_keeps_the_session() {
     alice.account.ping().await.expect("still online");
     bob.account.send_message(&alice.jid(), "after the switch", SendOptions::default()).await.expect("sends");
     alice.wait_for_body(&bob.jid(), "after the switch").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receipts_and_markers_stay_home_when_turned_off() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    alice.account.set_send_receipts(false);
+    let quiet = bob.account.send_message(&alice.jid(), "one", SendOptions::default()).await.expect("sends");
+    alice.wait_for_body(&bob.jid(), "one").await;
+    alice.account.mark_read(&bob.jid()).await.expect("reads");
+    let conversation = alice.account.conversation(&bob.jid()).await.expect("ok").expect("exists");
+    assert_eq!(conversation.unread_count, 0, "read here all the same");
+
+    // Turned on again, the next message is confirmed: anything for the first would have come
+    // before it.
+    alice.account.set_send_receipts(true);
+    let loud = bob.account.send_message(&alice.jid(), "two", SendOptions::default()).await.expect("sends");
+    alice.wait_for_body(&bob.jid(), "two").await;
+    bob.wait_for_update("delivery receipt", loud.id, |m| m.delivered).await;
+    let first = bob.account.message(quiet.id).await.expect("ok").expect("stored");
+    assert!(!first.delivered && !first.displayed, "{first:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_archive_is_searched_by_words_on_the_server() {
+    let server = quark_or_skip!();
+    let (alice, mut bob) = pair(&server).await;
+    assert!(alice.account.can_search_archive(), "Quark advertises urn:xmpp:fulltext:0");
+    alice.account.set_encryption(&bob.jid(), false).await.expect("in the clear");
+    alice.account.send_message(&bob.jid(), "pizza tonight?", SendOptions::default()).await.expect("sends");
+    bob.wait_for_body(&alice.jid(), "pizza tonight?").await;
+    bob.account.set_encryption(&alice.jid(), false).await.expect("in the clear");
+    bob.account.send_message(&alice.jid(), "sushi instead", SendOptions::default()).await.expect("sends");
+    bob.account.set_encryption(&alice.jid(), true).await.expect("encrypted again");
+    bob.account.send_message(&alice.jid(), "pizza is secret", SendOptions::default()).await.expect("sends");
+    bob.wait_for_message("the encrypted copy", &alice.jid(), |m| m.body.as_deref() == Some("pizza is secret")).await;
+
+    let found = bob
+        .account
+        .search_archive(ArchiveSearch { words: "pizza", max: 50, ..ArchiveSearch::default() })
+        .await
+        .expect("searches");
+    let bodies: Vec<&str> = found.hits.iter().map(|h| h.body.as_str()).collect();
+    assert_eq!(bodies, ["pizza tonight?"], "only what the server can read: {found:?}");
+    let hit = &found.hits[0];
+    assert_eq!(hit.conversation, alice.jid());
+    assert!(!hit.outgoing && !hit.archive_id.is_empty());
+    let stored = bob.account.messages(&alice.jid(), None, 50).await.expect("page").messages;
+    assert!(stored.iter().any(|m| m.stanza_id.as_deref() == Some(hit.archive_id.as_str())), "the same id");
+
+    let elsewhere = server.jid("carol");
+    let none = bob
+        .account
+        .search_archive(ArchiveSearch { words: "pizza", with: Some(&elsewhere), max: 50, ..ArchiveSearch::default() })
+        .await
+        .expect("searches");
+    assert!(none.hits.is_empty());
+    let sushi = bob
+        .account
+        .search_archive(ArchiveSearch { words: "sushi", with: Some(&alice.jid()), max: 50, ..ArchiveSearch::default() })
+        .await
+        .expect("searches");
+    assert!(sushi.hits.len() == 1 && sushi.hits[0].outgoing);
 }

@@ -138,9 +138,10 @@ pub(crate) async fn handle_message(inner: &Arc<Inner>, mut message: Message) {
         crate::pep::handle_event(inner, &message).await;
         return;
     }
-    if crate::muc::handle_invite(inner, &mut message).await {
+    if crate::muc::handle_invite(inner, &mut message, crate::muc::InviteOrigin::Live).await {
         return;
     }
+    crate::muc::handle_config_change(inner, &message);
     let mut effects = Effects::default();
     process(inner, message, None, Origin::Live, &mut effects).await;
     emit_effects(inner, effects).await;
@@ -653,7 +654,12 @@ pub(crate) async fn process(
         Ok(Stored::New(id)) => {
             effects.add(&conversation, id);
             let wants_receipt = has_payload(&message.payloads, "request", ns::RECEIPTS);
-            if wants_receipt && origin == Origin::Live && kind == ConversationKind::Chat && !cx.author.outgoing {
+            if wants_receipt
+                && origin == Origin::Live
+                && kind == ConversationKind::Chat
+                && !cx.author.outgoing
+                && inner.sends_receipts()
+            {
                 send_receipt(inner, &cx, &message).await;
             }
         }
@@ -946,6 +952,16 @@ impl XmppAccount {
 
     pub async fn message(&self, id: MessageId) -> Result<Option<Record>> {
         self.inner.store.call(move |c| store::message(c, id)).await
+    }
+
+    /// A conversation's message by its id in the archive (its stanza-id), if it's stored here.
+    pub async fn message_by_archive_id(
+        &self,
+        conversation: &(impl ConversationJid + ?Sized),
+        archive_id: &str,
+    ) -> Result<Option<Record>> {
+        let (key, id) = (conversation.conversation_jid().to_string(), archive_id.to_owned());
+        self.inner.store.call(move |c| store::message_by_stanza_id(c, &key, &id)).await
     }
 
     pub async fn set_archived(&self, conversation: &(impl ConversationJid + ?Sized), archived: bool) -> Result<()> {
@@ -1272,7 +1288,9 @@ impl XmppAccount {
 
     /// Marks a conversation read here and tells the sender (and my other devices) with a chat
     /// marker (XEP-0333). In private rooms the marker goes to the room, so people see who read
-    /// what; in bigger or public rooms only my other devices learn it from the archive.
+    /// what; in bigger or public rooms only my other devices learn it from the archive. With
+    /// receipts off (`set_send_receipts`) no marker goes out: it's read here only. Reading also
+    /// clears a conversation's marked-unread.
     pub async fn mark_read(&self, conversation: &(impl ConversationJid + ?Sized)) -> Result<()> {
         let (conversation, kind) = self.resolve_conversation(&conversation.conversation_jid()).await?;
         let key = conversation.to_string();
@@ -1289,8 +1307,17 @@ impl XmppAccount {
             })
             .await?;
         self.inner.emit(XmppEvent::ConversationsChanged);
+        let key = conversation.to_string();
+        if let Ok(Some(row)) = self.inner.store.call(move |c| store::mark(c, &key)).await
+            && row.mark.marked_unread
+        {
+            let read = crate::models::ConversationMark { marked_unread: false, ..row.mark };
+            if let Err(error) = self.set_conversation_mark(read).await {
+                tracing::info!(%error, "couldn't clear a conversation's marked-unread");
+            }
+        }
         let Some((_, ref_id, _)) = latest else { return Ok(()) };
-        if !self.markers_wanted(&conversation, kind) {
+        if !self.inner.sends_receipts() || !self.markers_wanted(&conversation, kind) {
             return Ok(());
         }
         let mut message = self.base_message(&conversation, kind);

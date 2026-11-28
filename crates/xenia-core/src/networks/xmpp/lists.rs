@@ -182,6 +182,7 @@ impl Lists {
             XmppEvent::ConversationsChanged
             | XmppEvent::RosterChanged
             | XmppEvent::BookmarksChanged
+            | XmppEvent::MarksChanged
             | XmppEvent::AvatarChanged { .. }
             | XmppEvent::OccupantsChanged { .. }
             | XmppEvent::RoomLeft { .. }

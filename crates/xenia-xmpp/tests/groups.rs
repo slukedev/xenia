@@ -144,6 +144,75 @@ async fn invitations_reach_the_invitee() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn invitations_wait_across_a_restart_until_answered() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    let first = room("first");
+    let second = room("second");
+    alice.account.create_room(&first, "alice", RoomOptions::default()).await.expect("creates");
+    alice.account.invite_to_room(&first, &bob.jid(), Some("come"), true).await.expect("invites");
+    bob.wait_for("invite", |e| matches!(e, XmppEvent::RoomInvite { room, .. } if *room == first).then_some(())).await;
+    bob.account.disconnect().await;
+    drop(bob);
+    // The second comes while bob is away: it reaches him through his archive.
+    alice.account.create_room(&second, "alice", RoomOptions::default()).await.expect("creates");
+    alice.account.invite_to_room(&second, &server.jid("bob"), Some("come"), true).await.expect("invites");
+
+    // The same device after a restart has both, with who sent them, and no messages for them.
+    let bob = server.connect("bob").await;
+    assert!(bob.account.conversation(&second).await.expect("ok").is_none(), "an invitation, not a chat");
+    let waiting = bob.account.room_invitations().await.expect("invitations");
+    let rooms: Vec<&BareJid> = waiting.iter().map(|i| &i.room).collect();
+    assert_eq!(waiting.len(), 2, "{waiting:?}");
+    assert!(rooms.contains(&&first) && rooms.contains(&&second));
+    assert!(waiting.iter().all(|i| i.from == alice.jid() && i.reason.as_deref() == Some("come")));
+
+    assert!(bob.account.decline_room_invitation(&first).await.expect("declines"));
+    bob.account.accept_room_invitation(&second, "bob").await.expect("accepts");
+    assert!(bob.account.room_invitations().await.expect("invitations").is_empty());
+    assert!(bob.account.conversation(&second).await.expect("ok").is_some_and(|c| c.joined));
+    let declined = bob.account.conversation(&first).await.expect("ok");
+    assert!(declined.as_ref().is_none_or(|c| !c.joined), "declined: never joined: {declined:?}");
+
+    // Answered stays answered: the archive's copies don't bring them back.
+    bob.account.disconnect().await;
+    drop(bob);
+    let bob = server.connect("bob").await;
+    assert!(bob.account.room_invitations().await.expect("invitations").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn owners_rename_a_room_for_everyone() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    let team = room("renamed");
+    let options = RoomOptions { name: Some("Old".into()), members_only: false, ..RoomOptions::default() };
+    alice.account.create_room(&team, "alice", options).await.expect("creates");
+    bob.account.join_room(&team, "bob", None).await.expect("joins");
+    assert!(alice.account.is_room_owner(&team));
+    assert!(!bob.account.is_room_owner(&team));
+    assert!(bob.account.rename_room(&team, "Mine").await.is_err(), "only owners configure a room");
+
+    alice.account.rename_room(&team, "New").await.expect("renames");
+    assert_eq!(alice.account.conversation(&team).await.expect("ok").and_then(|c| c.name).as_deref(), Some("New"));
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    loop {
+        let name = bob.account.conversation(&team).await.expect("ok").and_then(|c| c.name);
+        if name.as_deref() == Some("New") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "bob never saw the new name: {name:?}");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), bob.events.recv()).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn bookmarks_survive_a_restart_and_autojoin() {
     let server = quark_or_skip!();
     server.create_user("alice").await;

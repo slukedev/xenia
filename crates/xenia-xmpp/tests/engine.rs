@@ -8,8 +8,8 @@ use std::{io, sync::Arc, time::Duration};
 use common::{Client, TestServer};
 use futures_util::future::BoxFuture;
 use xenia_xmpp::{
-    BareJid, Bookmark, ConversationKind, EncryptionState, Jid, RoomOptions, SendOptions, SendState, SrvRecord,
-    SrvResolver, XmppEvent,
+    BareJid, Bookmark, ConversationKind, ConversationMark, EncryptionState, Jid, RoomOptions, SendOptions, SendState,
+    SrvRecord, SrvResolver, XmppEvent,
 };
 
 fn room(name: &str) -> BareJid {
@@ -229,4 +229,69 @@ async fn a_session_another_process_took_over_starts_afresh_on_resume() {
     assert!(sessions <= 1, "reconnected {sessions} more times");
     assert!(app.account.connection_state().is_connected());
     app.account.ping().await.expect("the fresh session works");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn marks_follow_the_account_to_its_other_devices() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    let phone = server.connect_device("alice", "alice-phone").await;
+    let mut laptop = server.connect_device("alice", "alice-laptop").await;
+    let bob = Jid::new(&format!("bob@{}", common::DOMAIN)).expect("jid");
+    let team = Jid::new(&format!("team@rooms.{}", common::DOMAIN)).expect("jid");
+    let pinned =
+        ConversationMark { conversation: bob.clone(), pinned: true, pin_order: Some(0.5), marked_unread: false };
+    phone.account.set_conversation_mark(pinned.clone()).await.expect("pins");
+    laptop.wait_for("the pin", |e| matches!(e, XmppEvent::MarksChanged).then_some(())).await;
+    assert_eq!(laptop.account.conversation_marks().await.expect("marks"), vec![pinned.clone()]);
+
+    // Changed while the laptop is away: it catches up when it connects.
+    let laptop_dir = server.dir.path().join("clients").join("alice-laptop");
+    laptop.account.disconnect().await;
+    drop(laptop);
+    let unread = ConversationMark { conversation: team.clone(), pinned: false, pin_order: None, marked_unread: true };
+    phone.account.set_conversation_mark(unread.clone()).await.expect("marks unread");
+    let unpinned = ConversationMark { pinned: false, pin_order: None, ..pinned };
+    phone.account.set_conversation_mark(unpinned).await.expect("unpins");
+    let mut laptop = server.connect_in("alice", &laptop_dir).await;
+    laptop.wait_for("marks synced", |e| matches!(e, XmppEvent::MarksChanged).then_some(())).await;
+    assert_eq!(laptop.account.conversation_marks().await.expect("marks"), vec![unread]);
+
+    // Changed on the laptop while offline: sent after its next connect.
+    laptop.account.disconnect().await;
+    let read = ConversationMark { conversation: team, pinned: true, pin_order: None, marked_unread: false };
+    laptop.account.set_conversation_mark(read.clone()).await.expect("saved offline");
+    drop(laptop);
+    let mut laptop = server.connect_in("alice", &laptop_dir).await;
+    laptop.wait_for("marks synced", |e| matches!(e, XmppEvent::MarksChanged).then_some(())).await;
+    assert_eq!(laptop.account.conversation_marks().await.expect("marks"), vec![read.clone()]);
+    let mut tablet = server.connect_device("alice", "alice-tablet").await;
+    tablet.wait_for("marks synced", |e| matches!(e, XmppEvent::MarksChanged).then_some(())).await;
+    assert_eq!(tablet.account.conversation_marks().await.expect("marks"), vec![read]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_the_avatar_reaches_contacts() {
+    let server = quark_or_skip!();
+    let (alice, mut bob) = pair(&server).await;
+    alice.account.set_avatar(b"a small picture", "image/png").await.expect("sets");
+    let alice_jid = alice.jid();
+    bob.wait_for("the avatar", |e| matches!(e, XmppEvent::AvatarChanged { jid } if *jid == alice_jid).then_some(()))
+        .await;
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    while bob.account.avatar(&alice_jid).await.expect("reads").is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "bob never got the avatar");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), bob.events.recv()).await;
+    }
+
+    alice.account.remove_avatar().await.expect("removes");
+    assert!(alice.account.avatar(&alice_jid).await.expect("reads").is_none());
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    while bob.account.avatar(&alice_jid).await.expect("reads").is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "bob still shows the avatar");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), bob.events.recv()).await;
+    }
+    let contact = bob.account.contact(&alice_jid).await.expect("roster").expect("contact");
+    assert_eq!(contact.avatar_hash, None);
+    drop(alice);
 }

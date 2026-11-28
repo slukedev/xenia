@@ -1,10 +1,10 @@
 //! Everything in the database besides messages: settings, roster, requests, blocklist,
-//! bookmarks, archive cursors, avatars and the outbox.
+//! bookmarks, group invitations, conversation marks, archive cursors, avatars and the outbox.
 
-use jid::BareJid;
+use jid::{BareJid, Jid};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::models::{Bookmark, Subscription, SubscriptionRequest};
+use crate::models::{Bookmark, ConversationMark, RoomInvitation, Subscription, SubscriptionRequest};
 
 /// The most devices remembered for one account's OMEMO device list.
 pub(crate) const MAX_DEVICES_PER_ACCOUNT: usize = 64;
@@ -259,6 +259,18 @@ pub(crate) fn avatar_set(c: &Connection, jid: &str, hash: &str, mime: Option<&st
     Ok(())
 }
 
+/// Forgets someone's avatar (they removed it). Returns the hash it had, whose file can go.
+pub(crate) fn avatar_remove(c: &Connection, jid: &str) -> rusqlite::Result<Option<String>> {
+    let hash: Option<String> =
+        c.query_row("SELECT hash FROM avatars WHERE jid = ?1", [jid], |r| r.get(0)).optional()?;
+    c.execute("DELETE FROM avatars WHERE jid = ?1", [jid])?;
+    c.execute("UPDATE roster SET avatar_hash = NULL WHERE jid = ?1", [jid])?;
+    // Another account may show the same picture.
+    Ok(hash.filter(|h| {
+        c.query_row("SELECT NOT EXISTS(SELECT 1 FROM avatars WHERE hash = ?1)", [h], |r| r.get(0)).unwrap_or(false)
+    }))
+}
+
 pub(crate) fn avatar_get(c: &Connection, jid: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
     c.query_row("SELECT hash, mime FROM avatars WHERE jid = ?1", [jid], |r| Ok((r.get(0)?, r.get(1)?))).optional()
 }
@@ -331,12 +343,148 @@ pub(crate) fn set_caps_features(c: &Connection, ver: &str, features: &[String]) 
 /// Every room this account has a conversation with, for cleaning up their stored passwords.
 pub(crate) fn room_jids(c: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut rooms: Vec<String> = c
-        .prepare("SELECT jid FROM conversations WHERE kind = 'group' UNION SELECT jid FROM bookmarks")?
+        .prepare(
+            "SELECT jid FROM conversations WHERE kind = 'group' UNION SELECT jid FROM bookmarks
+             UNION SELECT room FROM room_invites",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     rooms.sort();
     rooms.dedup();
     Ok(rooms)
+}
+
+/// The most group invitations kept: the oldest go first.
+const MAX_ROOM_INVITES: i64 = 200;
+
+/// Keeps an invitation waiting for an answer (a newer one to the same room replaces it).
+/// `archive_id` is its id in my archive: the same invitation again (the archive's copy of one
+/// that came live, or one already answered) changes nothing. Returns whether it's kept.
+pub(crate) fn room_invite_upsert(
+    c: &Connection,
+    invite: &RoomInvitation,
+    archive_id: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let known: Option<Option<String>> = c
+        .query_row("SELECT archive_id FROM room_invites WHERE room = ?1", [invite.room.as_str()], |r| r.get(0))
+        .optional()?;
+    if archive_id.is_some() && known.flatten().as_deref() == archive_id {
+        return Ok(false);
+    }
+    c.execute(
+        "INSERT INTO room_invites (room, inviter, reason, received_ms, archive_id, answered)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0)
+         ON CONFLICT(room) DO UPDATE SET inviter = excluded.inviter, reason = excluded.reason,
+            received_ms = excluded.received_ms, archive_id = excluded.archive_id, answered = 0",
+        params![invite.room.as_str(), invite.from.as_str(), invite.reason, invite.received_ms, archive_id],
+    )?;
+    c.execute(
+        "DELETE FROM room_invites WHERE room NOT IN
+            (SELECT room FROM room_invites ORDER BY received_ms DESC, room LIMIT ?1)",
+        [MAX_ROOM_INVITES],
+    )?;
+    Ok(true)
+}
+
+/// An invitation was answered (or the room joined another way). Returns whether one waited.
+pub(crate) fn room_invite_answer(c: &Connection, room: &str) -> rusqlite::Result<bool> {
+    Ok(c.execute("UPDATE room_invites SET answered = 1 WHERE room = ?1 AND answered = 0", [room])? > 0)
+}
+
+/// The invitations waiting for an answer, newest first.
+pub(crate) fn room_invites(c: &Connection) -> rusqlite::Result<Vec<RoomInvitation>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT room, inviter, reason, received_ms FROM room_invites WHERE answered = 0
+         ORDER BY received_ms DESC, room",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (room, from, reason, received_ms) = row?;
+        if let (Ok(room), Ok(from)) = (BareJid::new(&room), BareJid::new(&from)) {
+            out.push(RoomInvitation { room, from, reason, received_ms });
+        }
+    }
+    Ok(out)
+}
+
+/// A conversation's mark and whether it still has to reach the server.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MarkRow {
+    pub mark: ConversationMark,
+    pub dirty: bool,
+}
+
+fn mark_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<MarkRow>> {
+    let conversation: String = r.get(0)?;
+    let Ok(conversation) = Jid::new(&conversation) else { return Ok(None) };
+    Ok(Some(MarkRow {
+        mark: ConversationMark { conversation, pinned: r.get(1)?, pin_order: r.get(2)?, marked_unread: r.get(3)? },
+        dirty: r.get(4)?,
+    }))
+}
+
+pub(crate) fn marks(c: &Connection) -> rusqlite::Result<Vec<MarkRow>> {
+    let mut stmt =
+        c.prepare_cached("SELECT conversation, pinned, pin_order, unread, dirty FROM marks ORDER BY conversation")?;
+    let rows = stmt.query_map([], mark_from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.extend(row?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn mark(c: &Connection, conversation: &str) -> rusqlite::Result<Option<MarkRow>> {
+    c.query_row(
+        "SELECT conversation, pinned, pin_order, unread, dirty FROM marks WHERE conversation = ?1",
+        [conversation],
+        mark_from_row,
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+/// Saves a mark. Changed here (`dirty`), it waits for the server; from the server, it's settled.
+/// A mark that marks nothing is removed once settled.
+pub(crate) fn mark_set(c: &Connection, mark: &ConversationMark, dirty: bool) -> rusqlite::Result<()> {
+    let key = mark.conversation.to_string();
+    if !dirty && mark.is_empty() {
+        c.execute("DELETE FROM marks WHERE conversation = ?1", [&key])?;
+        return Ok(());
+    }
+    c.execute(
+        "INSERT INTO marks (conversation, pinned, pin_order, unread, dirty) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(conversation) DO UPDATE SET pinned = excluded.pinned, pin_order = excluded.pin_order,
+            unread = excluded.unread, dirty = excluded.dirty",
+        params![key, mark.pinned, mark.pin_order, mark.marked_unread, dirty],
+    )?;
+    Ok(())
+}
+
+/// The server has `mark`: settles it, unless it changed again here meanwhile.
+pub(crate) fn mark_settled(c: &Connection, mark: &ConversationMark) -> rusqlite::Result<()> {
+    let key = mark.conversation.to_string();
+    if let Some(current) = self::mark(c, &key)?
+        && current.mark == *mark
+    {
+        mark_set(c, mark, false)?;
+    }
+    Ok(())
+}
+
+/// Replaces every settled mark with the server's; marks still waiting to be sent stay.
+pub(crate) fn marks_replace(c: &Connection, remote: &[ConversationMark]) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM marks WHERE dirty = 0", [])?;
+    for mark in remote {
+        let waiting = self::mark(c, &mark.conversation.to_string())?.is_some_and(|m| m.dirty);
+        if !waiting {
+            mark_set(c, mark, false)?;
+        }
+    }
+    Ok(())
 }
 
 /// A stanza waiting to be (re)sent until the server confirms it.
@@ -461,6 +609,74 @@ mod tests {
         set_occupant_jid(&c, "room@x", "occ1", "maya@x").expect("ok");
         assert_eq!(occupant_jid(&c, "room@x", "occ1").expect("ok").as_deref(), Some("maya@x"));
         assert_eq!(occupant_jid(&c, "other@x", "occ1").expect("ok"), None);
+    }
+
+    fn invite(room: &str, received_ms: i64) -> RoomInvitation {
+        RoomInvitation {
+            room: BareJid::new(room).expect("room"),
+            from: BareJid::new("maya@x").expect("jid"),
+            reason: Some("join us".into()),
+            received_ms,
+        }
+    }
+
+    #[test]
+    fn invitations_are_kept_until_answered_and_bounded() {
+        let c = db();
+        assert!(room_invite_upsert(&c, &invite("a@rooms.x", 1), Some("sid-a")).expect("ok"));
+        room_invite_upsert(&c, &invite("b@rooms.x", 2), None).expect("ok");
+        assert_eq!(room_invites(&c).expect("ok"), vec![invite("b@rooms.x", 2), invite("a@rooms.x", 1)]);
+        assert!(room_jids(&c).expect("ok").contains(&"a@rooms.x".to_owned()), "its password is cleaned up too");
+        assert!(room_invite_answer(&c, "a@rooms.x").expect("ok"));
+        assert!(!room_invite_answer(&c, "a@rooms.x").expect("ok"));
+        // The archive's copy of the answered invitation doesn't bring it back; a new one does.
+        assert!(!room_invite_upsert(&c, &invite("a@rooms.x", 1), Some("sid-a")).expect("ok"));
+        assert_eq!(room_invites(&c).expect("ok"), vec![invite("b@rooms.x", 2)]);
+        assert!(room_invite_upsert(&c, &invite("a@rooms.x", 3), Some("sid-a2")).expect("ok"));
+        assert_eq!(room_invites(&c).expect("ok").len(), 2);
+        for n in 0..(MAX_ROOM_INVITES + 10) {
+            room_invite_upsert(&c, &invite(&format!("r{n}@rooms.x"), 100 + n), None).expect("ok");
+        }
+        let kept = room_invites(&c).expect("ok");
+        assert_eq!(kept.len() as i64, MAX_ROOM_INVITES);
+        assert_eq!(kept[0].received_ms, 100 + MAX_ROOM_INVITES + 9, "the newest stay");
+    }
+
+    fn pin(conversation: &str, order: Option<f64>) -> ConversationMark {
+        ConversationMark {
+            conversation: Jid::new(conversation).expect("jid"),
+            pinned: true,
+            pin_order: order,
+            marked_unread: false,
+        }
+    }
+
+    #[test]
+    fn marks_wait_for_the_server_and_the_server_wins_otherwise() {
+        let c = db();
+        mark_set(&c, &pin("a@x", Some(0.5)), true).expect("ok");
+        mark_set(&c, &pin("b@x", None), false).expect("ok");
+        // The server knows only c: b goes, a waits to be sent.
+        marks_replace(&c, &[pin("c@x", Some(0.1)), pin("a@x", Some(0.9))]).expect("ok");
+        let rows = marks(&c).expect("ok");
+        let names: Vec<String> = rows.iter().map(|r| r.mark.conversation.to_string()).collect();
+        assert_eq!(names, ["a@x", "c@x"]);
+        assert_eq!(rows[0].mark.pin_order, Some(0.5), "not overwritten while waiting");
+        assert!(rows[0].dirty);
+
+        // Settling only what was sent: a changed again meanwhile stays waiting.
+        mark_set(&c, &pin("a@x", Some(0.6)), true).expect("ok");
+        mark_settled(&c, &pin("a@x", Some(0.5))).expect("ok");
+        assert!(mark(&c, "a@x").expect("ok").is_some_and(|m| m.dirty));
+        mark_settled(&c, &pin("a@x", Some(0.6))).expect("ok");
+        assert!(mark(&c, "a@x").expect("ok").is_some_and(|m| !m.dirty));
+
+        // Unpinned and settled: gone.
+        let cleared = ConversationMark { pinned: false, pin_order: None, ..pin("a@x", None) };
+        mark_set(&c, &cleared, true).expect("ok");
+        assert!(mark(&c, "a@x").expect("ok").is_some(), "kept until the server has it");
+        mark_settled(&c, &cleared).expect("ok");
+        assert_eq!(mark(&c, "a@x").expect("ok"), None);
     }
 
     #[test]

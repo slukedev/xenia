@@ -122,6 +122,25 @@ const MIGRATIONS: &[&str] = &[
         ver TEXT PRIMARY KEY,
         features TEXT NOT NULL
     );",
+    // 3: group invitations kept until they're answered (then kept `answered` by their archive
+    // id, so the archive's copy doesn't bring one back), and how conversations are marked
+    // (pinned, their order, marked unread) as synced through our private PEP node. `dirty`
+    // rows changed here and haven't reached the server yet.
+    "CREATE TABLE room_invites (
+        room TEXT PRIMARY KEY,
+        inviter TEXT NOT NULL,
+        reason TEXT,
+        received_ms INTEGER NOT NULL,
+        archive_id TEXT,
+        answered INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE marks (
+        conversation TEXT PRIMARY KEY,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        pin_order REAL,
+        unread INTEGER NOT NULL DEFAULT 0,
+        dirty INTEGER NOT NULL DEFAULT 0
+    );",
 ];
 
 /// The newest schema version this build knows.

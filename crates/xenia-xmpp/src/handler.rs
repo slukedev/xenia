@@ -90,6 +90,7 @@ async fn after_connect(inner: &Arc<Inner>, _bound: &FullJid, stream_features: &[
     report(inner, "OMEMO", crate::omemo::publish_own(inner).await);
     report(inner, "own archive", crate::mam::catch_up(inner, None).await);
     report(inner, "bookmarks", crate::pep::fetch_bookmarks(inner).await);
+    report(inner, "conversation marks", crate::marks::sync(inner).await);
     crate::muc::rejoin_all(inner).await;
     crate::chat::flush_outbox(inner).await;
 }

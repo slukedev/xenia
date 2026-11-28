@@ -26,10 +26,10 @@ use crate::{
     account::{Inner, RoomState},
     error::{Result, XmppError},
     limits::{MAX_NAME_CHARS, MAX_OCCUPANTS, MAX_SUBJECT_CHARS, clean_id, clean_line},
-    models::{Availability, ConversationKind, MessageId, Occupant, XmppEvent},
+    models::{Availability, ConversationKind, MessageId, Occupant, RoomInvitation, XmppEvent},
     payloads::{DirectInvite, Moderate, MucOwner, NS_CONFERENCE, RetractRequest},
     store,
-    util::{new_id, payload},
+    util::{new_id, now_ms, payload},
 };
 
 /// How a new room is set up.
@@ -171,10 +171,36 @@ fn fail_join(inner: &Inner, room: &BareJid, error: XmppError) {
     }
 }
 
+/// The longest invitation password kept.
+const MAX_INVITE_PASSWORD_CHARS: usize = 256;
+
+/// Invitations older than this in the archive aren't shown again on a new device.
+const MAX_ARCHIVED_INVITE_AGE_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+
+/// Where an invitation came from: live, or from my archive (when it came while I was away),
+/// with its id there and when it was sent.
+pub(crate) enum InviteOrigin<'a> {
+    Live,
+    Archive { id: &'a str, sent_ms: i64 },
+}
+
 /// Invitations: direct (XEP-0249) from anyone not blocked, mediated only from the room.
-/// Returns true when the message was one.
-pub(crate) async fn handle_invite(inner: &Arc<Inner>, message: &mut Message) -> bool {
+/// Returns true when the message was one (and isn't a message to store).
+pub(crate) async fn handle_invite(inner: &Arc<Inner>, message: &mut Message, origin: InviteOrigin<'_>) -> bool {
     let Some(from) = message.from.clone() else { return false };
+    let is_invite = message.payloads.iter().any(|p| {
+        p.is("x", NS_CONFERENCE) || (p.is("x", ns::MUC_USER) && p.get_child("invite", ns::MUC_USER).is_some())
+    });
+    if is_invite && from.to_bare() == *inner.me() {
+        // One I sent, as my archive or another device has it.
+        return true;
+    }
+    let (archive_id, received_ms) = match origin {
+        InviteOrigin::Archive { sent_ms, .. } if now_ms() - sent_ms > MAX_ARCHIVED_INVITE_AGE_MS => return is_invite,
+        InviteOrigin::Archive { id, sent_ms } => (clean_id(id), sent_ms),
+        InviteOrigin::Live => (own_archive_id(inner, message), now_ms()),
+    };
+    let seen = Seen { archive_id, received_ms };
     if let Some(direct) = payload::<DirectInvite>(&message.payloads, "x", NS_CONFERENCE) {
         let room = direct.jid.to_bare();
         if room.node().is_none() {
@@ -185,12 +211,8 @@ pub(crate) async fn handle_invite(inner: &Arc<Inner>, message: &mut Message) -> 
         if inner.store.call(move |c| store::is_blocked(c, &jid, &domain)).await.unwrap_or(false) {
             return true;
         }
-        inner.emit(XmppEvent::RoomInvite {
-            room,
-            from: sender,
-            reason: direct.reason.as_deref().and_then(|r| clean_line(r, MAX_SUBJECT_CHARS)),
-            password: direct.password.clone(),
-        });
+        let reason = direct.reason.as_deref().and_then(|r| clean_line(r, MAX_SUBJECT_CHARS));
+        keep_invite(inner, room, sender, reason, direct.password.clone(), seen).await;
         return true;
     }
     if let Some(user) = payload::<MucUser>(&message.payloads, "x", ns::MUC_USER) {
@@ -199,15 +221,108 @@ pub(crate) async fn handle_invite(inner: &Arc<Inner>, message: &mut Message) -> 
             return true;
         }
         let Some(inviter) = invite.from.map(|j| j.to_bare()) else { return true };
-        inner.emit(XmppEvent::RoomInvite {
-            room: from.to_bare(),
-            from: inviter,
-            reason: invite.reason.as_deref().and_then(|r| clean_line(r, MAX_SUBJECT_CHARS)),
-            password: None,
-        });
+        let reason = invite.reason.as_deref().and_then(|r| clean_line(r, MAX_SUBJECT_CHARS));
+        keep_invite(inner, from.to_bare(), inviter, reason, None, seen).await;
         return true;
     }
-    false
+    is_invite
+}
+
+/// The id my archive gave a message that came live.
+fn own_archive_id(inner: &Inner, message: &Message) -> Option<String> {
+    message
+        .payloads
+        .iter()
+        .filter(|p| p.is("stanza-id", ns::SID))
+        .filter_map(|p| xmpp_parsers::stanza_id::StanzaId::try_from(p.clone()).ok())
+        .find(|s| s.by.resource().is_none() && s.by.to_bare() == *inner.me())
+        .and_then(|s| clean_id(&s.id))
+}
+
+/// When and as what an invitation arrived.
+struct Seen {
+    archive_id: Option<String>,
+    received_ms: i64,
+}
+
+/// Keeps an invitation until it's answered, its password in the secret store. One to a room
+/// I'm already in, or have saved, changes nothing, and so does one seen before.
+async fn keep_invite(
+    inner: &Inner,
+    room: BareJid,
+    from: BareJid,
+    reason: Option<String>,
+    password: Option<String>,
+    seen: Seen,
+) {
+    if inner.rt().rooms.get(&room).is_some_and(|r| r.joined) {
+        return;
+    }
+    let key = room.to_string();
+    let saved = inner.store.call(move |c| Ok(store::bookmarks(c)?.iter().any(|b| b.room.as_str() == key))).await;
+    if saved.unwrap_or(false) {
+        return;
+    }
+    let invite = RoomInvitation {
+        room: room.clone(),
+        from: from.clone(),
+        reason: reason.clone(),
+        received_ms: seen.received_ms,
+    };
+    let id = seen.archive_id;
+    match inner.store.call(move |c| store::room_invite_upsert(c, &invite, id.as_deref())).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(%error, "couldn't keep a group invitation");
+            return;
+        }
+    }
+    // A mediated invitation (no password) often arrives beside a direct one that has it: one
+    // without a password keeps what's there.
+    if let Some(password) =
+        password.as_deref().filter(|p| !p.is_empty() && p.chars().count() <= MAX_INVITE_PASSWORD_CHARS)
+        && !inner.config.secrets.save(&inner.config.invite_password_key(&room), password)
+    {
+        tracing::warn!("the secret store refused an invitation's password");
+    }
+    inner.emit(XmppEvent::RoomInvite { room, from, reason, password });
+    inner.emit(XmppEvent::ConversationsChanged);
+}
+
+/// An invitation was answered (or the room joined some other way): forget it.
+async fn forget_invite(inner: &Inner, room: &BareJid) -> bool {
+    inner.config.secrets.delete(&inner.config.invite_password_key(room));
+    let key = room.to_string();
+    inner.store.call(move |c| store::room_invite_answer(c, &key)).await.unwrap_or(false)
+}
+
+/// A room says its configuration changed (status 104): its name may be new.
+pub(crate) fn handle_config_change(inner: &Arc<Inner>, message: &Message) {
+    let Some(from) = &message.from else { return };
+    if from.resource().is_some() || message.type_ != MessageType::Groupchat {
+        return;
+    }
+    let room = from.to_bare();
+    if !inner.rt().rooms.get(&room).is_some_and(|r| r.joined) {
+        return;
+    }
+    let changed = payload::<MucUser>(&message.payloads, "x", ns::MUC_USER)
+        .is_some_and(|u| status_has(&u, Status::ConfigNonPrivacyRelated));
+    if !changed {
+        return;
+    }
+    let inner = inner.clone();
+    tokio::spawn(async move {
+        let Ok(info) = crate::disco::info(&inner, Jid::from(room.clone()), None).await else { return };
+        let name = info.identities.first().and_then(|i| i.name.as_deref()).and_then(|n| clean_line(n, MAX_NAME_CHARS));
+        let key = room.to_string();
+        let saved =
+            inner.store.call(move |c| store::set_conversation_fields(c, &key, Some(name.as_deref()), None, None, None));
+        if saved.await.is_ok() {
+            inner.emit(XmppEvent::ConversationsChanged);
+        }
+    });
 }
 
 fn configured_form(mut form: DataForm, options: &RoomOptions) -> DataForm {
@@ -331,6 +446,7 @@ pub(crate) async fn join(
             state.members = members;
         }
     }
+    forget_invite(inner, room).await;
     inner.emit(XmppEvent::RoomJoined { room: room.clone() });
     inner.emit(XmppEvent::ConversationsChanged);
     if supports_mam {
@@ -454,6 +570,53 @@ impl XmppAccount {
     /// newly created.
     pub async fn create_room(&self, room: &BareJid, nick: &str, options: RoomOptions) -> Result<bool> {
         join(&self.inner, room, nick, None, Some(&options)).await
+    }
+
+    /// The group invitations waiting for an answer, newest first.
+    pub async fn room_invitations(&self) -> Result<Vec<RoomInvitation>> {
+        self.inner.store.call(store::room_invites).await
+    }
+
+    /// Accepts an invitation: joins with `nick` and the password it came with (if any).
+    pub async fn accept_room_invitation(&self, room: &BareJid, nick: &str) -> Result<()> {
+        let password = self.inner.config.secrets.load(&self.inner.config.invite_password_key(room));
+        join(&self.inner, room, nick, password.as_deref(), None).await.map(|_| ())
+    }
+
+    /// Declines an invitation: it's forgotten here. Returns whether there was one.
+    pub async fn decline_room_invitation(&self, room: &BareJid) -> Result<bool> {
+        let had = forget_invite(&self.inner, room).await;
+        self.inner.emit(XmppEvent::ConversationsChanged);
+        Ok(had)
+    }
+
+    /// Whether I own a room I'm in: only owners change its configuration (XEP-0045 §10), its
+    /// name included.
+    pub fn is_room_owner(&self, room: &BareJid) -> bool {
+        let rt = self.inner.rt();
+        rt.rooms.get(room).and_then(|r| r.occupants.get(&r.nick)).is_some_and(|me| me.affiliation == "owner")
+    }
+
+    /// Renames a room for everyone in it, as its owner: only the name in its configuration
+    /// changes (`muc#roomconfig_roomname`). An empty name clears it.
+    pub async fn rename_room(&self, room: &BareJid, name: &str) -> Result<()> {
+        let name = clean_line(name, MAX_NAME_CHARS);
+        let form = DataForm::new(
+            DataFormType::Submit,
+            "http://jabber.org/protocol/muc#roomconfig",
+            vec![xmpp_parsers::data_forms::Field::text_single(
+                "muc#roomconfig_roomname",
+                name.as_deref().unwrap_or_default(),
+            )],
+        );
+        self.inner.link.iq_set(Some(Jid::from(room.clone())), MucOwner { form: Some(form) }).await?;
+        let key = room.to_string();
+        self.inner
+            .store
+            .call(move |c| store::set_conversation_fields(c, &key, Some(name.as_deref()), None, None, None))
+            .await?;
+        self.inner.emit(XmppEvent::ConversationsChanged);
+        Ok(())
     }
 
     /// Leaves a room; the conversation and its history stay.

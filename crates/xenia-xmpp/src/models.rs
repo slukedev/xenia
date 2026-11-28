@@ -423,6 +423,57 @@ pub struct Bookmark {
     pub password: Option<String>,
 }
 
+/// An invitation to a group (XEP-0249 or mediated), kept until it's accepted or declined. A
+/// password that came with it is in the host's [`SecretStore`](crate::SecretStore), never in
+/// the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomInvitation {
+    pub room: BareJid,
+    pub from: BareJid,
+    pub reason: Option<String>,
+    pub received_ms: i64,
+}
+
+/// How a conversation is marked on every device of the account: pinned (with its place among
+/// the pins) and marked unread. Synced through a private PEP node (`urn:xenia:pins:0`) only the
+/// account can read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConversationMark {
+    /// A chat or group (bare), or private messages in a group (the occupant's full address).
+    pub conversation: Jid,
+    pub pinned: bool,
+    /// Where it sits among the pins, from 0 to 1; `None` for pins without a place.
+    pub pin_order: Option<f64>,
+    pub marked_unread: bool,
+}
+
+impl ConversationMark {
+    /// A mark that marks nothing (and is removed from the server).
+    pub fn is_empty(&self) -> bool {
+        !self.pinned && !self.marked_unread
+    }
+}
+
+/// A message the server's archive found by its words (XEP-0431), without storing it here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveHit {
+    /// Its id in the archive, the stanza-id a stored copy has.
+    pub archive_id: String,
+    /// The one-to-one conversation it's in.
+    pub conversation: BareJid,
+    pub outgoing: bool,
+    pub body: String,
+    pub timestamp_ms: i64,
+}
+
+/// One page of an archive search, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveSearchPage {
+    pub hits: Vec<ArchiveHit>,
+    /// Pass back to read the page before this one; `None` at the start of the archive.
+    pub before: Option<String>,
+}
+
 /// Typing notifications (XEP-0085).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatState {
@@ -501,6 +552,9 @@ pub enum XmppEvent {
         password: Option<String>,
     },
     BookmarksChanged,
+    /// Pins, their order or marked-unread changed, here or on another device. Read
+    /// `conversation_marks`.
+    MarksChanged,
     BlocklistChanged,
     AvatarChanged {
         jid: BareJid,

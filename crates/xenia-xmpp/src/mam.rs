@@ -17,8 +17,8 @@ use crate::{
     account::Inner,
     chat::{Effects, Origin, emit_effects, process},
     error::{Result, XmppError},
-    limits::{MAX_MAM_PAGE, MAX_MAM_PAGES},
-    models::{ConversationKind, XmppEvent},
+    limits::{MAX_MAM_PAGE, MAX_MAM_PAGES, clean_body, clean_id},
+    models::{ArchiveHit, ArchiveSearchPage, ConversationKind, XmppEvent},
     payloads::NS_MAM_EXTENDED,
     store,
     util::new_id,
@@ -91,8 +91,15 @@ pub(crate) async fn fetch_page(
             break;
         }
         let delay = forwarded.delay.as_ref().map(|d| d.stamp.0.timestamp_millis());
+        let mut message = forwarded.message;
+        // Invitations that came while I was away are in my own archive: kept as invitations,
+        // never stored as messages.
+        let invite = crate::muc::InviteOrigin::Archive { id: &id, sent_ms: delay.unwrap_or_else(crate::util::now_ms) };
+        if archive.is_none() && crate::muc::handle_invite(inner, &mut message, invite).await {
+            continue;
+        }
         let origin = Origin::Archive { archive: archive.cloned(), id };
-        process(inner, forwarded.message, delay, origin, &mut effects).await;
+        process(inner, message, delay, origin, &mut effects).await;
     }
     let added = effects.added.values().map(Vec::len).sum();
     emit_effects(inner, effects).await;
@@ -144,7 +151,128 @@ pub(crate) async fn catch_up(inner: &Arc<Inner>, archive: Option<&BareJid>) -> R
     Ok(())
 }
 
+/// Full-text search in archives (XEP-0431).
+pub(crate) const NS_FULLTEXT: &str = "urn:xmpp:fulltext:0";
+const FULLTEXT_FIELD: &str = "{urn:xmpp:fulltext:0}fulltext";
+/// The most results one search page asks for.
+const MAX_SEARCH_PAGE: usize = 100;
+
+/// What an archive search asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveSearch<'a> {
+    /// The words, as the person typed them; the server decides how they match.
+    pub words: &'a str,
+    /// Only this one-to-one conversation.
+    pub with: Option<&'a BareJid>,
+    /// Sent at or after this time (milliseconds since 1970).
+    pub after_ms: Option<i64>,
+    /// Sent before this time.
+    pub before_ms: Option<i64>,
+    /// Where the previous page started (`ArchiveSearchPage::before`); `None` for the newest page.
+    pub before: Option<&'a str>,
+    /// How many results at most (at most 100).
+    pub max: usize,
+}
+
+fn xep82(ms: i64) -> Option<String> {
+    chrono::DateTime::from_timestamp_millis(ms).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn search_query(query_id: &str, search: &ArchiveSearch<'_>) -> Query {
+    let mut fields = vec![Field::text_single(FULLTEXT_FIELD, search.words.trim())];
+    if let Some(with) = search.with {
+        fields.push(Field::text_single("with", with.as_str()));
+    }
+    if let Some(start) = search.after_ms.and_then(xep82) {
+        fields.push(Field::text_single("start", &start));
+    }
+    // `end` is inclusive; "before" isn't.
+    if let Some(end) = search.before_ms.map(|ms| ms.saturating_sub(1)).and_then(xep82) {
+        fields.push(Field::text_single("end", &end));
+    }
+    Query {
+        queryid: Some(QueryId(query_id.to_owned())),
+        node: None,
+        form: Some(DataForm::new(DataFormType::Submit, ns::MAM, fields)),
+        set: Some(SetQuery {
+            max: Some(search.max.clamp(1, MAX_SEARCH_PAGE)),
+            after: None,
+            before: Some(search.before.unwrap_or_default().to_owned()),
+            index: None,
+        }),
+        flip_page: false,
+    }
+}
+
+/// A search result as a hit, if it's something to show: a one-to-one message with words the
+/// server could read. Encrypted messages (only their fallback text is readable), corrections,
+/// retractions and group chat messages are left out.
+fn hit_of(me: &BareJid, archive_id: &str, forwarded: &xmpp_parsers::forwarding::Forwarded) -> Option<ArchiveHit> {
+    use xmpp_parsers::message::MessageType;
+    let message = &forwarded.message;
+    if message.type_ == MessageType::Groupchat || message.type_ == MessageType::Error {
+        return None;
+    }
+    let hidden = [
+        ("encrypted", "eu.siacs.conversations.axolotl"),
+        ("replace", ns::MESSAGE_CORRECT),
+        ("retract", crate::payloads::NS_RETRACT),
+        ("x", ns::MUC_USER),
+    ];
+    if message.payloads.iter().any(|p| hidden.iter().any(|&(name, namespace)| p.is(name, namespace))) {
+        return None;
+    }
+    let (_, body) = message.get_best_body_cloned(vec![])?;
+    let body = clean_body(&body)?;
+    let from = message.from.as_ref()?.to_bare();
+    let outgoing = from == *me;
+    let conversation = if outgoing { message.to.as_ref()?.to_bare() } else { from };
+    if conversation == *me || conversation.node().is_none() {
+        return None;
+    }
+    let timestamp_ms = forwarded.delay.as_ref().map(|d| d.stamp.0.timestamp_millis())?;
+    Some(ArchiveHit { archive_id: clean_id(archive_id)?, conversation, outgoing, body, timestamp_ms })
+}
+
 impl XmppAccount {
+    /// Whether our own archive can be searched by words on the server (XEP-0431).
+    pub fn can_search_archive(&self) -> bool {
+        let rt = self.inner.rt();
+        rt.server.supports_mam && rt.server.features.iter().any(|f| f == NS_FULLTEXT)
+    }
+
+    /// Searches our own archive by words on the server, newest first, without storing what it
+    /// finds (a stored result far back would leave a gap in the conversation's history). Only
+    /// one-to-one messages the server can read come back: group chats aren't in our archive,
+    /// and encrypted messages are left out.
+    pub async fn search_archive(&self, search: ArchiveSearch<'_>) -> Result<ArchiveSearchPage> {
+        if !self.can_search_archive() {
+            return Err(XmppError::Unsupported { feature: NS_FULLTEXT.into() });
+        }
+        if search.words.trim().is_empty() {
+            return Ok(ArchiveSearchPage::default());
+        }
+        let query_id = new_id();
+        let mut results = self.inner.link.route_mam(&query_id, None);
+        let answer = self.inner.link.iq_set(None, search_query(&query_id, &search)).await;
+        self.inner.link.unroute_mam(&query_id);
+        let fin =
+            answer?.and_then(|el| Fin::try_from(el).ok()).ok_or_else(|| XmppError::other("invalid archive answer"))?;
+        let me = self.jid().clone();
+        let mut hits = Vec::new();
+        let mut count = 0;
+        while let Ok((id, forwarded)) = results.try_recv() {
+            count += 1;
+            if count > MAX_SEARCH_PAGE {
+                break;
+            }
+            hits.extend(hit_of(&me, &id, &forwarded));
+        }
+        hits.reverse();
+        let before = if fin.complete { None } else { fin.set.first.map(|f| f.item) };
+        Ok(ArchiveSearchPage { hits, before })
+    }
+
     /// Loads one page of older history for a conversation from the server's archive, before
     /// the oldest message stored. Returns how many messages were new.
     pub async fn load_older(&self, conversation: &(impl crate::models::ConversationJid + ?Sized)) -> Result<usize> {
@@ -192,6 +320,70 @@ mod tests {
         let query = element(build_query("q", None, &Position::After("abc".into()), true, 250));
         let form = query.get_child("x", ns::DATA_FORMS).expect("form");
         assert!(form.children().any(|f| f.attr("var") == Some("after-id")));
+    }
+
+    #[test]
+    fn a_search_asks_for_words_and_pages_back() {
+        let bob = BareJid::new("bob@x").expect("jid");
+        let search = ArchiveSearch {
+            words: " pizza ",
+            with: Some(&bob),
+            after_ms: Some(1_000),
+            before_ms: Some(2_000),
+            before: Some("abc"),
+            max: 500,
+        };
+        let query = element(search_query("q", &search));
+        let form = query.get_child("x", ns::DATA_FORMS).expect("form");
+        let value = |var: &str| {
+            form.children()
+                .find(|f| f.attr("var") == Some(var))
+                .and_then(|f| f.get_child("value", ns::DATA_FORMS))
+                .map(|v| v.text())
+        };
+        assert_eq!(value(FULLTEXT_FIELD).as_deref(), Some("pizza"));
+        assert_eq!(value("with").as_deref(), Some("bob@x"));
+        assert_eq!(value("start").as_deref(), Some("1970-01-01T00:00:01.000Z"));
+        assert_eq!(value("end").as_deref(), Some("1970-01-01T00:00:01.999Z"));
+        let set = query.get_child("set", ns::RSM).expect("rsm");
+        assert_eq!(set.get_child("before", ns::RSM).map(|b| b.text()).as_deref(), Some("abc"));
+        assert_eq!(set.get_child("max", ns::RSM).map(|m| m.text()).as_deref(), Some("100"));
+    }
+
+    fn forwarded(xml: &str) -> xmpp_parsers::forwarding::Forwarded {
+        let message: minidom::Element = xml.parse().expect("xml");
+        let stamp: xmpp_parsers::date::DateTime = "2026-01-02T03:04:05Z".parse().expect("date");
+        xmpp_parsers::forwarding::Forwarded {
+            delay: Some(xmpp_parsers::delay::Delay { from: None, stamp, data: None }),
+            message: xmpp_parsers::message::Message::try_from(message).expect("message"),
+        }
+    }
+
+    #[test]
+    fn only_readable_one_to_one_results_are_hits() {
+        let me = BareJid::new("me@x").expect("jid");
+        let sent = forwarded(
+            "<message xmlns='jabber:client' from='me@x/phone' to='bob@x' type='chat'><body>pizza?</body></message>",
+        );
+        let hit = hit_of(&me, "id1", &sent).expect("a hit");
+        assert!(hit.outgoing);
+        assert_eq!(hit.conversation.as_str(), "bob@x");
+        assert_eq!(
+            hit.timestamp_ms,
+            chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z").expect("t").timestamp_millis()
+        );
+        let received =
+            forwarded("<message xmlns='jabber:client' from='bob@x/a' to='me@x'><body>pizza!</body></message>");
+        assert_eq!(hit_of(&me, "id2", &received).map(|h| h.conversation.to_string()).as_deref(), Some("bob@x"));
+        let encrypted = forwarded(
+            "<message xmlns='jabber:client' from='bob@x/a' to='me@x'><body>I sent you an OMEMO encrypted message</body>\
+             <encrypted xmlns='eu.siacs.conversations.axolotl'/></message>",
+        );
+        assert_eq!(hit_of(&me, "id3", &encrypted), None);
+        let group = forwarded(
+            "<message xmlns='jabber:client' from='room@rooms.x/bob' to='me@x' type='groupchat'><body>pizza</body></message>",
+        );
+        assert_eq!(hit_of(&me, "id4", &group), None);
     }
 
     #[test]

@@ -172,6 +172,19 @@ pub(crate) fn set_room_private(c: &Connection, jid: &str, private: bool) -> rusq
     Ok(())
 }
 
+/// A conversation's message with this stanza-id (its id in the archive), if stored.
+pub(crate) fn message_by_stanza_id(
+    c: &Connection,
+    conversation: &str,
+    stanza_id: &str,
+) -> rusqlite::Result<Option<Message>> {
+    let Some(conv) = conversation_id(c, conversation)? else { return Ok(None) };
+    match find_by_stanza_id(c, conv, stanza_id)? {
+        Some(id) => message(c, MessageId(id)),
+        None => Ok(None),
+    }
+}
+
 fn find_by_stanza_id(c: &Connection, conv: i64, stanza_id: &str) -> rusqlite::Result<Option<i64>> {
     c.query_row(
         "SELECT id FROM messages WHERE conversation_id = ?1 AND stanza_id = ?2",

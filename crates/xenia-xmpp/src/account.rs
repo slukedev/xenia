@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use jid::{BareJid, FullJid, ResourcePart};
@@ -67,6 +70,8 @@ pub(crate) struct Inner {
     pub http: reqwest::Client,
     pub omemo: xenia_omemo::Omemo,
     pub resource: String,
+    /// Delivery receipts and read markers go to the people I talk to (on by default).
+    pub send_receipts: AtomicBool,
 }
 
 impl Inner {
@@ -96,6 +101,10 @@ impl Inner {
         if !self.config.secrets.save(&self.config.room_password_key(room), password) {
             tracing::warn!("the secret store refused a room password");
         }
+    }
+
+    pub fn sends_receipts(&self) -> bool {
+        self.send_receipts.load(Ordering::Relaxed)
     }
 }
 
@@ -162,6 +171,7 @@ impl XmppAccount {
             http,
             omemo,
             resource,
+            send_receipts: AtomicBool::new(true),
         });
         tokio::spawn(run_handler(Arc::downgrade(&inner), inbound_rx));
         tokio::spawn(forward_connection_state(Arc::downgrade(&inner), inner.link.watch_state()));
@@ -269,6 +279,16 @@ impl XmppAccount {
         }
     }
 
+    /// Whether the people I talk to learn that I got their messages (XEP-0184 receipts) and read
+    /// them (XEP-0333 markers). Off, conversations are still marked read here.
+    pub fn set_send_receipts(&self, enabled: bool) {
+        self.inner.send_receipts.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn sends_receipts(&self) -> bool {
+        self.inner.sends_receipts()
+    }
+
     /// What the server offers, as discovered on the last connect.
     pub fn server_info(&self) -> ServerInfo {
         self.inner.rt().server.clone()
@@ -302,6 +322,7 @@ impl XmppAccount {
         if let Ok(rooms) = self.inner.store.call(store::room_jids).await {
             for room in rooms.iter().filter_map(|r| BareJid::new(r).ok()) {
                 config.secrets.delete(&config.room_password_key(&room));
+                config.secrets.delete(&config.invite_password_key(&room));
             }
         }
         if let Err(error) = self.inner.omemo.clone().close().await {

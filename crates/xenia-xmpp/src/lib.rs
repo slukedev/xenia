@@ -21,6 +21,7 @@ mod files;
 mod handler;
 pub mod limits;
 mod mam;
+mod marks;
 pub mod models;
 mod muc;
 pub mod omemo;
@@ -44,6 +45,7 @@ pub use config::{
 };
 pub use error::{Result, XmppError};
 pub use jid::{BareJid, FullJid, Jid};
+pub use mam::ArchiveSearch;
 pub use models::*;
 pub use muc::RoomOptions;
 pub use push::{ApnsRegistration, PushNode};

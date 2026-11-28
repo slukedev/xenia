@@ -27,13 +27,28 @@ let page = account.messages(&bob, None, 50).await?;
   and `set_active()` for the app's lifecycle and network monitor. Fatal failures (wrong
   password, bad certificate) stop retrying until a new password or a network change.
 - **Contacts.** Roster with versioning, presence, subscription requests, blocking, nicknames
-  (PEP and vCard4), avatars (PEP, vCard photo fallback), service discovery with entity caps,
+  (PEP and vCard4), avatars (PEP, vCard photo fallback; `remove_avatar` publishes empty
+  metadata and takes the photo out of the vCard, keeping the rest), service discovery with
+  entity caps,
   and `peer_features()`: what a contact's online devices support (reactions, receipts,
   markers, corrections, retractions, replies, OMEMO), asked lazily and cached by caps hash once
   the answer verifies.
 - **Chats.** Carbons, archive catch-up after every connect and older pages on demand, stanza-id
   deduplication, receipts, read markers, typing, corrections, retractions, reactions, replies
-  with fallbacks.
+  with fallbacks. `set_send_receipts(false)` keeps delivery receipts and read markers home;
+  `mark_read` still marks read here.
+- **Search.** `search_archive` asks our own archive by words when the server offers it
+  (XEP-0431, `can_search_archive`), newest first, without storing the results (one far back
+  would leave a gap in the history). Group chat, encrypted, correction and retraction messages
+  are left out; `message_by_archive_id` finds a stored copy.
+- **Marks.** Pins, their order and marked-unread per conversation (`ConversationMark`,
+  `set_conversation_mark`, `conversation_marks`), synced across the account's devices through
+  a private PEP node, `urn:xenia:pins:0` (whitelist access, `max_items=max`,
+  `send_last_published_item=never`, reconfigured on `precondition-not-met`), one item per
+  conversation named by its address. A change is saved first and sent when connected; one made
+  offline waits (`dirty`) and goes after the next connect, before the server's items replace
+  the rest. Our other devices hear changes as they happen (`+notify`). `mark_read` clears
+  marked-unread.
 - **End-to-end encryption.** OMEMO 0.3 (see below).
 - **Files.** HTTP upload (XEP-0363) with file metadata (XEP-0446 in XEP-0447) and an
   out-of-band link (XEP-0066); in encrypted conversations the file is encrypted with
@@ -43,6 +58,12 @@ let page = account.messages(&bob, None, 50).await?;
   way; the file appears only complete and authenticated.
 - **Group chats.** `find_room_service` finds the server's MUC service. Join, create (instant or configured, with a password), leave, occupant ids,
   room archives, self-ping, direct and mediated invitations, subjects, moderation, bookmarks.
+  Invitations are kept in the database until answered (`room_invitations`,
+  `accept_room_invitation`, `decline_room_invitation`), across restarts, their passwords in
+  the secret store; ones that came while away arrive from the archive as invitations, not
+  messages (except ones older than 14 days, and ones to rooms already joined or bookmarked).
+  Owners rename a room for everyone (`is_room_owner`, `rename_room`: only
+  `muc#roomconfig_roomname` is submitted), and occupants learn new names from status 104.
   Private messages to an occupant are their own conversation (`ConversationKind::Private`,
   keyed by `room@service/nick`), marked so the server doesn't copy them to our other devices,
   and copies that arrive anyway are ignored (XEP-0280 §6). Read markers go to private rooms of
@@ -61,7 +82,8 @@ let page = account.messages(&bob, None, 50).await?;
   and returns the node and secret to enable, `unregister_apns` forgets the device.
 - **Storage.** A per-account SQLite file (WAL) on its own thread with numbered migrations:
   roster, conversations with their encryption choice, messages with their states and sending
-  device, archive cursors, bookmarks, device lists, the caps cache, the outbox. The OMEMO keys
+  device, archive cursors, bookmarks, group invitations, conversation marks, device lists, the
+  caps cache, the outbox. The OMEMO keys
   are in their own file beside it (`omemo.sqlite3`); `sign_out()` deletes both, the avatars,
   and the password and room passwords in the secret store.
 
@@ -118,7 +140,7 @@ builds whatever `XENIA_LOG` says. Debug builds keep them for development.
 | 0060 Publish-Subscribe | publish options, node configuration | 0313 Message Archive Management | `mam:2`, `#extended` |
 | 0066 Out of Band Data | | 0333 Chat Markers | rooms too |
 | 0077 In-Band Registration | | 0334 Message Processing Hints | |
-| 0084 User Avatar | | 0352 Client State Indication | |
+| 0084 User Avatar | removal too | 0352 Client State Indication | |
 | 0085 Chat State Notifications | | 0357 Push Notifications | enable/disable |
 | 0103 URL Address Information | file sources | 0359 Unique and Stable Stanza IDs | |
 | 0115 Entity Capabilities | peer features cache | 0363 HTTP File Upload | |
@@ -133,7 +155,7 @@ builds whatever `XENIA_LOG` says. Debug builds keep them for development.
 | 0425 Moderated Message Retraction | | 0428 Fallback Indication | |
 | 0444 Message Reactions | | 0446 File Metadata Element | |
 | 0447 Stateless File Sharing | url-data sources | 0454 OMEMO Media Sharing | `aesgcm://` |
-| 0461 Message Replies | | | |
+| 0461 Message Replies | | 0431 Full Text Search in MAM | own archive |
 
 ## Tests
 
@@ -143,13 +165,16 @@ cargo test -p xenia-xmpp
 
 Unit tests cover the pure rules (deduplication, authorship checks, sanitizers, migrations, link
 parsing, SASL choice, SRV order and fallback, the nonza injector, streamed AES-GCM against
-aes-gcm, file metadata, caps verification, device list parsing). The integration tests in
+aes-gcm, file metadata, caps verification, device list parsing, marks and invitations in the
+database, mark parsing, archive search queries and which results count). The integration tests in
 `tests/` start a real Quark server per test on free loopback ports, with a certificate from a
 throwaway CA that the accounts trust through the injectable verifier, so TLS is checked for
 real. `tests/omemo.rs` covers encryption end to end (second devices and carbons, archives,
 trust, broken sessions, files, private rooms); `tests/engine.rs` private messages, room
-passwords, the outbox, SRV discovery and peer features; `tests/logging.rs` what the logs may
-hold. Build Quark first:
+passwords, the outbox, SRV discovery, peer features, conversation marks across devices and
+removing the avatar; `tests/chat.rs` also receipts turned off and searching the archive by
+words; `tests/groups.rs` also invitations across a restart (one arriving from the archive)
+and renaming as owner; `tests/logging.rs` what the logs may hold. Build Quark first:
 
 ```sh
 (cd /path/to/quark && cargo build --release --locked --bin quark)
