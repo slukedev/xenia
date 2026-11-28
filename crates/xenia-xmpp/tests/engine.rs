@@ -242,8 +242,7 @@ async fn marks_follow_the_account_to_its_other_devices() {
     let pinned =
         ConversationMark { conversation: bob.clone(), pinned: true, pin_order: Some(0.5), marked_unread: false };
     phone.account.set_conversation_mark(pinned.clone()).await.expect("pins");
-    laptop.wait_for("the pin", |e| matches!(e, XmppEvent::MarksChanged).then_some(())).await;
-    assert_eq!(laptop.account.conversation_marks().await.expect("marks"), vec![pinned.clone()]);
+    marks_become(&mut laptop, vec![pinned.clone()]).await;
 
     // Changed while the laptop is away: it catches up when it connects.
     let laptop_dir = server.dir.path().join("clients").join("alice-laptop");
@@ -254,8 +253,7 @@ async fn marks_follow_the_account_to_its_other_devices() {
     let unpinned = ConversationMark { pinned: false, pin_order: None, ..pinned };
     phone.account.set_conversation_mark(unpinned).await.expect("unpins");
     let mut laptop = server.connect_in("alice", &laptop_dir).await;
-    laptop.wait_for("marks synced", |e| matches!(e, XmppEvent::MarksChanged).then_some(())).await;
-    assert_eq!(laptop.account.conversation_marks().await.expect("marks"), vec![unread]);
+    marks_become(&mut laptop, vec![unread]).await;
 
     // Changed on the laptop while offline: sent after its next connect.
     laptop.account.disconnect().await;
@@ -263,11 +261,21 @@ async fn marks_follow_the_account_to_its_other_devices() {
     laptop.account.set_conversation_mark(read.clone()).await.expect("saved offline");
     drop(laptop);
     let mut laptop = server.connect_in("alice", &laptop_dir).await;
-    laptop.wait_for("marks synced", |e| matches!(e, XmppEvent::MarksChanged).then_some(())).await;
-    assert_eq!(laptop.account.conversation_marks().await.expect("marks"), vec![read.clone()]);
+    marks_become(&mut laptop, vec![read.clone()]).await;
     let mut tablet = server.connect_device("alice", "alice-tablet").await;
-    tablet.wait_for("marks synced", |e| matches!(e, XmppEvent::MarksChanged).then_some(())).await;
-    assert_eq!(tablet.account.conversation_marks().await.expect("marks"), vec![read]);
+    marks_become(&mut tablet, vec![read]).await;
+}
+
+async fn marks_become(device: &mut common::Client, expected: Vec<ConversationMark>) {
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    loop {
+        let marks = device.account.conversation_marks().await.expect("marks");
+        if marks == expected {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "marks stayed {marks:?}, expected {expected:?}");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), device.events.recv()).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
