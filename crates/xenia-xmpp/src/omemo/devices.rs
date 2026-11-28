@@ -294,15 +294,16 @@ async fn publish_list(inner: &Inner, version: Version) -> Result<()> {
     remember(inner, inner.me(), version, &published).await.map(|_| ())
 }
 
-/// After every new session, for each version: our device in our device list (merged with
-/// the others there) and our bundle, all public. Both lists name this device by the same id,
+/// After every new session, for each version: our bundle, then our device in our device list
+/// (merged with the others there), all public. Both lists name this device by the same id,
 /// as Gajim does: it is one device with one identity key, and clients that speak both
 /// versions see it once. Housekeeping that changes a bundle publishes it again.
 pub(crate) async fn publish_own(inner: &Inner) -> Result<()> {
     inner.omemo.maintain().await.map_err(super::engine_error)?;
+    // The bundle first: a list that names us before it is there has others skip us.
     for &version in versions(inner) {
-        publish_list(inner, version).await?;
         publish_bundle(inner, version).await?;
+        publish_list(inner, version).await?;
     }
     Ok(())
 }
@@ -347,8 +348,8 @@ pub(crate) async fn on_device_list_event(
         let inner = inner.clone();
         tokio::spawn(async move {
             let published = async {
-                publish_list(&inner, version).await?;
-                publish_bundle(&inner, version).await
+                publish_bundle(&inner, version).await?;
+                publish_list(&inner, version).await
             };
             if let Err(error) = published.await {
                 tracing::info!(%error, "couldn't republish our OMEMO device");
