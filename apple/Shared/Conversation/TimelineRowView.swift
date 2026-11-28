@@ -106,7 +106,7 @@ struct ConversationStart: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if let room = model.room(conversation.roomID) {
+        if let room = model.conversation(conversation.ref) {
             VStack(spacing: Theme.Spacing.s) {
                 AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: 64, isRoom: room.isRoom)
                 Text(room.name)

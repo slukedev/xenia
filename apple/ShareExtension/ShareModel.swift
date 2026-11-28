@@ -16,7 +16,10 @@ final class ShareModel {
 
     private(set) var phase = Phase.opening
     private(set) var targets: [ShareTarget] = []
+    /// Every account the conversations come from, to say which each is in when there are several.
+    private(set) var accounts: [AccountLabel] = []
     var query = ""
+    /// The chosen conversation, as a `ConversationRef.key`.
     var selectedID: String?
     var comment = ""
     /// Nil while the shared items are still being read.
@@ -33,7 +36,7 @@ final class ShareModel {
     /// Called once: true when everything was sent (or handed to the app), false when cancelled.
     @ObservationIgnored var onFinish: ((Bool) -> Void)?
     @ObservationIgnored private var session: ShareSession?
-    @ObservationIgnored private var pending: (roomID: String, share: PendingShare)?
+    @ObservationIgnored private var pending: (key: String, share: PendingShare)?
     @ObservationIgnored private var sendTask: Task<Void, Never>?
     @ObservationIgnored private var suggestedID: String?
 
@@ -44,8 +47,18 @@ final class ShareModel {
         return trimmed.isEmpty ? targets : filterShareTargets(targets: targets, query: trimmed)
     }
 
+    nonisolated static func key(_ target: ShareTarget) -> String {
+        ConversationRef(accountId: target.accountId, id: target.id).key
+    }
+
+    /// The account a conversation is in, named only when there are several.
+    func account(of target: ShareTarget) -> AccountLabel? {
+        guard accounts.count > 1 else { return nil }
+        return accounts.first { $0.id == target.accountId }
+    }
+
     var selected: ShareTarget? {
-        targets.first { $0.id == selectedID }
+        targets.first { Self.key($0) == selectedID }
     }
 
     var canSend: Bool {
@@ -97,7 +110,9 @@ final class ShareModel {
             self.session = session
             var targets = await session.conversations()
             // A suggestion the system offered goes first, already chosen.
-            if let suggestedID, let index = targets.firstIndex(where: { $0.id == suggestedID }) {
+            accounts = session.accounts()
+            if let suggestedID, let index = targets.firstIndex(where: { Self.key($0) == suggestedID || $0.id == suggestedID }) {
+                selectedID = Self.key(targets[index])
                 targets.insert(targets.remove(at: index), at: 0)
             } else {
                 selectedID = nil
@@ -112,7 +127,7 @@ final class ShareModel {
 
     func avatar(for target: ShareTarget, pixels: Int) async {
         guard let url = target.avatarUrl, avatars[url] == nil, let session else { return }
-        guard let data = try? await session.loadAvatar(mxcUrl: url, sizePx: UInt32(pixels)),
+        guard let data = try? await session.loadAvatar(accountId: target.accountId, mxcUrl: url, sizePx: UInt32(pixels)),
               let image = await Self.decode(data) else { return }
         avatars[url] = image
     }
@@ -126,16 +141,16 @@ final class ShareModel {
         guard canSend, let session, let target = selected, let content else { return }
         failure = nil
         let share: PendingShare
-        if let pending, pending.roomID == target.id {
+        if let pending, pending.key == Self.key(target) {
             share = pending.share
         } else {
             do {
-                share = try session.prepare(roomId: target.id, items: content.items, comment: comment)
+                share = try session.prepare(conversation: ConversationRef(accountId: target.accountId, id: target.id), items: content.items, comment: comment)
             } catch {
                 failure = Copy.error(error)
                 return
             }
-            pending = (target.id, share)
+            pending = (Self.key(target), share)
         }
         isSending = true
         sendTask = Task {
@@ -211,14 +226,14 @@ final class ShareModel {
             outgoingMessageType: .outgoingMessageText,
             content: nil,
             speakableGroupName: target.dmUserId == nil ? INSpeakableString(spokenPhrase: target.name) : nil,
-            conversationIdentifier: target.id,
+            conversationIdentifier: key(target),
             serviceName: nil,
             sender: nil,
             attachments: nil
         )
         let interaction = INInteraction(intent: intent, response: nil)
         interaction.direction = .outgoing
-        interaction.groupIdentifier = target.id
+        interaction.groupIdentifier = key(target)
         Task {
             do {
                 try await interaction.donate()

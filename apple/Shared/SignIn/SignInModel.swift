@@ -2,7 +2,13 @@ import Foundation
 import Observation
 import XeniaCore
 
-/// The sign-in form: fields, the live check of the server, and signing in.
+/// What a sign-in form is for: a new account, or one that was signed out.
+enum SignInPurpose: Hashable {
+    case add
+    case again(AccountId)
+}
+
+/// The Matrix sign-in form: fields, the live check of the server, and signing in.
 @Observable
 final class SignInModel {
     enum ServerCheck: Equatable {
@@ -14,6 +20,8 @@ final class SignInModel {
         /// say) gets to try, and signing in says what went wrong.
         case problem(String, blocksSignIn: Bool)
     }
+
+    let purpose: SignInPurpose
 
     /// Editing the details takes the last error away: it was about what was there before.
     var username = "" {
@@ -31,9 +39,14 @@ final class SignInModel {
     private(set) var isSigningIn = false
     var error: String?
 
-    init(server: String) {
+    init(server: String, purpose: SignInPurpose = .add, username: String = "") {
         self.server = server
+        self.purpose = purpose
+        self.username = username
     }
+
+    /// Signing in again keeps the account: its name and server stay as they were.
+    var isAccountFixed: Bool { purpose != .add }
 
     var canSubmit: Bool {
         !isSigningIn
@@ -49,6 +62,10 @@ final class SignInModel {
 
     /// "https://matrix.example.org/" reads as "matrix.example.org".
     var serverDisplay: String {
+        Self.display(server)
+    }
+
+    nonisolated static func display(_ server: String) -> String {
         var text = server.trimmingCharacters(in: .whitespaces)
         for prefix in ["https://", "http://"] where text.hasPrefix(prefix) {
             text.removeFirst(prefix.count)
@@ -68,7 +85,7 @@ final class SignInModel {
         }
     }
 
-    static func localpart(of input: String) -> String {
+    nonisolated static func localpart(of input: String) -> String {
         var text = input.trimmingCharacters(in: .whitespaces)
         if text.hasPrefix("@") { text.removeFirst() }
         if let colon = text.firstIndex(of: ":") { text = String(text[..<colon]) }
@@ -77,7 +94,7 @@ final class SignInModel {
 
     /// Checks the server after a pause in typing: that it's a Matrix server, offers password
     /// sign-in and has the sync Xenia needs, so problems show before pressing Sign In.
-    func checkServer(with client: XeniaClient) async {
+    func checkServer(with messenger: Messenger) async {
         let address = server.trimmingCharacters(in: .whitespaces)
         guard !address.isEmpty else {
             serverCheck = .idle
@@ -89,12 +106,12 @@ final class SignInModel {
         } catch {
             return  // A newer address is being checked.
         }
-        await runCheck(address, with: client)
+        await runCheck(address, with: messenger)
     }
 
-    private func runCheck(_ address: String, with client: XeniaClient) async {
+    private func runCheck(_ address: String, with messenger: Messenger) async {
         do {
-            let info = try await client.checkServer(address: address)
+            let info = try await messenger.checkMatrixServer(address: address)
             // The core's calls don't stop when the task is cancelled: a slow answer about an
             // earlier address must not replace the current one's.
             guard !Task.isCancelled, address == server.trimmingCharacters(in: .whitespaces) else { return }
@@ -111,22 +128,103 @@ final class SignInModel {
         }
     }
 
-    /// Signs in; returns the account on success (the app switches to the lists by itself).
-    func signIn(with client: XeniaClient) async -> Account? {
+    /// Signs in; returns the account on success.
+    func signIn(model: AppModel) async -> AccountInfo? {
         guard canSubmit else { return nil }
         isSigningIn = true
         error = nil
+        let credentials = AccountCredentials.matrix(server: server, username: Self.localpart(of: username), password: password)
         do {
-            return try await client.signIn(server: server, username: Self.localpart(of: username), password: password)
+            let account: AccountInfo?
+            switch purpose {
+            case .add:
+                account = try await model.addAccount(credentials, appearance: nil)
+            case .again(let id):
+                try await model.signInAgain(id, credentials: credentials)
+                account = model.account(id)
+            }
+            isSigningIn = false
+            return account
         } catch {
             self.error = Copy.error(error)
             isSigningIn = false
             // The earlier check may have failed only for the moment: look again, so the server's
             // status matches what signing in just found.
             if case .problem(_, blocksSignIn: false) = serverCheck {
-                await runCheck(server.trimmingCharacters(in: .whitespaces), with: client)
+                await runCheck(server.trimmingCharacters(in: .whitespaces), with: model.messenger)
             }
             return nil
         }
     }
+}
+
+/// The XMPP sign-in form: an address and a password; the server is found from the address.
+///
+/// Creating an account on the server, invitation links and QR codes slot in beside `signIn` as
+/// the core offers them (`XMPPOnboarding`).
+@Observable
+final class XMPPSignInModel {
+    let purpose: SignInPurpose
+
+    var address = "" {
+        didSet { if address != oldValue { error = nil } }
+    }
+    var password = "" {
+        didSet { if password != oldValue { error = nil } }
+    }
+    private(set) var isSigningIn = false
+    var error: String?
+
+    init(purpose: SignInPurpose = .add, address: String = "") {
+        self.purpose = purpose
+        self.address = address
+    }
+
+    var isAccountFixed: Bool { purpose != .add }
+
+    /// "luke@example.org": the part after the @, once there is one.
+    var server: String? { Self.domain(of: address) }
+
+    nonisolated static func domain(of address: String) -> String? {
+        let trimmed = address.trimmingCharacters(in: .whitespaces)
+        guard let at = trimmed.lastIndex(of: "@") else { return nil }
+        let domain = trimmed[trimmed.index(after: at)...].prefix { $0 != "/" }
+        guard !domain.isEmpty, !trimmed[..<at].isEmpty, !domain.contains(" ") else { return nil }
+        return String(domain)
+    }
+
+    var canSubmit: Bool {
+        !isSigningIn && server != nil && !password.isEmpty
+    }
+
+    func signIn(model: AppModel) async -> AccountInfo? {
+        guard canSubmit else { return nil }
+        isSigningIn = true
+        error = nil
+        let credentials = AccountCredentials.xmpp(address: address.trimmingCharacters(in: .whitespaces), password: password)
+        do {
+            let account: AccountInfo?
+            switch purpose {
+            case .add:
+                account = try await model.addAccount(credentials, appearance: nil)
+            case .again(let id):
+                try await model.signInAgain(id, credentials: credentials)
+                account = model.account(id)
+            }
+            isSigningIn = false
+            return account
+        } catch {
+            self.error = AccountsCopy.addError(error, network: .xmpp)
+            isSigningIn = false
+            return nil
+        }
+    }
+}
+
+/// What the XMPP sign-in offers besides an address and password. Off until the core can do
+/// each: account creation on the server (in-band registration and invitation tokens) and
+/// scanning an onboarding QR code.
+enum XMPPOnboarding {
+    static let canCreateAccount = false
+    static let canScanCode = false
 }

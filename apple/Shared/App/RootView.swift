@@ -1,8 +1,8 @@
 import XeniaCore
 import SwiftUI
 
-/// Chooses between launch, sign-in and the app, and keeps the core told whether Xenia is in
-/// front.
+/// Chooses between launch, the welcome screen and the app, and keeps the core told whether
+/// Xenia is in front.
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
@@ -13,13 +13,13 @@ struct RootView: View {
             case .launching:
                 LaunchView(isSigningInFromCloud: model.isSigningInFromCloud)
                     .transition(.opacity)
-            case .signedOut where model.isSigningInFromCloud:
+            case .welcome where model.isSigningInFromCloud:
                 LaunchView(isSigningInFromCloud: true)
                     .transition(.opacity)
-            case .signedOut(let reason):
-                SignInView(endedReason: reason)
+            case .welcome:
+                WelcomeView()
                     .transition(.opacity)
-            case .signedIn:
+            case .ready:
                 #if os(macOS)
                 MacRootView()
                     .matrixLinks(model.links)

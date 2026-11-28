@@ -2,45 +2,47 @@ import XeniaCore
 import SwiftUI
 import UserNotifications
 
-/// The hero: your photo, name, address and one line on how things stand.
+/// An account's hero: its photo, name, address and one line on how it stands.
 struct AccountHero: View {
+    let account: AccountInfo
+
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let status = SettingsCopy.hero(
-            connection: model.connection, backup: model.encryption?.backup,
-            deviceVerified: model.encryption?.isDeviceVerified
-        )
-        if let account = model.account {
-            #if os(macOS)
-            HStack(spacing: Theme.Spacing.m) {
-                ProfilePhotoButton(size: 56)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(account.displayName ?? account.userId).font(.headline)
-                    Text(account.userId).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                    StatusText(text: status.text, tone: status.tone).font(.callout)
+        let status = SettingsCopy.accountStatus(account, encryption: model.encryption[account.id])
+        let name = account.displayName ?? account.displayTitle
+        #if os(macOS)
+        HStack(spacing: Theme.Spacing.m) {
+            ProfilePhotoButton(account: account, size: 56)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(.headline)
+                if let address = account.address {
+                    Text(address).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                 }
+                StatusText(text: status.text, tone: status.tone).font(.callout)
             }
-            .padding(.vertical, Theme.Spacing.xs)
-            #else
-            VStack(spacing: Theme.Spacing.s) {
-                ProfilePhotoButton(size: 88)
-                    .padding(.bottom, Theme.Spacing.xs)
-                Text(account.displayName ?? account.userId)
-                    .font(.title2.bold())
-                    .multilineTextAlignment(.center)
-                Text(account.userId)
+        }
+        .padding(.vertical, Theme.Spacing.xs)
+        #else
+        VStack(spacing: Theme.Spacing.s) {
+            ProfilePhotoButton(account: account, size: 88)
+                .padding(.bottom, Theme.Spacing.xs)
+            Text(name)
+                .font(.title2.bold())
+                .multilineTextAlignment(.center)
+            if let address = account.address {
+                Text(address)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
-                StatusText(text: status.text, tone: status.tone)
-                    .font(.subheadline)
-                    .multilineTextAlignment(.center)
             }
-            .frame(maxWidth: .infinity)
-            .listRowBackground(Color.clear)
-            #endif
+            StatusText(text: status.text, tone: status.tone)
+                .font(.subheadline)
+                .multilineTextAlignment(.center)
         }
+        .frame(maxWidth: .infinity)
+        .listRowBackground(Color.clear)
+        #endif
     }
 }
 
@@ -55,8 +57,10 @@ struct StatusText: View {
     }
 }
 
-/// Your display name, edited in place.
+/// Your name on an account's network, edited in place.
 struct DisplayNameRow: View {
+    let account: AccountInfo
+
     @Environment(AppModel.self) private var model
     @State private var name = ""
     @State private var saving = false
@@ -64,9 +68,9 @@ struct DisplayNameRow: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        LabeledContent("Name") {
+        LabeledContent("Your Name") {
             HStack {
-                TextField("Name", text: $name, prompt: Text("Your Name"))
+                TextField("Your Name", text: $name, prompt: Text("Your Name"))
                     .labelsHidden()
                     .multilineTextAlignment(.trailing)
                     .focused($focused)
@@ -75,18 +79,19 @@ struct DisplayNameRow: View {
                 if saving { ProgressView().controlSize(.small) }
             }
         }
-        .onAppear { name = model.account?.displayName ?? "" }
+        .onAppear { name = account.displayName ?? "" }
         .onChange(of: focused) { _, isFocused in if !isFocused { save() } }
         .errorAlert("Couldn’t Change Your Name", message: $error)
     }
 
     private func save() {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, trimmed != model.account?.displayName, !saving else { return }
+        guard !trimmed.isEmpty, trimmed != account.displayName, !saving else { return }
         saving = true
+        let id = account.id
         Task {
             defer { saving = false }
-            do { try await model.client.setDisplayName(name: trimmed) } catch { self.error = Copy.error(error) }
+            do { try await model.messenger.setDisplayName(accountId: id, name: trimmed) } catch { self.error = Copy.error(error) }
         }
     }
 }
@@ -178,7 +183,6 @@ struct NotificationSettingsSections: View {
                 #endif
             }
         }
-        KeywordsSection()
     }
 
     @ViewBuilder
@@ -241,19 +245,6 @@ struct PrivacySettingsSections: View {
         }
         #if os(iOS)
         AppLockSection()
-        Section {
-            NavigationLink {
-                Form { BlockedPeopleSections() }
-                    .navigationTitle("Blocked")
-                    .inlineTitle()
-            } label: {
-                LabeledContent("Blocked People") {
-                    if let value = SettingsCopy.blockedValue(model.blockedCount) { Text(value) }
-                }
-            }
-        }
-        #else
-        BlockedPeopleSections()
         #endif
     }
 }
@@ -264,33 +255,6 @@ struct ConversationSettingsSections: View {
 
     var body: some View {
         @Bindable var preferences = model.preferences
-        Section {
-            #if os(macOS)
-            SettingsDetailRow(
-                title: Text("Chats and Rooms"),
-                detail: Text(SettingsCopy.listLayoutFooter(preferences.listLayout))
-            ) {
-                ListLayoutPicker(selection: $preferences.listLayout)
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .fixedSize()
-            }
-            #else
-            ListLayoutPicker(selection: $preferences.listLayout)
-                .pickerStyle(.inline)
-                .labelsHidden()
-            #endif
-        } header: {
-            #if os(iOS)
-            Text("Chats and Rooms")
-            #else
-            Text("Lists")
-            #endif
-        } footer: {
-            #if os(iOS)
-            Text(SettingsCopy.listLayoutFooter(preferences.listLayout))
-            #endif
-        }
         SettingsToggleSection(
             title: "Show Joins and Leaves",
             detail: SettingsCopy.membershipFooter(preferences.showMembershipChanges),
@@ -321,20 +285,6 @@ extension ConversationSettingsSections {
     }
 }
 
-private struct ListLayoutPicker: View {
-    @Binding var selection: ListLayout
-    @State private var picks = 0
-
-    var body: some View {
-        Picker("Chats and Rooms", selection: $selection.picked(counting: $picks)) {
-            ForEach(ListLayout.allCases, id: \.self) { layout in
-                Text(SettingsCopy.listLayoutValue(layout)).tag(layout)
-            }
-        }
-        .sensoryFeedback(.selection, trigger: picks)
-    }
-}
-
 private struct RoomsNotifyPicker: View {
     @Binding var selection: Bool
     @State private var picks = 0
@@ -359,21 +309,33 @@ private extension Binding where Value: Equatable {
     }
 }
 
-/// Server, device and version.
-struct AboutSection: View {
-    @Environment(AppModel.self) private var model
+/// An account's server and this device's ID on it.
+struct AccountAboutSection: View {
+    let account: AccountInfo
 
     var body: some View {
-        Section("About") {
-            if let account = model.account {
-                LabeledContent("Server") {
-                    Text(account.homeserver.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: ""))
-                        .textSelection(.enabled)
+        if account.server != nil || account.deviceId != nil {
+            Section("About") {
+                LabeledContent(AccountsCopy.account, value: AccountsCopy.networkName(account.network))
+                if let server = account.server {
+                    LabeledContent(AccountsCopy.server) {
+                        Text(SignInModel.display(server)).textSelection(.enabled)
+                    }
                 }
-                LabeledContent("Device ID") {
-                    Text(account.deviceId).font(.body.monospaced()).textSelection(.enabled)
+                if let deviceID = account.deviceId {
+                    LabeledContent("Device ID") {
+                        Text(deviceID).font(.body.monospaced()).textSelection(.enabled)
+                    }
                 }
             }
+        }
+    }
+}
+
+/// Xenia's version.
+struct AboutSection: View {
+    var body: some View {
+        Section("About") {
             LabeledContent("Version", value: version)
         }
     }
@@ -385,24 +347,30 @@ struct AboutSection: View {
     }
 }
 
-/// Sign Out, with what it costs said first.
-struct SignOutSection: View {
+/// Remove Account, with what it costs said first. It signs the account out on its server and
+/// takes it, its stores and its files off this device; other accounts stay.
+struct RemoveAccountSection: View {
+    let account: AccountInfo
+    /// After it's gone (a settings page closes itself).
+    var removed: () -> Void = {}
+
     @Environment(AppModel.self) private var model
     @State private var confirming = false
-    @State private var signingOut = false
+    @State private var removing = false
+    @State private var error: String?
 
     var body: some View {
         Section {
             #if os(macOS)
             // The Mac puts the account's action at the trailing edge, as System Settings does.
             SettingsDetailRow(
-                title: Text("Sign Out"),
-                detail: Text("Removes your account from this Mac.")
+                title: Text(AccountsCopy.removeAccount),
+                detail: Text(AccountsCopy.removeMessage)
             ) {
                 HStack(spacing: Theme.Spacing.s) {
-                    if signingOut { ProgressView().controlSize(.small) }
-                    Button("Sign Out…") { confirming = true }
-                        .disabled(signingOut)
+                    if removing { ProgressView().controlSize(.small) }
+                    Button(AccountsCopy.remove + "…") { confirming = true }
+                        .disabled(removing)
                 }
             }
             #else
@@ -410,29 +378,43 @@ struct SignOutSection: View {
                 confirming = true
             } label: {
                 HStack {
-                    Text("Sign Out").foregroundStyle(.red)
-                    if signingOut {
+                    Text(AccountsCopy.removeAccount).foregroundStyle(.red)
+                    if removing {
                         Spacer()
                         ProgressView().controlSize(.small)
                     }
                 }
             }
-            .disabled(signingOut)
+            .disabled(removing)
             #endif
         }
-        .confirmationDialog("Sign Out of Xenia?", isPresented: $confirming, titleVisibility: .visible) {
-            Button("Sign Out", role: .destructive) {
-                signingOut = true
-                Task { await model.signOut() }
-            }
+        .confirmationDialog(AccountsCopy.removeTitle(account.displayTitle), isPresented: $confirming, titleVisibility: .visible) {
+            Button(AccountsCopy.remove, role: .destructive, action: remove)
         } message: {
-            Text(SettingsCopy.signOutWarning(model.encryption?.backup))
+            Text(SettingsCopy.removeWarning(account, backup: model.encryption[account.id]?.backup))
+        }
+        .errorAlert("Couldn’t Remove the Account", message: $error)
+    }
+
+    private func remove() {
+        removing = true
+        let id = account.id
+        Task {
+            defer { removing = false }
+            do {
+                try await model.removeAccount(id)
+                removed()
+            } catch {
+                self.error = Copy.error(error)
+            }
         }
     }
 }
 
-/// iCloud: settings that follow you, and signing in on your other devices.
+/// A Matrix account in iCloud Keychain, so your other devices sign in to it by themselves.
 struct CloudSection: View {
+    let account: AccountInfo
+
     @Environment(AppModel.self) private var model
     @State private var askingPassword = false
     @State private var password = ""
@@ -441,18 +423,22 @@ struct CloudSection: View {
     @State private var problemIsPassword = false
     @State private var turnedOn = 0
 
+    private var isInCloud: Bool {
+        account.address.map { model.cloudAddresses.contains($0) } ?? false
+    }
+
     var body: some View {
         let isOn = Binding(
-            get: { model.isAccountInCloud },
+            get: { isInCloud },
             set: { on in
-                if on { askingPassword = true } else { model.forgetCloudAccount() }
+                if on { askingPassword = true } else { model.forgetCloudAccount(account.id) }
             }
         )
         Section {
             #if os(macOS)
             SettingsDetailRow(
                 title: Text("Sign In on Your Other Devices"),
-                detail: Text(SettingsCopy.cloudSignInFooter(model.isAccountInCloud)),
+                detail: Text(SettingsCopy.cloudSignInFooter(isInCloud)),
                 systemImage: "icloud.fill",
                 tint: .blue
             ) {
@@ -474,12 +460,9 @@ struct CloudSection: View {
         } header: {
             Text("iCloud")
         } footer: {
-            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                #if os(iOS)
-                Text(SettingsCopy.cloudSignInFooter(model.isAccountInCloud))
-                #endif
-                Text(SettingsCopy.cloudSettingsFooter(isAvailable: model.cloudPreferences != nil))
-            }
+            #if os(iOS)
+            Text(SettingsCopy.cloudSignInFooter(isInCloud))
+            #endif
         }
         .alert("Sign In on Your Other Devices", isPresented: $askingPassword) {
             SecureField("Password", text: $password)
@@ -497,14 +480,14 @@ struct CloudSection: View {
     private func turnOn() {
         let typed = password
         password = ""
-        guard let account = model.account, !typed.isEmpty else { return }
+        guard !typed.isEmpty, let matrix = model.matrix(account.id) else { return }
         checking = true
         Task {
             defer { checking = false }
             do {
-                try await model.client.checkPassword(password: typed)
+                try await matrix.checkPassword(password: typed)
                 model.rememberAccount(account, password: typed, turningOn: true)
-                if model.isAccountInCloud {
+                if isInCloud {
                     turnedOn += 1
                 } else {
                     problemIsPassword = false

@@ -6,6 +6,17 @@ import UserNotifications
 /// the notification extension builds it from a push.
 enum NotificationContent {
     static let category = "xenia.message"
+    /// The conversation a notification is about, as a `ConversationRef.key`. Also its thread, so
+    /// the same room in two accounts groups apart.
+    nonisolated static let conversationKey = "conversation"
+
+    /// The conversation a notification leads to. Notifications from before accounts name only
+    /// a room; `account` is then the first Matrix account's.
+    nonisolated static func conversation(in info: [AnyHashable: Any], account: String? = nil) -> ConversationRef? {
+        if let key = info[conversationKey] as? String, let ref = ConversationRef(key: key) { return ref }
+        guard let room = info["roomID"] as? String, let account else { return nil }
+        return ConversationRef(accountId: account, id: room)
+    }
 
     /// The preferences that shape a notification, read from the defaults both processes share.
     struct Preferences {
@@ -38,9 +49,12 @@ enum NotificationContent {
             content.title = String(localized: "Xenia")
             content.body = String(localized: "New Message")
         }
-        content.threadIdentifier = message.roomId
+        let conversation = ConversationRef(accountId: message.accountId, id: message.roomId).key
+        content.threadIdentifier = conversation
         content.categoryIdentifier = category
-        var info: [String: Any] = ["roomID": message.roomId, "isDirect": message.isDirect, "timestampMs": message.timestampMs]
+        var info: [String: Any] = [
+            conversationKey: conversation, "roomID": message.roomId, "isDirect": message.isDirect, "timestampMs": message.timestampMs,
+        ]
         if let eventID = message.eventId { info["eventID"] = eventID }
         // With previews off, nothing in the notification says who wrote.
         if preferences.showPreviews {

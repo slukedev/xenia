@@ -7,12 +7,18 @@ struct NewConversationView: View {
         case message
         case group
         /// Adding people to an existing room.
-        case invite(roomID: String)
+        case invite(ConversationRef)
 
         var picksMany: Bool { self != .message }
+
+        var isInvite: Bool {
+            if case .invite = self { true } else { false }
+        }
     }
 
     let mode: Mode
+    /// The account it starts from, when the screen it opened from says; otherwise chosen here.
+    let account: AccountId?
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -24,6 +30,8 @@ struct NewConversationView: View {
     @State private var working: String?
     @State private var error: String?
     @FocusState private var searchFocused: Bool
+    @State private var chosen: AccountId?
+    @State private var knownPeople: [Person] = []
 
     var body: some View {
         #if os(macOS)
@@ -56,7 +64,7 @@ struct NewConversationView: View {
             .padding(Theme.Spacing.xl)
         }
         .frame(width: 440)
-        .task(id: query) { await searchDirectory() }
+        .task(id: DirectoryQuery(query: query, account: from?.id)) { await searchDirectory() }
         .errorAlert("Couldn’t Start the Conversation", message: $error)
         #else
         NavigationStack {
@@ -80,7 +88,7 @@ struct NewConversationView: View {
                 }
             }
         }
-        .task(id: query) { await searchDirectory() }
+        .task(id: DirectoryQuery(query: query, account: from?.id)) { await searchDirectory() }
         .errorAlert("Couldn’t Start the Conversation", message: $error)
         .sensoryFeedback(.selection, trigger: selected.count)
         #endif
@@ -108,16 +116,16 @@ struct NewConversationView: View {
     }
 
     private func confirm() {
-        if case .invite(let roomID) = mode { invite(roomID) } else { createGroup() }
+        if case .invite(let ref) = mode { invite(ref) } else { createGroup() }
     }
 
-    private func invite(_ roomID: String) {
+    private func invite(_ ref: ConversationRef) {
         guard !selected.isEmpty, working == nil else { return }
         working = "invite"
         Task {
             defer { working = nil }
             do {
-                try await model.client.invite(roomId: roomID, userIds: selected.map(\.userId))
+                try await model.messenger.invite(conversation: ref, userIds: selected.map(\.userId))
                 dismiss()
             } catch {
                 self.error = Copy.error(error)
@@ -154,9 +162,20 @@ struct NewConversationView: View {
                 }
                 .scrollIndicators(.hidden)
             }
+            if !mode.isInvite, eligible.count > 1 {
+                AccountPicker(accounts: eligible, selection: Binding(
+                    get: { from?.id },
+                    set: { new in
+                        guard new != from?.id else { return }
+                        chosen = new
+                        selected = []
+                        directory = []
+                    }
+                ))
+            }
             HStack(spacing: Theme.Spacing.s) {
                 Text("To:").foregroundStyle(.secondary)
-                TextField("Name or @name:server", text: $query)
+                TextField(addressPrompt, text: $query)
                     .textFieldStyle(.plain)
                     .focused($searchFocused)
                     .onSubmit(chooseFirst)
@@ -173,6 +192,7 @@ struct NewConversationView: View {
             .background(.fill.tertiary, in: .rect(cornerRadius: 10, style: .continuous))
         }
         .onAppear { searchFocused = true }
+        .task(id: from?.id) { loadKnownPeople() }
     }
 
     private var results: some View {
@@ -195,45 +215,89 @@ struct NewConversationView: View {
                 }
             }
         }
+        .environment(\.accountID, from?.id)
         .overlay {
             if people.isEmpty, typedUserID == nil, !isSearching {
                 if query.trimmingCharacters(in: .whitespaces).count >= 2 {
                     ContentUnavailableView {
                         Label("No One Found", systemImage: "person.crop.circle.badge.questionmark")
                     } description: {
-                        Text("Type their full address, like @maya:matrix.org, to reach someone the directory doesn’t list.")
+                        Text("Type their full address, like \(exampleAddress), to reach someone the directory doesn’t list.")
                     }
                 } else if query.isEmpty {
                     ContentUnavailableView {
                         Label("Find People", systemImage: "person.2")
                     } description: {
-                        Text("Search by name, or type a full address like @maya:matrix.org.")
+                        Text("Search by name, or type a full address like \(exampleAddress).")
                     }
                 }
             }
         }
     }
 
-    /// People you already chat with first, then the directory's matches.
+    /// The accounts this can start from.
+    private var eligible: [AccountInfo] {
+        switch mode {
+        case .message: model.accounts(where: \.directChats)
+        case .group: model.accounts(where: \.groups)
+        case .invite(let ref): model.account(ref.accountId).map { [$0] } ?? []
+        }
+    }
+
+    /// The account it starts from: the one chosen, the one it was opened for, or the first.
+    private var from: AccountInfo? {
+        let accounts = eligible
+        return accounts.first { $0.id == chosen } ?? accounts.first { $0.id == account } ?? accounts.first
+    }
+
+    /// People you already chat with in that account first, then the directory's matches.
     private var candidates: [Person] {
         let term = normalizeForSearch(text: query.trimmingCharacters(in: .whitespaces))
-        let known: [Person] = model.rooms.compactMap { room in
-            guard room.isDm, let user = room.dmUserId else { return nil }
-            return Person(userId: user, displayName: room.name, avatarUrl: room.avatarUrl)
-        }
-        let matchingKnown = term.isEmpty ? Array(known.prefix(12)) : known.filter {
+        let matchingKnown = term.isEmpty ? Array(knownPeople.prefix(12)) : knownPeople.filter {
             normalizeForSearch(text: $0.name).contains(term) || normalizeForSearch(text: $0.userId).contains(term)
         }
         var seen = Set(matchingKnown.map(\.userId))
-        let extra = directory.filter { seen.insert($0.userId).inserted && $0.userId != model.account?.userId }
+        let me = from?.address
+        let extra = directory.filter { seen.insert($0.userId).inserted && $0.userId != me }
         return matchingKnown + extra
     }
 
-    /// A full Matrix ID typed into the field.
+    /// A full address typed into the field, as the account's network writes them.
     private var typedUserID: String? {
         let text = query.trimmingCharacters(in: .whitespaces)
-        guard text.hasPrefix("@"), text.contains(":"), text.count > 3, !text.contains(" ") else { return nil }
-        return text
+        guard text.count > 3, !text.contains(" ") else { return nil }
+        switch from?.network ?? .matrix {
+        case .matrix:
+            return text.hasPrefix("@") && text.contains(":") ? text : nil
+        case .xmpp:
+            return XMPPSignInModel.domain(of: text) != nil ? text : nil
+        }
+    }
+
+    private var exampleAddress: String {
+        switch from?.network ?? .matrix {
+        case .matrix: "@maya:matrix.org"
+        case .xmpp: "maya@example.org"
+        }
+    }
+
+    private var addressPrompt: String {
+        switch from?.network ?? .matrix {
+        case .matrix: AccountsCopy.matrixAddressPrompt
+        case .xmpp: AccountsCopy.addressPrompt
+        }
+    }
+
+    /// The people in the account's one-to-one chats, read once per account.
+    private func loadKnownPeople() {
+        guard let id = from?.id else {
+            knownPeople = []
+            return
+        }
+        knownPeople = model.allConversations.compactMap { room in
+            guard room.accountId == id, room.isDm, !room.isInvite, let user = room.dmUserId else { return nil }
+            return Person(userId: user, displayName: room.name, avatarUrl: room.avatarUrl)
+        }
     }
 
     private func searchDirectory() async {
@@ -246,7 +310,8 @@ struct NewConversationView: View {
         isSearching = true
         do {
             try await Task.sleep(for: .milliseconds(250))
-            let found = try await model.client.searchPeople(query: term)
+            guard let account = from?.id else { return }
+            let found = try await model.messenger.searchPeople(accountId: account, query: term)
             // Only the answer for what's typed now counts.
             guard !Task.isCancelled, term == query.trimmingCharacters(in: .whitespaces) else { return }
             directory = found
@@ -290,9 +355,10 @@ struct NewConversationView: View {
             Task {
                 defer { working = nil }
                 do {
-                    let roomID = try await model.client.startDirectChat(userId: person.userId)
+                    guard let account = from?.id else { return }
+                    let ref = try await model.messenger.startDirectChat(accountId: account, userId: person.userId)
                     dismiss()
-                    model.navigation.open(roomID: roomID, scope: .chats)
+                    model.navigation.open(ref)
                 } catch {
                     self.error = Copy.error(error)
                 }
@@ -306,9 +372,10 @@ struct NewConversationView: View {
         Task {
             defer { working = nil }
             do {
-                let roomID = try await model.client.createGroup(name: groupName, userIds: selected.map(\.userId))
+                guard let account = from?.id else { return }
+                let ref = try await model.messenger.createGroup(accountId: account, name: groupName, userIds: selected.map(\.userId))
                 dismiss()
-                model.navigation.open(roomID: roomID, scope: .rooms)
+                model.navigation.open(ref)
             } catch {
                 self.error = Copy.error(error)
             }

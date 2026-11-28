@@ -1,26 +1,38 @@
 import XeniaCore
 import SwiftUI
 
-/// The Mac window: conversations in the sidebar, the selected one beside it, a thread over it.
+/// The Mac window, as Mail lays out mailboxes: the lists in the sidebar (every account, each
+/// category, each account and its chats and rooms), the conversations of the one chosen beside
+/// it, and the open conversation on the right. With one account and no categories there's one
+/// list, so the sidebar starts hidden and the window looks as it always has.
 struct MacRootView: View {
     @Environment(AppModel.self) private var model
     @State private var columns = NavigationSplitViewVisibility.all
+    @State private var previousItem = SidebarItem.all
     /// Where the window was, so relaunching returns to the same list and conversation.
-    @SceneStorage("xenia.scope") private var savedScope = "chats"
-    @SceneStorage("xenia.room") private var savedRoom = ""
+    @SceneStorage("xenia.sidebar") private var savedSidebar = ""
+    @SceneStorage("xenia.conversation") private var savedConversation = ""
+
+    /// More than one list to choose from.
+    private var hasSidebar: Bool {
+        model.hasSeveralAccounts || !model.organize.categories.isEmpty
+    }
 
     var body: some View {
         @Bindable var navigation = model.navigation
         NavigationSplitView(columnVisibility: $columns) {
             MacSidebar()
-                .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 420)
+                .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 300)
+        } content: {
+            MacListColumn()
+                .navigationSplitViewColumnWidth(min: 260, ideal: 320, max: 440)
         } detail: {
-            if let roomID = navigation.selectedRoomID, model.room(roomID) != nil {
-                MacConversationDetail(roomID: roomID)
-                    .id(roomID)
-            } else if !model.roomsLoaded && model.rooms.isEmpty {
-                // Launching, or returning to a conversation while the list loads: wait quietly
-                // rather than flash "No Chat Selected".
+            if let ref = navigation.selected, model.conversation(ref) != nil, model.account(ref.accountId) != nil {
+                MacConversationDetail(ref: ref)
+                    .id(ref)
+            } else if !model.listsLoaded && model.together.list.isEmpty {
+                // Launching, or returning to a conversation while the lists load: wait quietly
+                // rather than flash "No Conversation Selected".
                 Color.clear
             } else {
                 NoConversationSelected()
@@ -31,26 +43,42 @@ struct MacRootView: View {
         }
         .errorAlert("Something Went Wrong", message: Bindable(model).errorMessage)
         .verificationSheet(isHost: model.navigation.sheet == nil && model.verification?.fromSettings != true)
-        .onChange(of: model.navigation.selectedRoomID) { _, roomID in
-            model.navigation.thread = nil
-            model.navigation.threadsRoomID = nil
-            model.navigation.detailsRoomID = nil
-            if model.navigation.searchRoomID != roomID { model.navigation.searchRoomID = nil }
+        .onChange(of: model.navigation.selected) { _, ref in
+            let navigation = model.navigation
+            navigation.thread = nil
+            navigation.threadsConversation = nil
+            navigation.detailsConversation = nil
+            if navigation.searchConversation != ref { navigation.searchConversation = nil }
             model.pushNotificationContext()
-            savedRoom = roomID ?? ""
+            savedConversation = ref?.key ?? ""
         }
-        // Search All Conversations brings back a hidden sidebar; the sidebar takes the request.
+        .onChange(of: model.navigation.sidebar) { _, item in
+            savedSidebar = item.key
+            // An account's Chats or Rooms is the filter's kind too; leaving one clears it.
+            if case .accountKind(_, let kind) = item {
+                model.setQuery(kind: .some(kind))
+            } else if case .accountKind = previousItem {
+                model.setQuery(kind: .some(nil))
+            }
+            previousItem = item
+        }
+        // Search All Conversations brings back a hidden column; the list takes the request.
         .onChange(of: model.navigation.menuRequest) { _, request in
-            if request == .findInSidebar { columns = .all }
+            if request == .findInSidebar, columns == .detailOnly { columns = .doubleColumn }
         }
-        .onChange(of: model.navigation.scope) { _, scope in
-            savedScope = scope == .rooms ? "rooms" : "chats"
+        .onChange(of: hasSidebar, initial: true) { _, has in
+            // A second account or a first category brings the sidebar out; back to one list, it goes.
+            if has, columns == .doubleColumn { columns = .all }
+            if !has, columns == .all { columns = .doubleColumn }
         }
         .onAppear {
-            guard model.navigation.selectedRoomID == nil else { return }
-            // In one list (maybe turned on from another device meanwhile) there's only Chats.
-            model.navigation.scope = savedScope == "rooms" && !model.isUnified ? .rooms : .chats
-            if !savedRoom.isEmpty { model.navigation.selectedRoomID = savedRoom }
+            guard model.navigation.selected == nil else { return }
+            if let item = SidebarItem(key: savedSidebar), MacSidebarItems.exists(item, model: model) {
+                model.navigation.sidebar = item
+            }
+            if let ref = ConversationRef(key: savedConversation), model.account(ref.accountId) != nil {
+                model.navigation.selected = ref
+            }
         }
         // Messages' toolbar carries no window title: the person in the middle says where you are.
         .toolbar(removing: .title)
@@ -59,94 +87,196 @@ struct MacRootView: View {
     }
 }
 
+/// The sidebar's lists, in the order ⌘1 to ⌘9 reach them.
+enum MacSidebarItems {
+    static func all(_ model: AppModel) -> [SidebarItem] {
+        [.all] + model.organize.categories.map { .category($0.id) } + (model.hasSeveralAccounts ? model.accounts.map { .account($0.id) } : [])
+    }
+
+    static func exists(_ item: SidebarItem, model: AppModel) -> Bool {
+        switch item {
+        case .all: true
+        case .category(let id): model.category(id) != nil
+        case .account(let id), .accountKind(let id, _): model.account(id) != nil
+        }
+    }
+
+    static func title(_ item: SidebarItem, model: AppModel) -> String {
+        switch item {
+        case .all: AccountsCopy.allMessages
+        case .category(let id): model.category(id)?.name ?? AccountsCopy.category
+        case .account(let id): model.account(id)?.displayTitle ?? AccountsCopy.account
+        case .accountKind(_, let kind): AccountsCopy.kindName(kind)
+        }
+    }
+}
+
 private struct NoConversationSelected: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let scope = model.navigation.scope
-        content(scope)
-            .toolbar { ComposeToolbarItem() }
-    }
-
-    private func content(_ scope: Scope) -> some View {
+        let account = model.navigation.sidebar.accountID
         ContentUnavailableView {
-            Label(scope == .chats ? "No Chat Selected" : "No Room Selected", systemImage: scope == .chats ? "bubble.left.and.bubble.right" : "number")
-        } description: {
-            Text(scope == .chats ? "Choose a chat in the sidebar, or start a new one." : "Choose a room in the sidebar, or browse your server’s rooms.")
+            Label("No Conversation Selected", systemImage: "bubble.left.and.bubble.right")
         } actions: {
-            if scope == .chats {
-                Button("New Message") { model.navigation.sheet = .newMessage }
-            } else {
-                Button("Browse Rooms") { model.navigation.sheet = .browseRooms }
+            if !model.accounts(where: \.directChats).isEmpty {
+                Button("New Message") { model.navigation.sheet = .newMessage(account) }
             }
         }
     }
 }
 
-/// The sidebar: Chats or Rooms, a find field that also searches people and messages, and the list.
+/// The sidebar: All Messages, the categories, then each account with its chats and rooms.
 private struct MacSidebar: View {
+    @Environment(AppModel.self) private var model
+    @SceneStorage("xenia.expandedAccounts") private var expandedKeys = ""
+
+    var body: some View {
+        let navigation = model.navigation
+        List(selection: Binding(get: { navigation.sidebar }, set: { if let item = $0 { navigation.sidebar = item } })) {
+            Section {
+                row(.all, title: AccountsCopy.allMessages, symbol: "tray.2", tint: .accentColor, unread: model.together.list.unread.total)
+                ForEach(model.organize.categories) { category in
+                    row(.category(category.id), title: category.name, symbol: category.symbolName, tint: category.tint,
+                        unread: model.categoryLists[category.id]?.list.unread.total ?? 0)
+                }
+            }
+            if model.hasSeveralAccounts {
+                Section(AccountsCopy.accounts) {
+                    ForEach(model.accounts, id: \.id) { account in
+                        let counts = model.accountLists[account.id]?.list.unread
+                        DisclosureGroup(isExpanded: expanded(account.id)) {
+                            row(.accountKind(account.id, .chats), title: AccountsCopy.chats,
+                                symbol: FilterMenu.symbol(.chats), tint: .secondary, unread: counts?.chats ?? 0)
+                            row(.accountKind(account.id, .rooms), title: AccountsCopy.rooms,
+                                symbol: FilterMenu.symbol(.rooms), tint: .secondary, unread: counts?.rooms ?? 0)
+                        } label: {
+                            accountRow(account, unread: counts?.total ?? 0)
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .toolbar(removing: .sidebarToggle)
+    }
+
+    private func row(_ item: SidebarItem, title: String, symbol: String, tint: Color, unread: UInt32) -> some View {
+        Label {
+            Text(title).lineLimit(1)
+        } icon: {
+            Image(systemName: symbol).foregroundStyle(tint)
+        }
+        .badge(Int(unread))
+        .tag(item)
+    }
+
+    private func accountRow(_ account: AccountInfo, unread: UInt32) -> some View {
+        Label {
+            HStack(spacing: Theme.Spacing.xs) {
+                Text(account.displayTitle).lineLimit(1)
+                if account.needsSignIn {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
+                        .help(AccountsCopy.signedOutTitle(account.displayTitle))
+                        .accessibilityLabel(Text(AccountsCopy.signedOutTitle(nil)))
+                }
+            }
+        } icon: {
+            Image(systemName: account.symbolName).foregroundStyle(account.tint)
+        }
+        .badge(Int(unread))
+        .tag(SidebarItem.account(account.id))
+        .contextMenu {
+            Button(AccountsCopy.markAllRead) { RoomActions(model: model).markAllRead([account.id], kind: nil) }
+            if account.needsSignIn {
+                Button(AccountsCopy.signInAgain) { model.navigation.sheet = .signInAgain(account.id) }
+            }
+        }
+    }
+
+    /// Accounts start folded; each remembers being opened, per window.
+    private func expanded(_ id: AccountId) -> Binding<Bool> {
+        Binding(
+            get: { expandedKeys.split(separator: ",").contains { $0 == id } },
+            set: { open in
+                var keys = Set(expandedKeys.split(separator: ",").map(String.init))
+                if open { keys.insert(id) } else { keys.remove(id) }
+                expandedKeys = keys.sorted().joined(separator: ",")
+            }
+        )
+    }
+}
+
+/// The middle column: the chosen list's name, a find field that also searches people and
+/// messages, the filter in effect, and the conversations.
+private struct MacListColumn: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var search = SearchModel()
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        @Bindable var navigation = model.navigation
-        let scope = navigation.scope
-        // The picker sits above the list, not over it: rows never scroll under it.
+        let navigation = model.navigation
+        let item = navigation.sidebar
         VStack(spacing: 0) {
-            if !model.isUnified {
-                ScopePicker(scope: $navigation.scope)
-                    .padding(.horizontal, Theme.Spacing.m)
-                    .padding(.bottom, Theme.Spacing.s)
+            if let notice = model.connectionNotice(for: item.source) {
+                ConnectionNotice(
+                    text: AccountsCopy.connection(notice.state, account: notice.account?.displayTitle) ?? "",
+                    isConnecting: notice.state == .connecting
+                )
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
-            if let notice = ConnectionCopy.subtitle(model.connectionNotice) {
-                ConnectionNotice(text: notice, isConnecting: model.connectionNotice == .connecting)
-                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-            }
+            FilterChips()
+                .padding(.horizontal, Theme.Spacing.m)
+                .padding(.bottom, model.query.isPlain ? 0 : Theme.Spacing.s)
             Group {
                 if search.trimmed.isEmpty {
-                    ConversationList(scope: scope, isArchive: navigation.isShowingArchive)
+                    ConversationListView(source: item.source, isArchive: navigation.isShowingArchive)
                 } else {
-                    SearchResultsList(search: search, openRoom: open)
+                    SearchResultsList(search: search) { ref, eventID in open(ref, eventID) }
                 }
             }
             .scrollEdgeEffectStyle(.soft, for: .top)
         }
-        .searchable(text: $search.query, placement: .sidebar, prompt: "Search")
+        .navigationTitle(MacSidebarItems.title(item, model: model))
+        .searchable(text: Bindable(search).query, placement: .sidebar, prompt: "Search")
         .searchFocused($searchFocused)
         // Return opens the top conversation, as Mail's search opens the first match.
         .onSubmit(of: .search) {
-            if let first = search.conversations.first { open(first.id, first.scope, nil) }
+            if let first = search.conversations.first { open(first.ref, nil) }
         }
         .task(id: search.query) { await search.run(model: model) }
         .onChange(of: model.navigation.menuRequest, initial: true) { _, request in
             guard request == .findInSidebar else { return }
             model.navigation.menuRequest = nil
-            // After the sidebar comes back, if it was hidden.
+            // After the column comes back, if it was hidden.
             Task { searchFocused = true }
         }
-        .animation(Theme.Motion.panel, value: model.connectionNotice)
-        .toolbar(removing: .sidebarToggle)
+        .animation(Theme.Motion.panel, value: model.connectionNotices)
+        .animation(Theme.Motion.row, value: model.query)
         .toolbar {
-            // As in Messages, the sidebar keeps only the filter; compose heads the conversation.
             ToolbarSpacer(.flexible)
             ToolbarItem {
-                FilterMenu(scope: scope)
+                FilterMenu(source: item.source)
                     .menuIndicator(.hidden)
-                    .help("Show All, Unread or Pinned")
+                    .help("Filter")
+            }
+            ToolbarItem {
+                ComposeMenu(account: item.accountID)
+                    .help("New Message (⌘N)")
             }
         }
     }
 
-    private func open(_ roomID: String, _ scope: Scope, _ eventID: String?) {
-        model.navigation.open(roomID: roomID, scope: scope, eventID: eventID)
+    private func open(_ ref: ConversationRef, _ eventID: String?) {
+        model.navigation.open(ref, eventID: eventID)
         search.query = ""
         searchFocused = false
     }
 }
 
-/// Under the search field while the connection isn't normal: what's happening, quietly. (The
+/// Under the search field while a connection isn't normal: what's happening, quietly. (The
 /// window's title is the conversation's, so this can't be its subtitle.)
 private struct ConnectionNotice: View {
     let text: String
@@ -172,77 +302,15 @@ private struct ConnectionNotice: View {
     }
 }
 
-/// Chats and Rooms, full width under the search field, each with a dot when something in it is
-/// new. The stock segmented control keeps its own narrow width in a sidebar, so this draws the
-/// same track and thumb itself.
-private struct ScopePicker: View {
-    @Binding var scope: Scope
-    @Environment(AppModel.self) private var model
-    @Environment(\.colorScheme) private var colorScheme
-    @Namespace private var thumb
-
-    /// White on the light track; a lighter gray on the dark one, as a selected segment is drawn.
-    private var thumbFill: Color {
-        colorScheme == .dark ? Color.white.opacity(0.2) : .white
-    }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            segment("Chats", value: .chats)
-            segment("Rooms", value: .rooms)
-        }
-        .padding(2)
-        .background(.fill.tertiary, in: .capsule)
-        .animation(Theme.Motion.flip, value: scope)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("Show"))
-    }
-
-    private func segment(_ title: LocalizedStringKey, value: Scope) -> some View {
-        let selected = scope == value
-        let unread = (model.unreadTotals[value] ?? 0) > 0
-        return Button {
-            scope = value
-        } label: {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                if unread {
-                    Circle()
-                        .fill(.tint)
-                        .frame(width: 6, height: 6)
-                        .accessibilityHidden(true)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 24)
-            .contentShape(.capsule)
-            .background {
-                if selected {
-                    Capsule()
-                        .fill(thumbFill)
-                        .shadow(color: .black.opacity(colorScheme == .dark ? 0.3 : 0.12), radius: 1.5, y: 0.5)
-                        .matchedGeometryEffect(id: "thumb", in: thumb)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(selected ? .primary : .secondary)
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
-        .accessibilityValue(unread ? Text("Unread") : Text(""))
-        .help(value == .chats ? "Chats (⌘1)" : "Rooms (⌘2)")
-    }
-}
-
 /// A conversation in the detail column: a thread opens over it, Threads and Details in popovers.
 /// As in Messages, the person or room sits in the middle of the toolbar; clicking it shows
 /// Details.
 private struct MacConversationDetail: View {
-    let roomID: String
+    let ref: ConversationRef
 
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var leaving: RoomSummary?
+    @State private var leaving: ConversationSummary?
     @State private var viewer = MediaViewerState()
     @State private var searchBeside = true
     @State private var searchState = ConversationSearchState()
@@ -250,14 +318,14 @@ private struct MacConversationDetail: View {
     private nonisolated static let searchWidth: CGFloat = 340
 
     var body: some View {
-        @Bindable var navigation = model.navigation
-        let room = model.room(roomID)
+        let navigation = model.navigation
+        let room = model.conversation(ref)
         let focus: TimelineFocus = navigation.focusedEventID.map { .event(eventId: $0) } ?? .live
-        ConversationView(roomID: roomID, focus: focus) { root in
-            navigation.openThread(roomID: roomID, root: root)
+        ConversationView(ref: ref, focus: focus) { root in
+            navigation.openThread(ref, root: root)
         }
         .id(focus)
-        .threadPresentation(roomID: roomID)
+        .threadPresentation(ref)
         // Beside the conversation, as threads open: a result scrolls the timeline to it and
         // the results stay for the next. Over it in a narrow window; a thread opened here takes
         // the place.
@@ -267,11 +335,12 @@ private struct MacConversationDetail: View {
         .overlay(alignment: .trailing) {
             if !searchBeside { searchPanel }
         }
-        .animation(Theme.Motion.panel, value: navigation.searchRoomID)
+        .animation(Theme.Motion.panel, value: navigation.searchConversation)
         .onGeometryChange(for: Bool.self) { $0.size.width >= Self.searchWidth + 560 } action: { searchBeside = $0 }
         .overlay { MediaViewer(state: viewer) }
         .environment(\.mediaViewer, viewer)
-        .onChange(of: roomID) { viewer.closeNow() }
+        .environment(\.accountID, ref.accountId)
+        .onChange(of: ref) { viewer.closeNow() }
         // The window keeps the name (the Window menu lists it); the toolbar shows the person.
         .navigationTitle(room?.name ?? "")
         .toolbar {
@@ -284,7 +353,7 @@ private struct MacConversationDetail: View {
         .onChange(of: navigation.menuRequest) { _, request in
             guard request == .leave else { return }
             navigation.menuRequest = nil
-            leaving = model.room(roomID)
+            leaving = model.conversation(ref)
         }
         .leaveConfirmation($leaving)
         .continuesOnOtherDevices(room)
@@ -296,8 +365,8 @@ private struct MacConversationDetail: View {
     @ViewBuilder
     private var searchPanel: some View {
         let navigation = model.navigation
-        if navigation.searchRoomID == roomID, navigation.thread?.roomID != roomID {
-            ConversationSearchView(roomID: roomID, state: searchState) { eventID in
+        if navigation.searchConversation == ref, navigation.thread?.conversation != ref {
+            ConversationSearchView(ref: ref, state: searchState) { eventID in
                 // The same result again scrolls back to it.
                 if navigation.focusedEventID == eventID {
                     navigation.focusedEventID = nil
@@ -306,7 +375,7 @@ private struct MacConversationDetail: View {
                     navigation.focusedEventID = eventID
                 }
             } close: {
-                navigation.searchRoomID = nil
+                navigation.searchConversation = nil
             }
             .frame(width: Self.searchWidth)
             .background(.background)
@@ -322,69 +391,69 @@ private struct MacConversationDetail: View {
     }
 
     @ToolbarContentBuilder
-    private func conversationToolbar(room: RoomSummary?) -> some ToolbarContent {
-        @Bindable var navigation = model.navigation
-        ComposeToolbarItem()
+    private func conversationToolbar(room: ConversationSummary?) -> some ToolbarContent {
+        let navigation = model.navigation
+        let can = model.account(ref.accountId)?.capabilities
         ToolbarItem(placement: .principal) {
-            ConversationTitle(room: room) { toggleDetails() }
+            ConversationTitle(room: room, encryption: model.encryptionState(ref)) { toggleDetails() }
                 .popover(isPresented: showingDetails, arrowEdge: .bottom) {
-                    ConversationInfoView(roomID: roomID) {
-                        navigation.detailsRoomID = nil
-                        navigation.threadsRoomID = roomID
+                    ConversationInfoView(ref: ref) {
+                        navigation.detailsConversation = nil
+                        navigation.threadsConversation = ref
                     } openSearch: {
-                        navigation.detailsRoomID = nil
-                        navigation.searchRoomID = roomID
+                        navigation.detailsConversation = nil
+                        navigation.searchConversation = ref
                     }
                     .frame(width: 340, height: 480)
                 }
         }
         // The photo and pill are the title; no glass capsule around them.
         .sharedBackgroundVisibility(.hidden)
-        if room?.isInvite != true {
+        if room?.isInvite != true, can?.threads == true {
             ToolbarItem(placement: .primaryAction) {
                 Button("Threads", systemImage: "bubble.left.and.text.bubble.right") {
-                    navigation.mentionsRoomID = nil
-                    navigation.threadsRoomID = navigation.threadsRoomID == nil ? roomID : nil
+                    navigation.mentionsConversation = nil
+                    navigation.threadsConversation = navigation.threadsConversation == nil ? ref : nil
                 }
                 .help("Show All Threads (⇧⌘T)")
                 .popover(isPresented: Binding(
-                    get: { navigation.threadsRoomID == roomID },
-                    set: { if !$0 { navigation.threadsRoomID = nil } }
+                    get: { navigation.threadsConversation == ref },
+                    set: { if !$0 { navigation.threadsConversation = nil } }
                 ), arrowEdge: .bottom) {
-                    ThreadListView(roomID: roomID) { root in
-                        navigation.threadsRoomID = nil
-                        navigation.openThread(roomID: roomID, root: root)
+                    ThreadListView(ref: ref) { root in
+                        navigation.threadsConversation = nil
+                        navigation.openThread(ref, root: root)
                     }
                     .frame(width: 380, height: 460)
                 }
             }
-            // In a chat with one person, every message is to you: nothing to list.
-            if room?.isDm != true {
-                // Each its own circle, with room between, as Messages spaces its buttons.
-                ToolbarSpacer(.fixed, placement: .primaryAction)
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        navigation.threadsRoomID = nil
-                        navigation.mentionsRoomID = navigation.mentionsRoomID == nil ? roomID : nil
-                    } label: {
-                        MentionsButtonLabel(unread: room?.mentionCount ?? 0)
-                    }
-                    .help("Show Mentions (⇧⌘M)")
-                    .popover(isPresented: Binding(
-                        get: { navigation.mentionsRoomID == roomID },
-                        set: { if !$0 { navigation.mentionsRoomID = nil } }
-                    ), arrowEdge: .bottom) {
-                        MentionListView(roomID: roomID) { destination in
-                            navigation.mentionsRoomID = nil
-                            switch destination {
-                            case .message(let eventID):
-                                navigation.open(roomID: roomID, scope: room?.scope ?? .rooms, eventID: eventID)
-                            case .thread(let root):
-                                navigation.openThread(roomID: roomID, root: root)
-                            }
+        }
+        // In a chat with one person, every message is to you: nothing to list.
+        if room?.isInvite != true, room?.isDm != true, can?.mentionsList == true {
+            // Each its own circle, with room between, as Messages spaces its buttons.
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    navigation.threadsConversation = nil
+                    navigation.mentionsConversation = navigation.mentionsConversation == nil ? ref : nil
+                } label: {
+                    MentionsButtonLabel(unread: room?.mentionCount ?? 0)
+                }
+                .help("Show Mentions (⇧⌘M)")
+                .popover(isPresented: Binding(
+                    get: { navigation.mentionsConversation == ref },
+                    set: { if !$0 { navigation.mentionsConversation = nil } }
+                ), arrowEdge: .bottom) {
+                    MentionListView(ref: ref) { destination in
+                        navigation.mentionsConversation = nil
+                        switch destination {
+                        case .message(let eventID):
+                            navigation.open(ref, eventID: eventID)
+                        case .thread(let root):
+                            navigation.openThread(ref, root: root)
                         }
-                        .frame(width: 380, height: 460)
                     }
+                    .frame(width: 380, height: 460)
                 }
             }
         }
@@ -393,23 +462,26 @@ private struct MacConversationDetail: View {
     private var showingDetails: Binding<Bool> {
         let navigation = model.navigation
         return Binding(
-            get: { navigation.detailsRoomID == roomID },
-            set: { if !$0 { navigation.detailsRoomID = nil } }
+            get: { navigation.detailsConversation == ref },
+            set: { if !$0 { navigation.detailsConversation = nil } }
         )
     }
 
     private func toggleDetails() {
         let navigation = model.navigation
-        navigation.detailsRoomID = navigation.detailsRoomID == roomID ? nil : roomID
+        navigation.detailsConversation = navigation.detailsConversation == ref ? nil : ref
     }
 }
 
 /// The person or room in the middle of the toolbar, as in Messages: their photo, and their name
-/// on a small glass pill tucked under it, which reads over messages scrolling beneath.
+/// on a small glass pill tucked under it, which reads over messages scrolling beneath. An open
+/// lock on the pill says the conversation isn't end-to-end encrypted.
 private struct ConversationTitle: View {
-    let room: RoomSummary?
+    let room: ConversationSummary?
+    let encryption: EncryptionState?
     let action: () -> Void
 
+    @Environment(AppModel.self) private var model
     @State private var hovering = false
 
     var body: some View {
@@ -436,7 +508,8 @@ private struct ConversationTitle: View {
     @ViewBuilder
     private var avatar: some View {
         if let room {
-            AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: 34, isRoom: room.isRoom)
+            ConversationAvatar(room: room, size: 34)
+                .environment(\.showsAccountBadges, model.hasSeveralAccounts)
         } else {
             Color.clear.frame(width: 34, height: 34)
         }
@@ -445,6 +518,12 @@ private struct ConversationTitle: View {
     /// The chevron points down: the details open below, in a popover.
     private var namePill: some View {
         HStack(spacing: 3) {
+            if encryption?.isKnownUnencrypted == true {
+                Image(systemName: "lock.open.fill")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(Text(AccountsCopy.notEncrypted))
+            }
             Text(room?.name ?? "")
                 .font(.system(size: 11, weight: .semibold))
                 .lineLimit(1)
@@ -460,19 +539,3 @@ private struct ConversationTitle: View {
         .glassEffect(.regular, in: .capsule)
     }
 }
-
-/// Compose, at the head of the conversation column as in Messages.
-private struct ComposeToolbarItem: ToolbarContent {
-    @Environment(AppModel.self) private var model
-
-    var body: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            Button("New Message", systemImage: "square.and.pencil") {
-                model.navigation.sheet = model.navigation.scope == .chats ? .newMessage : .newGroup
-            }
-            .help(model.navigation.scope == .chats ? "New Message (⌘N)" : "New Group (⇧⌘N)")
-        }
-    }
-}
-
-

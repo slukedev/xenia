@@ -5,6 +5,7 @@ import SwiftUI
 /// recovery key. New encryption keys make this device the verified one; what's lost is said first.
 struct ResetEncryptionView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     @Environment(\.dismiss) private var dismiss
     @State private var password = ""
     @State private var working = false
@@ -101,11 +102,12 @@ struct ResetEncryptionView: View {
         Task {
             defer { working = false }
             do {
-                let key = try await model.client.resetEncryptionIdentity(password: typed)
-                newKeyOffersCloud = model.rememberRecoveryKey(key)
+                guard let accountID, let matrix = model.matrix(accountID) else { return }
+                let key = try await matrix.resetEncryptionIdentity(password: typed)
+                newKeyOffersCloud = model.rememberRecoveryKey(key, for: accountID)
                 password = ""
                 withAnimation(Theme.Motion.row) { newKey = key }
-                model.refreshDevices()
+                model.refreshDevices(for: accountID)
             } catch {
                 self.error = Copy.error(error)
             }

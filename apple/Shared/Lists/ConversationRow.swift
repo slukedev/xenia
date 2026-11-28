@@ -4,14 +4,19 @@ import SwiftUI
 /// One conversation in a list: who, when, and the latest words, with a leading dot when there's
 /// something new (an orange "@" when someone mentioned you).
 struct ConversationRow: View {
-    let room: RoomSummary
+    let room: ConversationSummary
     /// The Mac's sidebar draws a hairline under the text, as Messages does, except beside the
     /// selected row.
     var showsSeparator = false
 
+    @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.reservesUnreadSpace) private var reservesUnreadSpace
+    @Environment(\.showsAccountBadges) private var showsAccountBadges
     @Environment(\.dayClock) private var clock
+
+    /// What the row shows: the summary, with a change just made to it.
+    private var shown: ShownConversation { model.shown(room) }
 
     var body: some View {
         Group {
@@ -47,7 +52,7 @@ struct ConversationRow: View {
     private var accessibilityLayout: some View {
         HStack(alignment: .top, spacing: reservesUnreadSpace ? unreadGap : 0) {
             if reservesUnreadSpace {
-                UnreadMark(kind: room.unreadKind)
+                UnreadMark(kind: shown.unreadKind)
                     .frame(height: Theme.Metrics.rowAvatar)
             }
             accessibilityStack
@@ -57,9 +62,9 @@ struct ConversationRow: View {
     private var accessibilityStack: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
             HStack(spacing: Theme.Spacing.s) {
-                AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: Theme.Metrics.rowAvatar, isRoom: room.isRoom)
+                ConversationAvatar(room: room, size: Theme.Metrics.rowAvatar)
                     .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
-                if room.isMuted {
+                if shown.isMuted {
                     Image(systemName: "bell.slash.fill").foregroundStyle(.secondary)
                 }
             }
@@ -79,7 +84,7 @@ struct ConversationRow: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(4)
             if room.isInvite {
-                InviteButtons(roomID: room.id)
+                InviteButtons(ref: room.ref)
             }
         }
     }
@@ -87,10 +92,10 @@ struct ConversationRow: View {
     private var standardLayout: some View {
         HStack(alignment: .center, spacing: reservesUnreadSpace ? unreadGap : 0) {
             if reservesUnreadSpace {
-                UnreadMark(kind: room.unreadKind)
+                UnreadMark(kind: shown.unreadKind)
             }
             HStack(alignment: .center, spacing: Theme.Spacing.m) {
-                AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: Theme.Metrics.rowAvatar, isRoom: room.isRoom)
+                ConversationAvatar(room: room, size: Theme.Metrics.rowAvatar)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.xs) {
                         Text(room.name)
@@ -121,7 +126,7 @@ struct ConversationRow: View {
                             // An invitation's one line sits right on its buttons, not a blank line above.
                             .lineLimit(previewLines, reservesSpace: previewLines > 1 && !room.isInvite)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if room.isMuted {
+                        if shown.isMuted {
                             // Where Messages puts it: under the time, at the end of the preview.
                             Image(systemName: "bell.slash.fill")
                                 .font(.footnote)
@@ -130,7 +135,7 @@ struct ConversationRow: View {
                         }
                     }
                     if room.isInvite {
-                        InviteButtons(roomID: room.id)
+                        InviteButtons(ref: room.ref)
                             .padding(.top, Theme.Spacing.xs)
                     }
                 }
@@ -140,13 +145,16 @@ struct ConversationRow: View {
 
     private var accessibilityText: Text {
         var parts = [room.name]
-        switch room.unreadKind {
+        if showsAccountBadges, let account = model.account(room.accountId) {
+            parts.append(AccountsCopy.inAccount(account.displayTitle))
+        }
+        switch shown.unreadKind {
         case .mention: parts.append(String(localized: "Mentions you"))
         case .unread: parts.append(String(localized: "Unread"))
         case .none: break
         }
         if room.isRoom { parts.append(room.isPublic ? String(localized: "Public room") : String(localized: "Room")) }
-        if room.isMuted { parts.append(String(localized: "Muted")) }
+        if shown.isMuted { parts.append(String(localized: "Muted")) }
         // What the row shows, in the order it shows it.
         if let draft = room.draft {
             parts.append(String(localized: "Draft: \(draft)"))
@@ -213,6 +221,48 @@ extension EnvironmentValues {
     /// Rows keep a column for the unread dot only while something in the list is unread, so a
     /// caught-up list isn't indented for dots it doesn't have.
     @Entry var reservesUnreadSpace = true
+    /// A list showing more than one account's conversations marks each with its account.
+    @Entry var showsAccountBadges = false
+    /// Rows offer swipe actions; on the account pages, where swiping turns the page, they don't.
+    @Entry var allowsRowSwipes = true
+}
+
+/// A conversation's photo, wearing its account's badge in lists that mix accounts.
+struct ConversationAvatar: View {
+    let room: ConversationSummary
+    let size: CGFloat
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.showsAccountBadges) private var showsAccountBadges
+
+    var body: some View {
+        AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: size, isRoom: room.isRoom, account: room.accountId)
+            .overlay(alignment: .bottomTrailing) {
+                if showsAccountBadges, let account = model.account(room.accountId) {
+                    AccountBadge(tint: account.tint, symbol: account.symbolName, side: size * 0.36)
+                        .offset(x: size * 0.06, y: size * 0.06)
+                }
+            }
+    }
+}
+
+/// An account's mark on a photo: its symbol on its color, ringed in the background so it reads
+/// over any photo.
+struct AccountBadge: View {
+    let tint: Color
+    let symbol: String
+    let side: CGFloat
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: side * 0.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: side, height: side)
+            .background(tint.gradient, in: .circle)
+            .padding(side * 0.1)
+            .background(.background, in: .circle)
+            .accessibilityHidden(true)
+    }
 }
 
 /// Beside a room's name: a room, not a person, the way Messages marks a business. Public rooms,
@@ -231,7 +281,7 @@ struct RoomBadge: View {
 
 /// The preview line: a draft first (in red, as Mail does), a failed send, or the latest message.
 private struct PreviewLine: View {
-    let room: RoomSummary
+    let room: ConversationSummary
 
     var body: some View {
         if let draft = room.draft {

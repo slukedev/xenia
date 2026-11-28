@@ -128,7 +128,7 @@ enum Copy {
     // MARK: Conversation rows
 
     /// The second line of a conversation row.
-    static func preview(_ room: RoomSummary) -> String {
+    static func preview(_ room: ConversationSummary) -> String {
         switch room.preview {
         case .invite(let inviter):
             return inviter.map { String(localized: "\($0) invited you") } ?? String(localized: "You were invited")
@@ -177,8 +177,22 @@ enum Copy {
             return String(localized: "Too many attempts. Wait a moment and try again.")
         case .ServerUnreachable:
             return String(localized: "Xenia can’t reach the server. Check the address and your internet connection, then try again.")
-        case .NotAMatrixServer:
-            return String(localized: "That address doesn’t lead to a Matrix server. Check it and try again.")
+        case .NotAServer:
+            return String(localized: "That address doesn’t lead to a server Xenia can use. Check it and try again.")
+        case .CertificateInvalid:
+            return String(localized: "The server’s certificate isn’t valid, so Xenia won’t connect to it. Contact its administrator.")
+        case .UnknownAccount:
+            return String(localized: "That account isn’t on this device any more.")
+        case .Unsupported:
+            return String(localized: "This account can’t do that.")
+        case .RegistrationClosed:
+            return String(localized: "This server isn’t taking new accounts. Try another server or ask for an invitation.")
+        case .UsernameTaken:
+            return String(localized: "That name is taken. Try another one.")
+        case .WeakPassword:
+            return String(localized: "Choose a longer password with a mix of letters, numbers and symbols.")
+        case .InviteInvalid:
+            return String(localized: "That invitation has expired or was already used. Ask for a new one.")
         case .InsecureServer:
             return String(localized: "This server doesn’t use a secure connection, so Xenia won’t send your password to it. Use its https address.")
         case .SlidingSyncUnsupported:

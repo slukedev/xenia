@@ -9,6 +9,7 @@ struct LinkPreviewCard: View {
     let message: TimelineMessage
 
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     @Environment(\.openURL) private var openURL
     @Environment(\.conversationContext) private var context
     @State private var image: PlatformImage?
@@ -63,7 +64,7 @@ struct LinkPreviewCard: View {
         .buttonStyle(.plain)
         .task(id: preview.image) {
             guard let source = preview.image, image == nil else { return }
-            image = await model.linkPreviews.image(for: source)
+            image = await model.linkPreviews.image(for: source, account: accountID)
         }
         #if os(macOS)
         .help(preview.url)

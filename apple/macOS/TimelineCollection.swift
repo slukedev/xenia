@@ -191,6 +191,7 @@ struct TimelineCollection: NSViewRepresentable {
             .frame(maxWidth: .infinity, alignment: .top)
             .environment(model)
             .environment(parent.conversation)
+            .environment(\.accountID, parent.conversation.ref.accountId)
             .environment(\.conversationContext, rowContext)
             // Hosted rows don't inherit the window's environment: links in bubbles open in Xenia.
             .environment(\.openURL, OpenURLAction { [links = model.links] in links.handle($0) })
@@ -240,10 +241,12 @@ struct TimelineCollection: NSViewRepresentable {
             var changed: Set<String> = []
             let context = rowContext
             let contextChanged = shownContext.map { !$0.sameLayout(as: context) } ?? false
-            if rowsChanged || contextChanged || rowsByID.count != nextRows.count {
-                for (id, row) in nextRows where rowsByID[id] != nil && (contextChanged || rowsByID[id] != row) {
-                    changed.insert(id)
-                }
+            // Which rows changed in place was worked out as they arrived, off the main thread.
+            let changedInPlace = conversation.takeChangedRows()
+            if contextChanged {
+                changed = Set(nextRows.keys.filter { rowsByID[$0] != nil })
+            } else if rowsChanged || rowsByID.count != nextRows.count {
+                changed = changedInPlace.filter { rowsByID[$0] != nil && nextRows[$0] != nil }
             }
             if contextChanged { changed.formUnion(Item.all) }
             _ = conversation.layoutRevision

@@ -3,7 +3,7 @@ import SwiftUI
 
 /// A conversation or a thread: the timeline, newest at the bottom, and the composer.
 struct ConversationView: View {
-    let roomID: String
+    let ref: ConversationRef
     let focus: TimelineFocus
     /// Opens a thread from its root, over the conversation.
     var openThread: (String) -> Void = { _ in }
@@ -12,19 +12,20 @@ struct ConversationView: View {
     @State private var conversation: ConversationModel
     @State private var isOpen = false
 
-    init(roomID: String, focus: TimelineFocus = .live, openThread: @escaping (String) -> Void = { _ in }) {
-        self.roomID = roomID
+    init(ref: ConversationRef, focus: TimelineFocus = .live, openThread: @escaping (String) -> Void = { _ in }) {
+        self.ref = ref
         self.focus = focus
         self.openThread = openThread
-        _conversation = State(initialValue: ConversationModel(roomID: roomID, focus: focus))
+        _conversation = State(initialValue: ConversationModel(ref: ref, focus: focus))
     }
 
     var body: some View {
         TimelineScroll(conversation: conversation, openThread: openThread)
             .environment(conversation)
+            .environment(\.accountID, ref.accountId)
             .task {
-                // Opened from the saved list at launch: the session is still on its way.
-                await model.session.wait()
+                // Opened from the saved list at launch: its account is still on its way.
+                await model.gate.wait(for: ref.accountId)
                 guard !Task.isCancelled else { return }
                 await conversation.open(model: model)
                 isOpen = true
@@ -34,7 +35,7 @@ struct ConversationView: View {
             .onDisappear { conversation.close() }
             .errorAlert("Something Went Wrong", message: $conversation.errorMessage)
             .sheet(item: $conversation.forwarding) { message in
-                ForwardSheet(message: message, fromRoomID: roomID)
+                ForwardSheet(message: message, from: ref)
                     .environment(conversation)
             }
             .sheet(item: $conversation.reporting) { message in
@@ -93,7 +94,7 @@ struct ConversationView: View {
     /// Files dropped on this conversation's row in the sidebar, sent as a drop on it would be.
     private func sendDroppedFiles() {
         guard isOpen, conversation.threadRoot == nil else { return }
-        let files = model.navigation.takeDroppedFiles(for: roomID)
+        let files = model.navigation.takeDroppedFiles(for: ref)
         if !files.isEmpty { conversation.sendFiles(files) }
     }
 }
@@ -116,7 +117,7 @@ private struct TimelineScroll: View {
     @State private var isVisible = false
 
     var body: some View {
-        let room = model.room(conversation.roomID)
+        let room = model.conversation(conversation.ref)
         let context = ConversationContext(
             isGroup: !(room?.isDm ?? false),
             isThread: conversation.threadRoot != nil,
@@ -168,7 +169,7 @@ private struct TimelineScroll: View {
             .onAppear {
                 isVisible = true
                 if isNearBottom { markReadIfVisible() }
-                previewer.attach(media: model.media)
+                previewer.attach(media: model.media, account: conversation.ref.accountId)
                 previewer.attachments = { [conversation] in MessageAttachment.all(in: conversation.rows) }
                 #if os(macOS)
                 previewer.viewer = mediaViewer
@@ -198,10 +199,10 @@ private struct TimelineScroll: View {
             .onChange(of: model.navigation.thread) { _, thread in
                 if thread == nil, isNearBottom { markReadIfVisible() }
             }
-            .task(id: conversation.roomID) {
-                await model.session.wait()
+            .task(id: conversation.ref) {
+                await model.gate.wait(for: ref.accountId)
                 guard !Task.isCancelled else { return }
-                members = (try? await model.client.members(roomId: conversation.roomID)) ?? []
+                members = (try? await model.messenger.members(conversation: conversation.ref)) ?? []
             }
             #if os(macOS)
             .onChange(of: model.navigation.menuRequest) { _, request in
@@ -292,7 +293,7 @@ private struct TimelineScroll: View {
         // until Xenia comes to the front, as in Messages.
         // A thread open over this conversation covers it, though it stays on screen.
         let isCovered = conversation.threadRoot == nil && model.navigation.threadCoversConversation
-            && model.navigation.thread?.roomID == conversation.roomID
+            && model.navigation.thread?.conversation == conversation.ref
         guard isVisible, !isCovered, scenePhase == .active, model.isActive, conversation.isReady, conversation.isAtEnd else { return }
         conversation.markRead()
     }
@@ -353,7 +354,7 @@ private extension ConversationModel.Feedback {
 
 /// Where the composer would be, for an invitation: what it is, and the answer.
 private struct InvitationBar: View {
-    let room: RoomSummary
+    let room: ConversationSummary
 
     var body: some View {
         VStack(spacing: Theme.Spacing.s) {
@@ -361,7 +362,7 @@ private struct InvitationBar: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            InviteButtons(roomID: room.id, inRow: false)
+            InviteButtons(ref: room.ref, inRow: false)
                 .controlSize(.large)
         }
         .frame(maxWidth: .infinity)

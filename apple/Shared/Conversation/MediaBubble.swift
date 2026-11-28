@@ -14,6 +14,7 @@ struct MediaBubble: View {
     var isGif = false
 
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     @Environment(\.conversationContext) private var context
     @Environment(\.displayScale) private var scale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -205,7 +206,7 @@ struct MediaBubble: View {
         // download the whole video just to fail decoding it.
         if isVideo && media.thumbnail == nil { return }
         let source = media.thumbnail ?? media.source
-        image = await model.media.thumbnail(source, width: size.width, height: size.height, scale: scale)
+        image = await model.media.thumbnail(source, width: size.width, height: size.height, scale: scale, account: accountID)
     }
 
     private var opening: Bool { context.previewer?.openingID == message.id }
@@ -251,6 +252,7 @@ struct StickerView: View {
     let media: MediaInfo
 
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     @Environment(\.displayScale) private var scale
     @State private var image: PlatformImage?
 
@@ -265,7 +267,7 @@ struct StickerView: View {
         .frame(width: 140, height: 140)
         .task(id: media.source) {
             image = nil
-            image = await model.media.thumbnail(media.thumbnail ?? media.source, width: 140, height: 140, scale: scale)
+            image = await model.media.thumbnail(media.thumbnail ?? media.source, width: 140, height: 140, scale: scale, account: accountID)
         }
         .accessibilityLabel(Text("Sticker"))
     }

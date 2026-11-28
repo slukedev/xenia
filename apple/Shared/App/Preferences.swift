@@ -13,7 +13,7 @@ final class Preferences {
     /// Every setting follows you across devices through iCloud.
     nonisolated static let syncedKeys = [
         "mentionsTimeSensitive", "showPreviews", "roomsNotifyForAll", "sounds", "sendReadReceipts",
-        "showMembershipChanges", "unifiedList", "sendTypingNotifications", "colorCodePeople", "sectionedList",
+        "showMembershipChanges", "sendTypingNotifications", "colorCodePeople",
         "linkPreviews", "linkPreviewsEncrypted", "syncDrafts",
     ]
     // Shared with the notification extension on iPhone, which reads previews, sounds and Time
@@ -31,12 +31,8 @@ final class Preferences {
     var sendReadReceipts: Bool { didSet { save(sendReadReceipts, "sendReadReceipts") } }
     /// Conversations show people joining, leaving and changing their names.
     var showMembershipChanges: Bool { didSet { save(showMembershipChanges, "showMembershipChanges") } }
-    /// Chats and rooms in one list, as Messages shows them; off, they're two lists.
-    var unifiedList: Bool { didSet { save(unifiedList, "unifiedList") } }
     /// Show typing to others.
     var sendTypingNotifications: Bool { didSet { save(sendTypingNotifications, "sendTypingNotifications") } }
-    /// With chats and rooms together, they're split under Chats and Rooms headings.
-    var sectionedList: Bool { didSet { save(sectionedList, "sectionedList") } }
     /// Each person's name and initials wear their own color; off, they're gray, as in Messages.
     var colorCodePeople: Bool { didSet { save(colorCodePeople, "colorCodePeople") } }
     /// Links show a card with the page's title and image, read by your server.
@@ -72,9 +68,7 @@ final class Preferences {
         sendReadReceipts = read("sendReadReceipts", true)
         sendTypingNotifications = read("sendTypingNotifications", true)
         showMembershipChanges = read("showMembershipChanges", true)
-        unifiedList = read("unifiedList", false)
         colorCodePeople = read("colorCodePeople", false)
-        sectionedList = read("sectionedList", false)
         linkPreviews = read("linkPreviews", true)
         linkPreviewsEncrypted = read("linkPreviewsEncrypted", false)
         syncDrafts = read("syncDrafts", true)
@@ -99,10 +93,8 @@ final class Preferences {
         case "sounds": sounds = value
         case "sendReadReceipts": sendReadReceipts = value
         case "showMembershipChanges": showMembershipChanges = value
-        case "unifiedList": unifiedList = value
         case "sendTypingNotifications": sendTypingNotifications = value
         case "colorCodePeople": colorCodePeople = value
-        case "sectionedList": sectionedList = value
         case "linkPreviews": linkPreviews = value
         case "linkPreviewsEncrypted": linkPreviewsEncrypted = value
         case "syncDrafts": syncDrafts = value
@@ -118,33 +110,12 @@ final class Preferences {
         case "sounds": sounds
         case "sendReadReceipts": sendReadReceipts
         case "showMembershipChanges": showMembershipChanges
-        case "unifiedList": unifiedList
         case "sendTypingNotifications": sendTypingNotifications
         case "colorCodePeople": colorCodePeople
-        case "sectionedList": sectionedList
         case "linkPreviews": linkPreviews
         case "linkPreviewsEncrypted": linkPreviewsEncrypted
         case "syncDrafts": syncDrafts
         default: nil
         }
     }
-
-    /// How chats and rooms are listed, stored as the two settings above so older versions keep
-    /// reading "together" correctly.
-    var listLayout: ListLayout {
-        get { unifiedList ? (sectionedList ? .sections : .together) : .separate }
-        set {
-            if newValue != .separate { sectionedList = newValue == .sections }
-            unifiedList = newValue != .separate
-        }
-    }
-}
-
-enum ListLayout: Hashable, CaseIterable {
-    /// Two lists: tabs on iPhone, Chats and Rooms in the Mac's sidebar.
-    case separate
-    /// One list, newest first, as Messages shows it.
-    case together
-    /// One list with Chats and Rooms headings, like Mail's mailboxes.
-    case sections
 }

@@ -25,7 +25,7 @@ final class LinkPreviews {
     /// Previews and their images stay until they take this much space.
     nonisolated static let limit = 100 * 1024 * 1024
 
-    private let client: XeniaClient
+    private let messenger: Messenger
     private let media: MediaLoader
     private let folder: URL
     @ObservationIgnored private var memory: [String: Preview] = [:]
@@ -41,8 +41,8 @@ final class LinkPreviews {
     /// Links whose card arrived while Xenia was open: cards drawn before it draw again.
     private var arrived: Set<String> = []
 
-    init(client: XeniaClient, media: MediaLoader) {
-        self.client = client
+    init(messenger: Messenger, media: MediaLoader) {
+        self.messenger = messenger
         self.media = media
         folder = URL.cachesDirectory.appending(path: "LinkPreviews", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -93,7 +93,7 @@ final class LinkPreviews {
 
     /// Loads previews for the links in these rows that don't have one yet, and calls `ready`
     /// with the rows whose card arrived, so the timeline draws them again.
-    func prefetch(_ rows: [TimelineRow], ready: @escaping ([String]) -> Void) {
+    func prefetch(_ rows: [TimelineRow], account: AccountId, ready: @escaping ([String]) -> Void) {
         var wanted: [String: [String]] = [:]
         for row in rows {
             guard let message = row.message, let url = link(in: message) else { continue }
@@ -104,17 +104,17 @@ final class LinkPreviews {
         for (url, ids) in wanted {
             loading.insert(url)
             Task {
-                let found = await fetch(url)
+                let found = await fetch(url, account: account)
                 loading.remove(url)
                 if found { ready(ids) }
             }
         }
     }
 
-    private func fetch(_ url: String) async -> Bool {
+    private func fetch(_ url: String, account: AccountId) async -> Bool {
         let preview: Preview
         do {
-            if let found = try await client.linkPreview(url: url) {
+            if let found = try await messenger.linkPreview(accountId: account, url: url) {
                 preview = Preview(
                     url: url, title: found.title, siteName: found.siteName, image: found.image,
                     imageWidth: Int(found.imageWidth), imageHeight: Int(found.imageHeight)
@@ -127,7 +127,7 @@ final class LinkPreviews {
             return false
         }
         // The image comes first, so the card shows whole when it appears.
-        if let source = preview.image { _ = await image(for: source) }
+        if let source = preview.image { _ = await image(for: source, account: account) }
         memory[url] = preview
         notOnDisk.remove(url)
         arrived.insert(url)
@@ -140,7 +140,7 @@ final class LinkPreviews {
         images[source]
     }
 
-    func image(for source: String) async -> PlatformImage? {
+    func image(for source: String, account: AccountId?) async -> PlatformImage? {
         if let image = images[source] { return image }
         let path = file(source, "jpg")
         // Decoded here, off the main thread, rather than when the card first draws.
@@ -149,7 +149,7 @@ final class LinkPreviews {
             touch(path)
             return image
         }
-        guard let image = await media.thumbnail(source, width: 400, height: 400, scale: 2) else { return nil }
+        guard let image = await media.thumbnail(source, width: 400, height: 400, scale: 2, account: account) else { return nil }
         images[source] = image
         if let data = Self.jpeg(image) { write(data, to: path) }
         return image

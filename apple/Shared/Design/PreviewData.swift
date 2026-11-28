@@ -1,33 +1,54 @@
-#if DEBUG
 import XeniaCore
 import SwiftUI
 
+extension ConversationSummary {
+    /// A conversation made here rather than by the core: the list's loading shapes and previews.
+    nonisolated static func standIn(
+        _ name: String,
+        account: AccountId = "",
+        id: String,
+        direct: Bool = true,
+        unread: UnreadKind = .none,
+        invite: Bool = false,
+        muted: Bool = false,
+        draft: String? = nil,
+        preview: RoomPreview,
+        timestampMs: Int64 = 0
+    ) -> ConversationSummary {
+        ConversationSummary(
+            accountId: account, id: id, version: 0, name: name, avatarUrl: nil, avatarSeed: "@\(name.lowercased()):localhost",
+            dmUserId: direct ? "@\(name.lowercased()):localhost" : nil, scope: direct ? .chats : .rooms,
+            isDirect: direct, isDm: direct, encryption: .encrypted(protocol: .megolm), isPinned: false, pinOrder: nil,
+            isLowPriority: false, isArchived: false, isInvite: invite, isPublic: false,
+            inviterName: invite ? "Maya Okafor" : nil, topic: nil, alias: nil,
+            memberCount: direct ? 2 : 6, unreadCount: unread == .none ? 0 : 2, mentionCount: unread == .mention ? 1 : 0,
+            isMarkedUnread: false, isMuted: muted, notificationMode: muted ? .mute : .allMessages, hasOwnNotificationMode: muted,
+            isUnread: unread != .none || invite, unreadKind: invite ? .unread : unread, pinnedEventIds: [],
+            preview: invite ? .invite(inviter: "Maya Okafor") : preview,
+            timestampMs: timestampMs, draft: draft, lastSendState: nil
+        )
+    }
+}
+
+#if DEBUG
 /// Sample conversations for previews: every state a row can be in.
 enum PreviewData {
     static func room(
         _ name: String,
-        id: String = UUID().uuidString,
         direct: Bool = true,
         unread: UnreadKind = .none,
         invite: Bool = false,
         muted: Bool = false,
         draft: String? = nil,
         preview: RoomPreview = .message(sender: nil, body: .text(text: "See you at 7, bring chalk"), mentionsMe: false, isOwn: false)
-    ) -> RoomSummary {
-        RoomSummary(
-            id: id, name: name, avatarUrl: nil, avatarSeed: "@\(name.lowercased()):localhost",
-            dmUserId: direct ? "@\(name.lowercased()):localhost" : nil, scope: direct ? .chats : .rooms,
-            isDirect: direct, isDm: direct, isEncrypted: true, isFavourite: false, favouriteOrder: nil, isLowPriority: false, isArchived: false,
-            isInvite: invite, isPublic: false, inviterName: invite ? "Maya Okafor" : nil, topic: nil, alias: nil,
-            memberCount: direct ? 2 : 6, unreadCount: unread == .none ? 0 : 2, mentionCount: unread == .mention ? 1 : 0,
-            isMarkedUnread: false, isMuted: muted, notificationMode: muted ? .mute : .allMessages, hasOwnNotificationMode: muted,
-            isUnread: unread != .none || invite, unreadKind: invite ? .unread : unread, pinnedEventIds: [],
-            preview: invite ? .invite(inviter: "Maya Okafor") : preview,
-            timestampMs: Int64(Date.now.timeIntervalSince1970 * 1000) - 3_600_000, draft: draft, lastSendState: nil
+    ) -> ConversationSummary {
+        .standIn(
+            name, account: "preview", id: UUID().uuidString, direct: direct, unread: unread, invite: invite, muted: muted,
+            draft: draft, preview: preview, timestampMs: Int64(Date.now.timeIntervalSince1970 * 1000) - 3_600_000
         )
     }
 
-    static let rooms: [RoomSummary] = [
+    static let rooms: [ConversationSummary] = [
         room("Maya Okafor", unread: .unread),
         room("Launch Planning", direct: false, unread: .mention,
              preview: .message(sender: .other(firstName: "Priya"), body: .text(text: "Luke, can you review the notes?"), mentionsMe: true, isOwn: false)),
@@ -41,7 +62,7 @@ enum PreviewData {
 }
 
 #Preview("Conversation Rows") {
-    List(PreviewData.rooms) { room in
+    List(PreviewData.rooms, id: \.id) { room in
         ConversationRow(room: room)
     }
     .listStyle(.plain)

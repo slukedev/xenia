@@ -63,6 +63,42 @@ struct ShareCopyTests {
     }
 }
 
+@Suite("Accounts copy")
+struct AccountsCopyTests {
+    @Test("The composer names the sending account only when there's one to name")
+    func composer() {
+        #expect(AccountsCopy.composerPlaceholder(account: nil) == "Message")
+        #expect(AccountsCopy.composerPlaceholder(account: "Work") == "Message · Work")
+    }
+
+    @Test("A network this version can't sign in to says so; other failures read as usual")
+    func addErrors() {
+        #expect(AccountsCopy.addError(XeniaError.Unsupported, network: .xmpp) == "Xenia can’t sign in to XMPP accounts in this version.")
+        #expect(AccountsCopy.addError(XeniaError.InvalidCredentials, network: .xmpp) == Copy.error(XeniaError.InvalidCredentials))
+    }
+
+    @Test("An empty filtered list says what it's filtered to", arguments: [
+        (ListFilter.unread, Scope?.none, "No Unread Conversations"),
+        (.unread, .chats, "No Unread Chats"),
+        (.pinned, .rooms, "No Pinned Rooms"),
+        (.all, .chats, "No Chats"),
+        (.all, nil, "No Conversations"),
+    ])
+    func emptyFilters(filter: ListFilter, kind: Scope?, title: String) {
+        #expect(OrganizeCopy.emptyFilterTitle(ListQuery(filter: filter, kind: kind, text: "")) == title)
+    }
+
+    @Test("Copy has no em dashes")
+    func noDashes() {
+        let samples = [
+            OrganizeCopy.modeFooter(.byAccount, accounts: 1), OrganizeCopy.modeFooter(.byAccount, accounts: 3),
+            OrganizeCopy.modeFooter(.together, accounts: 3), OrganizeCopy.deleteMessage, AccountsCopy.removeMessage,
+            AccountsCopy.signedOutMessage(nil), AccountsCopy.signedOutMessage(.sessionRevoked),
+        ]
+        #expect(samples.allSatisfy { !$0.contains("—") })
+    }
+}
+
 @Suite("Settings copy")
 struct SettingsCopyTests {
     @Test("The hero reports the connection before the backup")

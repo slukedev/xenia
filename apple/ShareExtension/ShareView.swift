@@ -86,9 +86,9 @@ struct ShareView: View {
                 }
             }
             Section(ShareCopy.recent) {
-                ForEach(model.shown, id: \.id) { target in
-                    TargetRow(target: target, model: model, isSelected: target.id == model.selectedID) {
-                        model.selectedID = target.id
+                ForEach(model.shown, id: \.self) { target in
+                    TargetRow(target: target, model: model, isSelected: ShareModel.key(target) == model.selectedID) {
+                        model.selectedID = ShareModel.key(target)
                     }
                     .disabled(model.isCommitted)
                 }
@@ -143,9 +143,17 @@ private struct TargetRow: View {
         Button(action: action) {
             HStack(spacing: Theme.Spacing.m) {
                 ShareAvatar(target: target, image: target.avatarUrl.flatMap { model.avatars[$0] }, size: Theme.Metrics.memberAvatar)
-                Text(target.name)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(target.name)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let account = model.account(of: target) {
+                        Text(account.title.isEmpty ? account.address ?? "" : account.title)
+                            .font(.caption)
+                            .foregroundStyle(Theme.personColors[Int(account.color) % Theme.personColors.count])
+                            .lineLimit(1)
+                    }
+                }
                 Spacer(minLength: 0)
                 if isSelected {
                     Image(systemName: "checkmark")
@@ -159,6 +167,7 @@ private struct TargetRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text(ShareCopy.sendTo(target.name)))
+        .accessibilityValue(Text(model.account(of: target)?.title ?? ""))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .task(id: target.avatarUrl) {
             await model.avatar(for: target, pixels: Int(Theme.Metrics.memberAvatar * scale))

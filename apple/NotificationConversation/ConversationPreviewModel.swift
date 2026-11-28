@@ -27,14 +27,15 @@ final class ConversationPreviewModel {
     /// Previews are off: the expanded notification says no more than the banner did.
     private(set) var isPrivate = false
 
-    @ObservationIgnored private var roomID: String?
-    @ObservationIgnored private static var decoder: PushDecoder?
+    @ObservationIgnored private var conversation: ConversationRef?
+    @ObservationIgnored private static var decoders: [AccountId: PushDecoder] = [:]
 
     /// Shows the notified message at once, then (unless Xenia is locked) the conversation around it.
     func show(_ notification: UNNotification, loadsHistory: Bool) {
         let content = notification.request.content
         let info = content.userInfo
-        roomID = info["roomID"] as? String
+        let pushed = pushAccount(secrets: AppEnvironment.secretStore(), payloadAccountId: info["account_id"] as? String)
+        conversation = NotificationContent.conversation(in: info, account: pushed?.id)
         isDirect = info["isDirect"] as? Bool ?? true
         title = content.title
         isPrivate = !NotificationContent.Preferences.current.showPreviews
@@ -52,8 +53,8 @@ final class ConversationPreviewModel {
     }
 
     private func load() async {
-        guard let roomID, let decoder = await Self.openDecoder() else { return }
-        guard let fetched = try? await decoder.recentMessages(roomId: roomID, limit: 12), !fetched.isEmpty else { return }
+        guard let conversation, let decoder = await Self.openDecoder(conversation.accountId) else { return }
+        guard let fetched = try? await decoder.recentMessages(roomId: conversation.id, limit: 12), !fetched.isEmpty else { return }
         let sending = lines.filter { $0.status != .delivered }
         lines = fetched.map { line in
             Line(
@@ -76,11 +77,11 @@ final class ConversationPreviewModel {
     /// Sends a reply typed into the notification. Returns whether it went: if not, the app
     /// gets the reply and tries again.
     func send(_ text: String) async -> Bool {
-        guard let roomID, let decoder = await Self.openDecoder() else { return false }
+        guard let conversation, let decoder = await Self.openDecoder(conversation.accountId) else { return false }
         let id = UUID().uuidString
         lines.append(Line(id: id, senderID: "", senderName: "", isYou: true, text: text, status: .sending))
         do {
-            try await decoder.sendReply(roomId: roomID, text: text)
+            try await decoder.sendReply(roomId: conversation.id, text: text)
             setStatus(.delivered, for: id)
             return true
         } catch {
@@ -94,38 +95,44 @@ final class ConversationPreviewModel {
         lines[index].status = status
     }
 
-    /// The saved session the decoder was opened with: signed out or signed in as someone else
-    /// since, the process (which outlives one notification) opens the new one.
-    @ObservationIgnored private static var openedWith: String?
-    /// The open in progress: loading and a quick reply share it rather than each opening the
-    /// stores.
-    @ObservationIgnored private static var opening: (session: String, task: Task<PushDecoder?, Never>)?
+    /// The saved session each account's decoder was opened with: signed out and in again since,
+    /// the process (which outlives one notification) opens the new one.
+    @ObservationIgnored private static var openedWith: [AccountId: String] = [:]
+    /// Opens in progress: loading and a quick reply share one rather than each opening the stores.
+    @ObservationIgnored private static var opening: [AccountId: (session: String, task: Task<PushDecoder?, Never>)] = [:]
 
-    private static func openDecoder() async -> PushDecoder? {
+    /// What identifies an account's saved session: its own key, or the key from before accounts
+    /// while the app hasn't moved it yet.
+    private static func session(of account: AccountId, secrets: SecretStore) -> String? {
+        secrets.load(key: AppEnvironment.sessionKey + "." + account) ?? secrets.load(key: AppEnvironment.sessionKey)
+    }
+
+    private static func openDecoder(_ account: AccountId) async -> PushDecoder? {
         let secrets = AppEnvironment.secretStore()
-        guard let session = secrets.load(key: AppEnvironment.sessionKey) else {
-            decoder = nil
-            openedWith = nil
+        guard let session = session(of: account, secrets: secrets) else {
+            decoders[account] = nil
+            openedWith[account] = nil
             return nil
         }
-        if let decoder, openedWith == session { return decoder }
-        if let opening, opening.session == session { return await opening.task.value }
-        decoder = nil
-        openedWith = nil
+        if let decoder = decoders[account], openedWith[account] == session { return decoder }
+        if let opening = opening[account], opening.session == session { return await opening.task.value }
+        decoders[account] = nil
+        openedWith[account] = nil
         let task = Task {
             (try? await openPushDecoder(
                 config: AppEnvironment.clientConfig(forExtension: true),
                 secrets: secrets,
-                extension: .content
+                extension: .content,
+                accountId: account
             )) ?? nil
         }
-        opening = (session, task)
+        opening[account] = (session, task)
         let opened = await task.value
         // Another session may have started opening meanwhile; it owns the result then.
-        guard opening?.session == session else { return opened }
-        opening = nil
-        decoder = opened
-        openedWith = opened == nil ? nil : session
+        guard opening[account]?.session == session else { return opened }
+        opening[account] = nil
+        decoders[account] = opened
+        openedWith[account] = opened == nil ? nil : session
         return opened
     }
 

@@ -1,35 +1,62 @@
 import XeniaCore
 import SwiftUI
 
-/// iPhone: Chats and Rooms as tabs, each with its own stack. Each list's search bar searches
-/// everything: conversations, people, public rooms and messages.
+/// iPhone: the conversations, all accounts together (with category buttons when there are
+/// categories) or a page per account under a floating tab bar. One stack pushes conversations
+/// over either. The search field searches everything: conversations, people, public rooms and
+/// messages, in every account.
 struct PhoneRootView: View {
     @Environment(AppModel.self) private var model
-    /// Here so ⌘K and Siri can hand Chats' search words before it has ever been shown.
-    @State private var chatsSearch = SearchModel()
-    @State private var roomsSearch = SearchModel()
-    @State private var isSearchingChats = false
-    @State private var isSearchingRooms = false
+    /// Here so ⌘K and Siri can hand search words before it has ever been shown.
+    @State private var search = SearchModel()
+    @State private var isSearching = false
+    @State private var pager = PagerState()
+    @SceneStorage("xenia.page") private var savedPage = ""
+    @SceneStorage("xenia.category") private var savedCategory = ""
+
+    /// Pages only make sense with more than one account; with one, it's the one list.
+    private var isPaged: Bool {
+        model.organize.mode == .byAccount && model.accounts.count > 1
+    }
+
+    /// The list on screen.
+    private var source: ListSource {
+        if isPaged, let page = model.navigation.page ?? model.accounts.first?.id { return .account(page) }
+        if let category = model.navigation.category { return .category(category) }
+        return .together
+    }
 
     var body: some View {
         @Bindable var navigation = model.navigation
-        Group {
-            // In one list there's nothing to switch between, so no tab bar: just the list, with
-            // Chats and Rooms as its sections.
-            if model.isUnified {
-                ListStack(scope: .chats, path: $navigation.chatsPath, search: chatsSearch, isSearching: $isSearchingChats)
-            } else {
-                TabView(selection: $navigation.tab) {
-                    Tab("Chats", systemImage: "bubble.left.and.bubble.right.fill", value: Navigation.Tab.chats) {
-                        ListStack(scope: .chats, path: $navigation.chatsPath, search: chatsSearch, isSearching: $isSearchingChats)
+        let source = source
+        NavigationStack(path: $navigation.path) {
+            Group {
+                if !search.trimmed.isEmpty {
+                    SearchResultsList(search: search) { ref, eventID in
+                        navigation.path.append(eventID.map { .message(ref, eventID: $0) } ?? .conversation(ref))
                     }
-                    .badge(model.unreadTotals[.chats] ?? 0)
-                    Tab("Rooms", systemImage: "number", value: Navigation.Tab.rooms) {
-                        ListStack(scope: .rooms, path: $navigation.roomsPath, search: roomsSearch, isSearching: $isSearchingRooms)
+                } else if isPaged {
+                    AccountPager(pager: pager, isSearching: $isSearching)
+                } else {
+                    ConversationListView(source: source) {
+                        VStack(spacing: Theme.Spacing.m) {
+                            if !model.organize.categories.isEmpty {
+                                CategoryBar()
+                            }
+                            FilterChips()
+                        }
+                        .animation(Theme.Motion.row, value: model.query)
                     }
-                    .badge(model.unreadTotals[.rooms] ?? 0)
                 }
-                .tabBarMinimizeBehavior(.onScrollDown)
+            }
+            .navigationTitle(title)
+            .navigationSubtitle(subtitle(for: source) ?? "")
+            .toolbarTitleDisplayMode(isPaged && search.trimmed.isEmpty ? .inline : .automatic)
+            .searchable(text: $search.query, isPresented: $isSearching, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search")
+            .task(id: search.query) { await search.run(model: model) }
+            .toolbar { ListToolbar(source: source, isPaged: isPaged && search.trimmed.isEmpty, pager: pager) }
+            .navigationDestination(for: Route.self) { route in
+                RouteView(route: route)
             }
         }
         .sheet(item: $navigation.sheet) { sheet in
@@ -37,19 +64,28 @@ struct PhoneRootView: View {
         }
         .errorAlert("Something Went Wrong", message: Bindable(model).errorMessage)
         .verificationSheet(isHost: model.navigation.sheet == nil)
-        .onChange(of: model.navigation.openRoomID) {
+        .onChange(of: model.navigation.openConversation) {
             model.pushNotificationContext()
         }
-        // Siri and Spotlight's "Search in Xenia", or ⌘K: Chats' search bar takes the words.
+        // Siri and Spotlight's "Search in Xenia", or ⌘K: the search field takes the words.
         .onChange(of: model.navigation.everythingQuery, initial: true) { _, query in
             guard let query else { return }
             navigation.everythingQuery = nil
             navigation.sheet = nil
-            navigation.tab = .chats
-            navigation.chatsPath = []
+            navigation.path = []
             // ⌘K brings no words: whatever was being searched stays.
-            if !query.isEmpty { chatsSearch.query = query }
-            isSearchingChats = true
+            if !query.isEmpty { search.query = query }
+            isSearching = true
+        }
+        .onChange(of: model.navigation.page) { _, page in savedPage = page ?? "" }
+        .onChange(of: model.navigation.category) { _, category in savedCategory = category ?? "" }
+        .onAppear {
+            if model.navigation.page == nil, !savedPage.isEmpty, model.account(savedPage) != nil {
+                model.navigation.page = savedPage
+            }
+            if model.navigation.category == nil, !savedCategory.isEmpty {
+                model.navigation.category = savedCategory
+            }
         }
         .background {
             // ⌘K from a hardware keyboard, listed when ⌘ is held as on the Mac.
@@ -60,49 +96,36 @@ struct PhoneRootView: View {
                 .accessibilityHidden(true)
         }
     }
-}
 
-/// One tab's list and everything it can push. Typing in its search bar swaps the list for results
-/// from everywhere.
-private struct ListStack: View {
-    let scope: Scope
-    @Binding var path: [Route]
-    let search: SearchModel
-    @Binding var isSearching: Bool
-
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        @Bindable var search = search
-        NavigationStack(path: $path) {
-            Group {
-                if search.trimmed.isEmpty {
-                    ConversationList(scope: scope)
-                } else {
-                    SearchResultsList(search: search) { roomID, _, eventID in
-                        path.append(eventID.map { .message(roomID: roomID, eventID: $0) } ?? .conversation(roomID: roomID))
-                    }
-                }
-            }
-            .navigationTitle(model.isUnified ? "Messages" : scope == .chats ? "Chats" : "Rooms")
-            .navigationSubtitle(ConnectionCopy.subtitle(model.connectionNotice) ?? "")
-            .searchable(text: $search.query, isPresented: $isSearching, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search")
-            .task(id: search.query) { await search.run(model: model) }
-            .toolbar { ListToolbar(scope: scope) }
-            .navigationDestination(for: Route.self) { route in
-                RouteView(route: route, path: $path)
-            }
+    private var title: String {
+        if isPaged, let account = model.account(model.navigation.page) ?? model.accounts.first {
+            return account.displayTitle
         }
+        return AccountsCopy.messages
+    }
+
+    private func subtitle(for source: ListSource) -> String? {
+        guard let notice = model.connectionNotice(for: source) else { return nil }
+        return AccountsCopy.connection(notice.state, account: notice.account?.displayTitle)
     }
 }
 
+/// The toolbar over the lists: you (Settings) at the leading edge; the filter and compose at the
+/// trailing edge.
 private struct ListToolbar: ToolbarContent {
-    let scope: Scope
+    let source: ListSource
+    let isPaged: Bool
+    let pager: PagerState
     @Environment(AppModel.self) private var model
 
-    /// This iPhone isn't verified or chat backup isn't set up: the photo carries an orange dot.
+    /// Something in Settings wants attention: an account to sign in again, a device to verify or
+    /// a backup to set up. The photo carries an orange dot.
     private var needsAttention: Bool {
-        model.encryption?.backup == .off || model.encryption?.backup == .needsKey || model.encryption?.isDeviceVerified == false
+        model.accounts.contains { account in
+            if account.needsSignIn { return true }
+            guard account.capabilities.keyBackup, let encryption = model.encryption[account.id] else { return false }
+            return encryption.backup == .off || encryption.backup == .needsKey || !encryption.isDeviceVerified
+        }
     }
 
     var body: some ToolbarContent {
@@ -110,8 +133,8 @@ private struct ListToolbar: ToolbarContent {
             Button {
                 model.navigation.sheet = .settings
             } label: {
-                if let account = model.account {
-                    AvatarView(name: account.displayName ?? account.userId, seed: account.userId, url: account.avatarUrl, size: 30)
+                if let account = model.accounts.first {
+                    AvatarView(name: account.displayName ?? account.displayTitle, seed: account.seed, url: account.avatarUrl, size: 30, account: account.id)
                         .overlay(alignment: .bottomTrailing) {
                             if needsAttention {
                                 Circle().fill(.orange).frame(width: 9, height: 9)
@@ -125,28 +148,15 @@ private struct ListToolbar: ToolbarContent {
             .accessibilityLabel(Text("Settings"))
             .accessibilityValue(needsAttention ? Text("Needs Attention") : Text(verbatim: ""))
         }
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            FilterMenu(scope: scope)
-            if model.isUnified {
-                Menu {
-                    Button("New Message", systemImage: "square.and.pencil") { model.navigation.sheet = .newMessage }
-                    Button("New Group", systemImage: "person.3") { model.navigation.sheet = .newGroup }
-                    Button("Browse Rooms", systemImage: "globe") { model.navigation.sheet = .browseRooms }
-                } label: {
-                    Label("New", systemImage: "square.and.pencil")
-                } primaryAction: {
-                    model.navigation.sheet = .newMessage
-                }
-            } else if scope == .chats {
-                Button("New Message", systemImage: "square.and.pencil") { model.navigation.sheet = .newMessage }
-            } else {
-                Menu {
-                    Button("New Group", systemImage: "person.3") { model.navigation.sheet = .newGroup }
-                    Button("Browse Rooms", systemImage: "globe") { model.navigation.sheet = .browseRooms }
-                } label: {
-                    Label("New", systemImage: "plus")
-                }
+        if isPaged {
+            // The page's own title says which account; once it scrolls away, the bar does.
+            ToolbarItem(placement: .principal) {
+                PagerTitle(pager: pager)
             }
+        }
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            FilterMenu(source: source)
+            ComposeMenu(account: source.accountID)
         }
     }
 }
@@ -154,34 +164,34 @@ private struct ListToolbar: ToolbarContent {
 /// What each route shows on iPhone.
 private struct RouteView: View {
     let route: Route
-    @Binding var path: [Route]
 
     @Environment(AppModel.self) private var model
 
     var body: some View {
         switch route {
-        case .conversation(let roomID):
-            PhoneConversationScreen(roomID: roomID, focus: .live, path: $path)
-        case .message(let roomID, let eventID):
-            PhoneConversationScreen(roomID: roomID, focus: .event(eventId: eventID), path: $path)
-        case .info(let roomID):
+        case .conversation(let ref):
+            PhoneConversationScreen(ref: ref, focus: .live)
+        case .message(let ref, let eventID):
+            PhoneConversationScreen(ref: ref, focus: .event(eventId: eventID))
+        case .info(let ref):
             ConversationInfoView(
-                roomID: roomID,
+                ref: ref,
                 openThreads: {
                     // Back to the conversation, with its threads listed over it.
-                    if path.last == .info(roomID: roomID) { path.removeLast() }
-                    model.navigation.threadsRoomID = roomID
+                    let navigation = model.navigation
+                    if navigation.path.last == .info(ref) { navigation.path.removeLast() }
+                    navigation.threadsConversation = ref
                 },
-                openSearch: { path.append(.search(roomID: roomID)) }
+                openSearch: { model.navigation.path.append(.search(ref)) }
             )
-            .hidesTabBarWhenPushed()
-        case .search(let roomID):
-            ConversationSearchView(roomID: roomID) { eventID in
-                path.append(.message(roomID: roomID, eventID: eventID))
+            .environment(\.accountID, ref.accountId)
+        case .search(let ref):
+            ConversationSearchView(ref: ref) { eventID in
+                model.navigation.path.append(.message(ref, eventID: eventID))
             }
-            .hidesTabBarWhenPushed()
-        case .archived(let scope):
-            ConversationList(scope: scope, isArchive: true)
+            .environment(\.accountID, ref.accountId)
+        case .archived(let source):
+            ConversationListView(source: source, isArchive: true)
                 .navigationTitle("Archived")
         }
     }
@@ -189,61 +199,50 @@ private struct RouteView: View {
 
 /// A conversation on iPhone: the person or room at the top (tap for details), threads beside.
 private struct PhoneConversationScreen: View {
-    let roomID: String
+    let ref: ConversationRef
     let focus: TimelineFocus
-    @Binding var path: [Route]
 
     @Environment(AppModel.self) private var model
     @State private var showingMentions = false
     @State private var chosenMention: MentionDestination?
 
     var body: some View {
-        let room = model.room(roomID)
-        ConversationView(roomID: roomID, focus: focus) { root in
-            model.navigation.openThread(roomID: roomID, root: root)
+        let room = model.conversation(ref)
+        let account = model.account(ref.accountId)
+        Group {
+            if account == nil {
+                // Its account was removed while it was open: the stack is going back past it.
+                Color.clear
+            } else {
+                ConversationView(ref: ref, focus: focus) { root in
+                    model.navigation.openThread(ref, root: root)
+                }
+                .threadPresentation(ref)
+            }
         }
-        .threadPresentation(roomID: roomID)
+        .environment(\.accountID, ref.accountId)
         .navigationBarTitleDisplayMode(.inline)
-        .hidesTabBarWhenPushed()
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Button {
-                    path.append(.info(roomID: roomID))
+                    model.navigation.path.append(.info(ref))
                 } label: {
-                    // As in Messages: the photo, and under it the name on a little glass pill, so
-                    // it reads over bubbles scrolling beneath.
-                    VStack(spacing: -4) {
-                        if let room {
-                            AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: Theme.Metrics.headerAvatar + 8, isRoom: room.isRoom)
-                                .zIndex(1)
-                        }
-                        HStack(spacing: 2) {
-                            Text(room?.name ?? "")
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.forward")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .glassEffect(.regular, in: .capsule)
-                    }
-                    .frame(maxWidth: 220)
+                    ConversationHeader(room: room, encryption: model.encryptionState(ref))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("\(room?.name ?? ""), Details"))
             }
             if room?.isInvite != true {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Threads", systemImage: "bubble.left.and.text.bubble.right") {
-                        model.navigation.threadsRoomID = roomID
+                if account?.capabilities.threads == true {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Threads", systemImage: "bubble.left.and.text.bubble.right") {
+                            model.navigation.threadsConversation = ref
+                        }
+                        .accessibilityLabel(Text("Show All Threads"))
                     }
-                    .accessibilityLabel(Text("Show All Threads"))
                 }
                 // In a chat with one person, every message is to you: nothing to list.
-                if room?.isDm != true {
+                if room?.isDm != true, account?.capabilities.mentionsList == true {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { showingMentions = true } label: {
                             MentionsButtonLabel(unread: room?.mentionCount ?? 0)
@@ -254,8 +253,8 @@ private struct PhoneConversationScreen: View {
         }
         .background {
             // ⌘F from a hardware keyboard searches this conversation, as on the Mac.
-            if room?.isInvite != true {
-                Button("Search in Conversation") { path.append(.search(roomID: roomID)) }
+            if room?.isInvite != true, account?.capabilities.messageSearch == true {
+                Button("Search in Conversation") { model.navigation.path.append(.search(ref)) }
                     .keyboardShortcut("f")
                     .opacity(0)
                     .allowsHitTesting(false)
@@ -264,7 +263,7 @@ private struct PhoneConversationScreen: View {
         }
         .sheet(isPresented: $showingMentions, onDismiss: openChosenMention) {
             NavigationStack {
-                MentionListView(roomID: roomID) { destination in
+                MentionListView(ref: ref) { destination in
                     // Goes there once the sheet is gone: one presentation at a time.
                     chosenMention = destination
                     showingMentions = false
@@ -277,6 +276,7 @@ private struct PhoneConversationScreen: View {
                     }
                 }
             }
+            .environment(\.accountID, ref.accountId)
             .presentationDetents([.medium, .large])
         }
         .continuesOnOtherDevices(room)
@@ -288,9 +288,47 @@ private struct PhoneConversationScreen: View {
         chosenMention = nil
         switch destination {
         case .message(let eventID):
-            path.append(.message(roomID: roomID, eventID: eventID))
+            model.navigation.path.append(.message(ref, eventID: eventID))
         case .thread(let root):
-            model.navigation.openThread(roomID: roomID, root: root)
+            model.navigation.openThread(ref, root: root)
         }
+    }
+}
+
+/// As in Messages: the photo, and under it the name on a little glass pill, so it reads over
+/// bubbles scrolling beneath. A lock that's open says the conversation isn't end-to-end encrypted.
+private struct ConversationHeader: View {
+    let room: ConversationSummary?
+    let encryption: EncryptionState?
+
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: -4) {
+            if let room {
+                ConversationAvatar(room: room, size: Theme.Metrics.headerAvatar + 8)
+                    .environment(\.showsAccountBadges, model.hasSeveralAccounts)
+                    .zIndex(1)
+            }
+            HStack(spacing: 3) {
+                if encryption?.isKnownUnencrypted == true {
+                    Image(systemName: "lock.open.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(Text(AccountsCopy.notEncrypted))
+                }
+                Text(room?.name ?? "")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.forward")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .glassEffect(.regular, in: .capsule)
+        }
+        .frame(maxWidth: 220)
     }
 }
