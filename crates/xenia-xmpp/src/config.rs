@@ -150,6 +150,9 @@ pub struct AccountConfig {
     pub timeouts: Timeouts,
     /// SRV lookups for finding the server; `None` uses hickory-resolver.
     pub srv_resolver: Option<Arc<dyn SrvResolver>>,
+    /// Publishes and uses OMEMO 2 next to OMEMO 0.3 (the default). Off, this device speaks
+    /// OMEMO 0.3 only, like Conversations: for testing how others fall back to it.
+    pub omemo2: bool,
 }
 
 impl fmt::Debug for AccountConfig {
@@ -162,6 +165,7 @@ impl fmt::Debug for AccountConfig {
             .field("trust", &self.trust)
             .field("server", &self.server)
             .field("allow_plaintext_loopback", &self.allow_plaintext_loopback)
+            .field("omemo2", &self.omemo2)
             .field("srv_resolver", &self.srv_resolver.as_ref().map(|_| "custom"))
             .finish_non_exhaustive()
     }
@@ -182,6 +186,7 @@ impl AccountConfig {
             http_resolve: Vec::new(),
             timeouts: Timeouts::default(),
             srv_resolver: None,
+            omemo2: true,
         }
     }
 

@@ -151,6 +151,12 @@ const MIGRATIONS: &[&str] = &[
         by_jid TEXT NOT NULL,
         dirty INTEGER NOT NULL DEFAULT 0
     );",
+    // 5: OMEMO 2 device lists (`urn:xmpp:omemo:2:devices`), kept apart from the OMEMO 0.3 ones.
+    "CREATE TABLE omemo2_device_lists (
+        jid TEXT PRIMARY KEY,
+        devices TEXT NOT NULL,
+        updated_ms INTEGER NOT NULL
+    );",
 ];
 
 /// The newest schema version this build knows.

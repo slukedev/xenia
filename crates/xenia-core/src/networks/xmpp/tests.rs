@@ -246,7 +246,8 @@ fn text_of(message: &TimelineMessage) -> Option<&str> {
     }
 }
 
-const OMEMO: EncryptionState = EncryptionState::Encrypted { protocol: EncryptionProtocol::Omemo };
+/// Xenia on both ends: every device has OMEMO 2.
+const OMEMO: EncryptionState = EncryptionState::Encrypted { protocol: EncryptionProtocol::Omemo2 };
 
 /// Two accounts of one device that are each other's contacts, through the Messenger.
 async fn contacts(app: &App, alice: &AccountInfo, bob: &AccountInfo) {

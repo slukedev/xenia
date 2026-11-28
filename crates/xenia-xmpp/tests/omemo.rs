@@ -5,7 +5,8 @@ mod common;
 
 use common::{Client, TestServer};
 use xenia_xmpp::{
-    BareJid, DeviceTrust, EncryptionError, EncryptionState, Jid, RoomOptions, SendOptions, XmppError, XmppEvent,
+    BareJid, DeviceTrust, EncryptionError, EncryptionState, Jid, OmemoVersion, RoomOptions, SendOptions, XmppError,
+    XmppEvent,
 };
 
 async fn pair(server: &TestServer) -> (Client, Client) {
@@ -54,7 +55,11 @@ async fn encrypted_chat_reaches_every_device_both_ways() {
     assert_eq!(devices(&tablet, &alice.jid()).await.len(), 2);
     assert_eq!(devices(&tablet, &bob.jid()).await.len(), 1);
 
-    assert_eq!(alice.account.encryption_state(&bob.jid()).await.expect("state"), EncryptionState::On);
+    assert_eq!(
+        alice.account.encryption_state(&bob.jid()).await.expect("state"),
+        EncryptionState::On { version: OmemoVersion::V2 },
+        "every device has OMEMO 2"
+    );
     let sent = alice.account.send_message(&bob.jid(), "the plan is on", SendOptions::default()).await.expect("sends");
     assert!(sent.encrypted);
     let at_bob = wait_encrypted(&mut bob, &alice.jid(), "the plan is on").await;
@@ -374,7 +379,7 @@ async fn a_private_room_encrypts_for_every_member_and_public_rooms_cannot() {
             .await;
     }
     for client in [&alice, &bob, &carol] {
-        assert_eq!(client.account.encryption_state(&team).await.expect("state"), EncryptionState::On);
+        assert!(client.account.encryption_state(&team).await.expect("state").is_on());
     }
 
     let sent = alice.account.send_message(&team, "eyes only", SendOptions::default()).await.expect("sends");
@@ -430,4 +435,126 @@ async fn turning_encryption_off_is_kept_and_on_without_devices_fails() {
     let refused = alice.account.send_message(&nobody, "hello?", SendOptions::default()).await;
     assert_eq!(refused.err(), Some(XmppError::Encryption(EncryptionError::NoDevices { jid: nobody.clone() })));
     assert!(alice.account.messages(&Jid::from(nobody), None, 10).await.expect("page").messages.is_empty());
+}
+
+/// A well-formed `OMEMOAuthenticatedMessage` whose tag can't verify: what OMEMO 2 sessions that
+/// drifted apart produce.
+fn undecryptable_omemo_2_message() -> Vec<u8> {
+    let mut inner = vec![0x08, 5, 0x10, 0, 0x1a, 32, 9];
+    inner.extend([0; 31]);
+    inner.extend([0x22, 16]);
+    inner.extend([0x5A; 16]);
+    let mut message = vec![0x0a, 16];
+    message.extend([0xAB; 16]);
+    message.extend([0x12, inner.len() as u8]);
+    message.extend(inner);
+    message
+}
+
+fn omemo_2_stanza(from: &Client, to: &Client, id: &str) -> String {
+    format!(
+        "<message xmlns='jabber:client' to='{to}' type='chat' id='{id}'>\
+           <encrypted xmlns='urn:xmpp:omemo:2'><header sid='{sid}'><keys jid='{to}'>\
+             <key rid='{rid}'>{key}</key></keys></header><payload>{payload}</payload></encrypted>\
+           <body>encrypted</body><store xmlns='urn:xmpp:hints'/></message>",
+        to = to.jid(),
+        sid = from.account.own_device_id(),
+        rid = to.account.own_device_id(),
+        key = base64(&undecryptable_omemo_2_message()),
+        payload = base64(&[2; 16]),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_versions_are_published_under_one_device_id() {
+    let server = quark_or_skip!();
+    let (alice, bob) = pair(&server).await;
+    let listed = alice.account.omemo_devices(&bob.jid()).await.expect("devices");
+    let device = listed.iter().find(|d| d.device_id == bob.account.own_device_id()).expect("bob's device");
+    assert_eq!(device.versions, vec![OmemoVersion::V03, OmemoVersion::V2]);
+    assert_eq!(device.fingerprint, Some(bob.account.own_fingerprint().await.expect("fingerprint")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_without_omemo_2_brings_the_chat_back_to_0_3_and_everyone_reads_it() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    let old_dir = tempfile::tempdir().expect("tempdir");
+    let mut bob_old = server.connect_with("bob", old_dir.path(), |config| config.omemo2 = false).await;
+    let listed = alice.account.omemo_devices(&bob.jid()).await.expect("devices");
+    let old = listed.iter().find(|d| d.device_id == bob_old.account.own_device_id()).expect("the old device");
+    assert_eq!(old.versions, vec![OmemoVersion::V03]);
+    assert_eq!(
+        alice.account.encryption_state(&bob.jid()).await.expect("state"),
+        EncryptionState::On { version: OmemoVersion::V03 }
+    );
+
+    alice.account.send_message(&bob.jid(), "for every device", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "for every device").await;
+    wait_encrypted(&mut bob_old, &alice.jid(), "for every device").await;
+    bob_old.account.send_message(&alice.jid(), "from the old one", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "from the old one").await;
+    wait_encrypted(&mut bob, &alice.jid(), "from the old one").await;
+    bob.account.send_message(&alice.jid(), "from the new one", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "from the new one").await;
+    wait_encrypted(&mut bob_old, &alice.jid(), "from the new one").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_omemo_2_message_without_a_session_is_answered_with_a_new_one() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    while alice.events.try_recv().is_ok() {}
+    // Bob never got a session with alice's device: he builds one and tells her.
+    alice
+        .account
+        .send_raw_for_tests(omemo_2_stanza(&alice, &bob, "lost-1").parse().expect("stanza"))
+        .await
+        .expect("sends");
+    let unreadable =
+        bob.wait_for_message("the unreadable message", &alice.jid(), |m| m.encryption.is_some_and(|e| e.failed)).await;
+    assert!(unreadable.body.is_none());
+    let bob_jid = bob.jid();
+    alice
+        .wait_for("bob's new session", |e| {
+            matches!(e, XmppEvent::DevicesChanged { jid } if *jid == bob_jid).then_some(())
+        })
+        .await;
+    alice.account.send_message(&bob.jid(), "after the new session", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "after the new session").await;
+    bob.account.send_message(&alice.jid(), "and back", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "and back").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_omemo_2_session_that_stops_decrypting_waits_for_a_reset() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    alice.account.send_message(&bob.jid(), "hi", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "hi").await;
+    bob.account.send_message(&alice.jid(), "hey", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "hey").await;
+
+    alice
+        .account
+        .send_raw_for_tests(omemo_2_stanza(&alice, &bob, "drift-1").parse().expect("stanza"))
+        .await
+        .expect("sends");
+    bob.wait_for_message("the unreadable message", &alice.jid(), |m| m.encryption.is_some_and(|e| e.failed)).await;
+    // The session still works for genuine messages: nothing was rebuilt behind anyone's back.
+    alice.account.send_message(&bob.jid(), "still the same session", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "still the same session").await;
+
+    while alice.events.try_recv().is_ok() {}
+    bob.account.reset_omemo_session(&alice.jid(), alice.account.own_device_id()).await.expect("resets");
+    let bob_jid = bob.jid();
+    alice
+        .wait_for("bob's new session", |e| {
+            matches!(e, XmppEvent::DevicesChanged { jid } if *jid == bob_jid).then_some(())
+        })
+        .await;
+    alice.account.send_message(&bob.jid(), "after the reset", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "after the reset").await;
+    bob.account.send_message(&alice.jid(), "all good", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "all good").await;
 }

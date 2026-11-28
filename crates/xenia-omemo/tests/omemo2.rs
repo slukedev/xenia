@@ -90,8 +90,7 @@ async fn devices_on_both_versions_get_one_message_with_two_elements() {
         v03: vec![(bob.clone(), vec![bob_old.device_id()])],
         v2: vec![(bob.clone(), vec![bob_new.device_id()])],
     };
-    let envelope =
-        Envelope::body("both", alice.own_jid(), &bob).seal(&mut rand::TryRngCore::unwrap_err(rand::rngs::OsRng));
+    let envelope = Envelope::body("both", alice.own_jid(), &bob).seal();
     let outcome = alice.encrypt_message(&recipients, b"both", &envelope, &directory).await.expect("encrypts");
     let (legacy, current) = (outcome.v03.expect("0.3 element"), outcome.v2.expect("OMEMO 2 element"));
     assert_eq!(key_for(&legacy, &bob_old), Some(true));

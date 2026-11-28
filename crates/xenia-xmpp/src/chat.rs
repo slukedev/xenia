@@ -325,10 +325,13 @@ enum BodyOutcome {
 /// Decrypts the message when it's encrypted, then reads its body with reply fallbacks taken out.
 async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context) -> BodyOutcome {
     let mut body = Body::default();
-    if let Some(element) = omemo::encrypted_payload(message).cloned() {
+    if omemo::is_encrypted(message) {
         body.encrypted = true;
+        let group = cx.kind == ConversationKind::Group;
+        let to = if group || cx.author.outgoing { cx.conversation.to_bare() } else { inner.me().clone() };
+        let addressing = omemo::Addressing { to, group };
         let decoded = match &cx.sender_account {
-            Some(sender) => omemo::decrypt(inner, sender, &element).await,
+            Some(sender) => omemo::decrypt(inner, sender, message, &addressing).await,
             None => Decoded::Failed,
         };
         match decoded {
@@ -346,9 +349,6 @@ async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context) -> B
                 body.encryption = Some(MessageEncryption { sender_device: None, sender_trust: None, failed: true });
             }
         }
-    } else if message.payloads.iter().any(|p| p.name() == "encrypted" && p.has_ns("urn:xmpp:omemo:2")) {
-        // OMEMO 2, which we don't speak: kept with its fallback text, marked.
-        body.encrypted = true;
     }
     let Some((_, raw)) = message.get_best_body_cloned(vec![]) else { return BodyOutcome::Body(body) };
     if raw.len() > crate::limits::MAX_BODY_BYTES {
@@ -878,9 +878,9 @@ async fn compose(inner: &Arc<Inner>, draft: &Draft) -> Result<(Message, bool)> {
     }
     let encrypted = match recipients {
         Some(recipients) => {
-            let element = omemo::encrypt(inner, &recipients, &wire_body).await?;
-            message.payloads.push(element);
-            message.payloads.push(omemo::eme_hint());
+            let (elements, version) = omemo::encrypt(inner, &recipients, &wire_body, &draft.to.to_bare()).await?;
+            message.payloads.extend(elements);
+            message.payloads.push(omemo::eme_hint(version));
             wire_body = ENCRYPTED_FALLBACK.to_owned();
             true
         }

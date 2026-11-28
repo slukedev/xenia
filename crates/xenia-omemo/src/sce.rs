@@ -6,7 +6,8 @@
 //! checks against the stanza, so a server can neither redirect a message nor turn a group
 //! message into a private one.
 
-use rand::{CryptoRng, Rng};
+use rand::rngs::OsRng;
+use rand::{CryptoRng, Rng, TryRngCore};
 use xmpp_parsers::jid::{BareJid, Jid};
 use xmpp_parsers::minidom::Element;
 
@@ -43,8 +44,12 @@ impl Envelope {
         self.content.iter().find(|element| element.is("body", NS_CLIENT)).map(Element::text)
     }
 
-    /// Serializes the envelope with fresh padding, ready to encrypt.
-    pub fn seal<R: Rng + CryptoRng>(&self, rng: &mut R) -> Vec<u8> {
+    /// Serializes the envelope with fresh random padding, ready to encrypt.
+    pub fn seal(&self) -> Vec<u8> {
+        self.seal_with(&mut OsRng.unwrap_err())
+    }
+
+    pub(crate) fn seal_with<R: Rng + CryptoRng>(&self, rng: &mut R) -> Vec<u8> {
         let padding: String = (0..rng.random_range(0..=MAX_PADDING))
             .map(|_| char::from(PADDING_CHARACTERS[rng.random_range(0..PADDING_CHARACTERS.len())]))
             .collect();
@@ -97,8 +102,6 @@ impl Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::TryRngCore;
-    use rand::rngs::OsRng;
 
     fn jid(text: &str) -> BareJid {
         BareJid::new(text).expect("jid")
@@ -108,9 +111,9 @@ mod tests {
     fn a_sealed_envelope_parses_back_and_pads_randomly() {
         let envelope = Envelope::body("Hello <world> & you", &jid("romeo@montague.lit"), &jid("juliet@capulet.lit"));
         let mut rng = OsRng.unwrap_err();
-        let lengths: std::collections::BTreeSet<usize> = (0..8).map(|_| envelope.seal(&mut rng).len()).collect();
+        let lengths: std::collections::BTreeSet<usize> = (0..8).map(|_| envelope.seal_with(&mut rng).len()).collect();
         assert!(lengths.len() > 1, "padding varies");
-        let parsed = Envelope::parse(&envelope.seal(&mut rng)).expect("parses");
+        let parsed = Envelope::parse(&envelope.seal_with(&mut rng)).expect("parses");
         assert_eq!(parsed.body_text().as_deref(), Some("Hello <world> & you"));
         parsed.check(&jid("romeo@montague.lit"), &jid("juliet@capulet.lit"), false).expect("checks");
     }

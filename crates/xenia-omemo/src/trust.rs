@@ -65,6 +65,13 @@ impl Fingerprint {
         Self(bytes)
     }
 
+    /// The fingerprint of an OMEMO 2 identity key, given in Ed25519 form: its Curve25519
+    /// form, the same as the device's OMEMO 0.3 fingerprint, as XEP-0384 recommends showing
+    /// it. `None` if the bytes are not a usable key.
+    pub fn of_ed25519(key: &[u8; 32]) -> Option<Self> {
+        crate::v2::keys::RemoteIdentity::parse(key).ok().map(|identity| Self(identity.curve25519))
+    }
+
     /// A fingerprint from its 32 key bytes, as a scanned code or another device carries it.
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)

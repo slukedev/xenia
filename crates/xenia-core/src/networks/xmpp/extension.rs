@@ -391,8 +391,7 @@ pub(crate) async fn send_step(account: &XmppAccount, jid: &Jid, step: &crate::sh
     let sent = match step {
         crate::share::Step::Text(text) => account.send_message(jid, text, SendOptions::default()).await,
         crate::share::Step::File(file) => {
-            let encrypted =
-                account.encryption_state(jid).await.map_err(convert::error)? == xenia_xmpp::EncryptionState::On;
+            let encrypted = account.encryption_state(jid).await.map_err(convert::error)?.is_on();
             let path = std::path::Path::new(&file.path);
             let attachment = if encrypted {
                 account.upload_file_encrypted(path, &file.filename, &file.mimetype).await

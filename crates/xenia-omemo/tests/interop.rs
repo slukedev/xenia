@@ -242,8 +242,7 @@ async fn gajim_starts_a_session_with_xenia_and_they_talk_both_ways() {
 }
 
 async fn encrypt_v2_for_gajim(xenia: &Omemo, gajim: &Gajim, text: &str, directory: &Directory) -> v2::Encrypted {
-    let mut rng = rand::TryRngCore::unwrap_err(rand::rngs::OsRng);
-    let envelope = Envelope::body(text, &jid(XENIA), &jid(GAJIM)).seal(&mut rng);
+    let envelope = Envelope::body(text, &jid(XENIA), &jid(GAJIM)).seal();
     let outcome =
         xenia.encrypt_v2(&[(jid(GAJIM), vec![gajim.device_id])], &[], &envelope, directory).await.expect("encrypts");
     assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);

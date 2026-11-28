@@ -330,6 +330,13 @@ impl DeviceTrust {
     }
 }
 
+impl EncryptionState {
+    /// Messages are encrypted.
+    pub fn is_on(self) -> bool {
+        matches!(self, Self::On { .. })
+    }
+}
+
 impl From<xenia_omemo::Trust> for DeviceTrust {
     fn from(trust: xenia_omemo::Trust) -> Self {
         match trust {
@@ -574,12 +581,16 @@ pub enum XmppEvent {
     Error(XmppError),
 }
 
-/// Whether a conversation is end-to-end encrypted (OMEMO, XEP-0384 v0.3).
+/// Whether a conversation is end-to-end encrypted (OMEMO, XEP-0384).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncryptionState {
     /// Messages are encrypted. Sending fails with [`XmppError::Encryption`] rather than going
     /// out in the clear when that isn't possible.
-    On,
+    On {
+        /// OMEMO 2 when every device of the conversation has it, else OMEMO 0.3 (devices with
+        /// OMEMO 2 only still get it).
+        version: crate::omemo::OmemoVersion,
+    },
     /// Messages go out in the clear (the person turned encryption off, or the contact has no
     /// OMEMO devices and nobody turned it on).
     Off,
@@ -601,6 +612,8 @@ pub struct OmemoDevice {
     pub active: bool,
     /// Messages have been exchanged with it.
     pub has_session: bool,
+    /// The OMEMO versions whose device lists name it now.
+    pub versions: Vec<crate::omemo::OmemoVersion>,
 }
 
 /// What [`XmppAccount::check_server`](crate::XmppAccount::check_server) found at a domain.

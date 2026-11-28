@@ -258,7 +258,7 @@ impl XmppAccount {
     ) -> Result<Message> {
         let to = to.conversation_jid();
         let attachment = match self.encryption_state(&to).await? {
-            EncryptionState::On => self.upload_file_encrypted(path, name, mime).await?,
+            EncryptionState::On { .. } => self.upload_file_encrypted(path, name, mime).await?,
             EncryptionState::Off | EncryptionState::Unavailable => self.upload_file(path, name, mime).await?,
         };
         self.send_message(&to, "", SendOptions { attachment: Some(attachment), ..SendOptions::default() }).await

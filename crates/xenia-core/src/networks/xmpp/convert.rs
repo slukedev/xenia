@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use xenia_xmpp::{
-    BareJid, Conversation, ConversationKind, DeviceTrust, EncryptionError, Jid, Message, OmemoDevice,
+    BareJid, Conversation, ConversationKind, DeviceTrust, EncryptionError, Jid, Message, OmemoDevice, OmemoVersion,
     SendState as Wire, XmppError,
 };
 
@@ -86,7 +86,12 @@ pub(crate) fn error_for(me: &BareJid, failure: XmppError) -> XeniaError {
 
 pub(crate) fn encryption_state(state: xenia_xmpp::EncryptionState) -> EncryptionState {
     match state {
-        xenia_xmpp::EncryptionState::On => EncryptionState::Encrypted { protocol: EncryptionProtocol::Omemo },
+        xenia_xmpp::EncryptionState::On { version: OmemoVersion::V03 } => {
+            EncryptionState::Encrypted { protocol: EncryptionProtocol::Omemo }
+        }
+        xenia_xmpp::EncryptionState::On { version: OmemoVersion::V2 } => {
+            EncryptionState::Encrypted { protocol: EncryptionProtocol::Omemo2 }
+        }
         xenia_xmpp::EncryptionState::Off => EncryptionState::NotEncrypted,
         xenia_xmpp::EncryptionState::Unavailable => EncryptionState::Unavailable,
     }
@@ -1023,8 +1028,12 @@ mod tests {
     #[test]
     fn encryption_states_map_one_to_one() {
         assert_eq!(
-            encryption_state(xenia_xmpp::EncryptionState::On),
+            encryption_state(xenia_xmpp::EncryptionState::On { version: OmemoVersion::V03 }),
             EncryptionState::Encrypted { protocol: EncryptionProtocol::Omemo }
+        );
+        assert_eq!(
+            encryption_state(xenia_xmpp::EncryptionState::On { version: OmemoVersion::V2 }),
+            EncryptionState::Encrypted { protocol: EncryptionProtocol::Omemo2 }
         );
         assert_eq!(encryption_state(xenia_xmpp::EncryptionState::Off), EncryptionState::NotEncrypted);
         assert_eq!(encryption_state(xenia_xmpp::EncryptionState::Unavailable), EncryptionState::Unavailable);

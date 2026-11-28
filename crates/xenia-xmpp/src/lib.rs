@@ -49,6 +49,7 @@ pub use jid::{BareJid, FullJid, Jid};
 pub use mam::ArchiveSearch;
 pub use models::*;
 pub use muc::RoomOptions;
+pub use omemo::OmemoVersion;
 pub use push::{ApnsRegistration, PushNode};
 pub use uri::{UriError, XmppUri, parse_uri};
 

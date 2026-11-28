@@ -128,7 +128,7 @@ pub async fn send_v2(
     let own: Vec<u32> = own.iter().map(|device| device.device_id()).collect();
     let addressee = to.first().map_or_else(|| sender.own_jid().clone(), |device| device.own_jid().clone());
     let envelope = xenia_omemo::sce::Envelope::body(text, sender.own_jid(), &addressee);
-    let sealed = envelope.seal(&mut rand::TryRngCore::unwrap_err(rand::rngs::OsRng));
+    let sealed = envelope.seal();
     let outcome = sender.encrypt_v2(&recipients, &own, &sealed, directory).await.expect("encrypts");
     assert!(outcome.skipped.is_empty(), "skipped: {:?}", outcome.skipped);
     outcome.encrypted
