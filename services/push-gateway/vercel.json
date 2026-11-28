@@ -4,6 +4,7 @@
     { "source": "/_matrix/push/v1/notify", "destination": "/api/notify" }
   ],
   "functions": {
-    "api/notify.js": { "maxDuration": 15 }
+    "api/notify.js": { "maxDuration": 15 },
+    "api/xmpp.js": { "maxDuration": 15 }
   }
 }
