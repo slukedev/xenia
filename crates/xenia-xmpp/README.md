@@ -1,0 +1,156 @@
+# xenia-xmpp
+
+Xenia's XMPP engine: one account's connection, contacts, chats, group chats, files, end-to-end
+encryption and local history, built on [tokio-xmpp](https://crates.io/crates/tokio-xmpp),
+[xmpp-parsers](https://crates.io/crates/xmpp-parsers) and [xenia-omemo](../xenia-omemo). It has
+no UniFFI dependency; xenia-core adapts it to the apps.
+
+```rust
+let mut config = AccountConfig::new(data_dir, BareJid::new("me@example.org")?, secrets);
+let account = XmppAccount::open(config).await?;
+account.set_password("…")?;          // into the host's SecretStore, never the database
+account.connect().await?;            // InvalidCredentials, CertificateInvalid, ServerUnreachable…
+let mut events = account.subscribe(); // XmppEvent: connection, roster, messages, typing, rooms…
+account.send_message(&bob, "hi", SendOptions::default()).await?; // OMEMO when bob has devices
+let page = account.messages(&bob, None, 50).await?;
+```
+
+## What it does
+
+- **Connection.** SRV for `_xmpps-client` and `_xmpp-client` (direct TLS preferred) through
+  hickory, or an `SrvResolver` the host supplies (on iOS one backed by dnssd, since there's no
+  resolv.conf); without records, direct TLS on 5223 then STARTTLS on 5222 (XEP-0368 order).
+  TLS 1.2+ with rustls (ring) and the OS trust store through rustls-platform-verifier, or a
+  verifier the host injects. SCRAM-SHA-256-PLUS (tls-exporter, TLS 1.3) first, PLAIN only
+  inside TLS. Plaintext only to loopback when a test asks. Stream management with resumption,
+  reconnects with jittered exponential backoff, and `pause()`, `resume()`, `network_changed()`
+  and `set_active()` for the app's lifecycle and network monitor. Fatal failures (wrong
+  password, bad certificate) stop retrying until a new password or a network change.
+- **Contacts.** Roster with versioning, presence, subscription requests, blocking, nicknames
+  (PEP and vCard4), avatars (PEP, vCard photo fallback), service discovery with entity caps,
+  and `peer_features()`: what a contact's online devices support (reactions, receipts,
+  markers, corrections, retractions, replies, OMEMO), asked lazily and cached by caps hash once
+  the answer verifies.
+- **Chats.** Carbons, archive catch-up after every connect and older pages on demand, stanza-id
+  deduplication, receipts, read markers, typing, corrections, retractions, reactions, replies
+  with fallbacks.
+- **End-to-end encryption.** OMEMO 0.3 (see below).
+- **Files.** HTTP upload (XEP-0363) with file metadata (XEP-0446 in XEP-0447) and an
+  out-of-band link (XEP-0066); in encrypted conversations the file is encrypted with
+  AES-256-GCM while it streams up and shared as `aesgcm://` (XEP-0454). Received metadata
+  (name, type, size, description) is read before downloading. `download_to()` streams to a
+  path the app chooses, https only, with a size cap and progress, decrypting `aesgcm://` on the
+  way; the file appears only complete and authenticated.
+- **Group chats.** Join, create (instant or configured, with a password), leave, occupant ids,
+  room archives, self-ping, direct and mediated invitations, subjects, moderation, bookmarks.
+  Private messages to an occupant are their own conversation (`ConversationKind::Private`,
+  keyed by `room@service/nick`), marked so the server doesn't copy them to our other devices,
+  and copies that arrive anyway are ignored (XEP-0280 §6). Read markers go to private rooms of
+  up to 50 people, and my message counts as displayed when anyone there marks it (at most 100
+  messages per marker). Room passwords live in the host's `SecretStore` and in the private
+  bookmark (XEP-0402), never in the database.
+- **Outbox.** What I send is stored at once and resent on every new session until the server
+  confirms it. After `Timeouts::outbox_expiry` (a day by default) it shows as
+  `SendState::Failed`; `retry_message()` sends it again with the same ids.
+- **Onboarding.** In-band registration with data forms and invite tokens, roster invites,
+  parsing of `xmpp:` and https invite links from QR codes, our own contact link.
+- **Push.** `enable_push` / `disable_push` for an app server.
+- **Storage.** A per-account SQLite file (WAL) on its own thread with numbered migrations:
+  roster, conversations with their encryption choice, messages with their states and sending
+  device, archive cursors, bookmarks, device lists, the caps cache, the outbox. The OMEMO keys
+  are in their own file beside it (`omemo.sqlite3`); `sign_out()` deletes both, the avatars,
+  and the password and room passwords in the secret store.
+
+Everything from the network is treated as hostile: sizes are bounded (`limits`), addresses and
+ids validated, file names sanitized, carbons accepted only from our own account, archive
+results only from the archive asked, edits and retractions only from the original author (or a
+room's moderation, announced by the room), links only over https, and in encrypted messages
+only what was encrypted (a file link beside the ciphertext is ignored).
+
+## OMEMO
+
+OMEMO 0.3 (`eu.siacs.conversations.axolotl`), what Conversations, Monal, Dino and Gajim speak.
+
+- After every new session this device joins the account's device list (merged with whatever
+  is there; a node another client configured otherwise is made public again) and its bundle is
+  published, both `access_model=open`. The bundle is published again when a one-time prekey is
+  used up and after the daily housekeeping.
+- We advertise `eu.siacs.conversations.axolotl.devicelist+notify`, so contacts' device lists are
+  pushed to us; they're cached in the database and fetched when missing.
+- A one-to-one chat is encrypted by default when the contact has published devices, and stays
+  encrypted after its first encrypted message. `set_encryption()` keeps the person's choice.
+  Members-only rooms that show real addresses encrypt for every member and occupant. Public and
+  semi-anonymous rooms, and private messages in rooms, report `EncryptionState::Unavailable`.
+- Never a silent downgrade: in an encrypted conversation a message that can't be encrypted is
+  not sent, and `send_message` fails with `XmppError::Encryption`: `NoDevices`,
+  `NoUsableDevices`, `DeviceListUnavailable`, or `UndecidedDevices` listing the new devices
+  for the person to accept (`trust_device`), verify (`verify_device`) or reject
+  (`distrust_device`).
+- Trust is Blind Trust Before Verification: new devices are trusted until the person verifies
+  one device of the account; after that new devices are undecided. Messages from undecided or
+  rejected devices still show, flagged (`MessageEncryption::from_untrusted_device`).
+- Live messages, carbons and archive results decrypt alike. Each message decrypts once: a
+  replay (the archive copy of a live message) keeps the text stored the first time. A broken
+  session is rebuilt and the sender told with a key-transport message, which shows nothing.
+  What can't be decrypted is kept as a message with `encryption.failed`.
+
+## Logs
+
+The engine's own logs never hold message text, keys, tokens or passwords (a test checks it at
+trace level). tokio-xmpp logs every stanza it reads and writes through the `log` crate at trace
+level; this crate turns on `log`'s `release_max_level_info`, which compiles those records out of
+every release build that links it, and xenia-core's logger caps `tokio_xmpp` at info in release
+builds whatever `XENIA_LOG` says. Debug builds keep them for development.
+
+## XEPs
+
+| XEP | | XEP | |
+|---|---|---|---|
+| 0004 Data Forms | registration, rooms, archives | 0198 Stream Management | acks, resumption |
+| 0030 Service Discovery | both ways | 0199 Ping | keepalive, liveness |
+| 0045 Multi-User Chat | private messages too | 0249 Direct MUC Invitations | |
+| 0050 Ad-Hoc Commands | invite links | 0280 Message Carbons | |
+| 0059 Result Set Management | archive paging | 0308 Last Message Correction | encrypted too |
+| 0060 Publish-Subscribe | publish options, node configuration | 0313 Message Archive Management | `mam:2`, `#extended` |
+| 0066 Out of Band Data | | 0333 Chat Markers | rooms too |
+| 0077 In-Band Registration | | 0334 Message Processing Hints | |
+| 0084 User Avatar | | 0352 Client State Indication | |
+| 0085 Chat State Notifications | | 0357 Push Notifications | enable/disable |
+| 0103 URL Address Information | file sources | 0359 Unique and Stable Stanza IDs | |
+| 0115 Entity Capabilities | peer features cache | 0363 HTTP File Upload | |
+| 0153 vCard-Based Avatars | read | 0368 SRV records for XMPP over TLS | with fallback ports |
+| 0163 Personal Eventing | | 0379 Pre-Authenticated Roster Subscription | |
+| 0172 User Nickname | | 0380 Explicit Message Encryption | sent |
+| 0184 Message Delivery Receipts | | 0384 OMEMO Encryption | version 0.3 |
+| 0191 Blocking Command | | 0390 Entity Capabilities 2.0 | advertised |
+| 0292 vCard4 over XMPP | names | 0401 Easy User Onboarding | |
+| 0402 PEP Native Bookmarks | with passwords | 0410 MUC Self-Ping | |
+| 0421 Occupant Identifiers | | 0424 Message Retraction | |
+| 0425 Moderated Message Retraction | | 0428 Fallback Indication | |
+| 0444 Message Reactions | | 0446 File Metadata Element | |
+| 0447 Stateless File Sharing | url-data sources | 0454 OMEMO Media Sharing | `aesgcm://` |
+| 0461 Message Replies | | | |
+
+## Tests
+
+```sh
+cargo test -p xenia-xmpp
+```
+
+Unit tests cover the pure rules (deduplication, authorship checks, sanitizers, migrations, link
+parsing, SASL choice, SRV order and fallback, the nonza injector, streamed AES-GCM against
+aes-gcm, file metadata, caps verification, device list parsing). The integration tests in
+`tests/` start a real Quark server per test on free loopback ports, with a certificate from a
+throwaway CA that the accounts trust through the injectable verifier, so TLS is checked for
+real. `tests/omemo.rs` covers encryption end to end (second devices and carbons, archives,
+trust, broken sessions, files, private rooms); `tests/engine.rs` private messages, room
+passwords, the outbox, SRV discovery and peer features; `tests/logging.rs` what the logs may
+hold. Build Quark first:
+
+```sh
+(cd /path/to/quark && cargo build --release --locked --bin quark)
+QUARK_BIN=/path/to/quark/target/release/quark cargo test -p xenia-xmpp
+```
+
+`QUARK_BIN` defaults to `/home/user/quark/target/release/quark`; when there's no binary there,
+the integration tests print a note and pass without running.

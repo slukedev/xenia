@@ -202,10 +202,22 @@ struct PendingLogout {
     session: matrix_sdk::authentication::matrix::MatrixSession,
 }
 
+/// Directives appended to whatever `XENIA_LOG` says in builds people use: tokio-xmpp logs every
+/// stanza it reads and writes (message text included) at trace level, so it never goes below
+/// info there. Its `log` records are also compiled out of release builds altogether
+/// (`release_max_level_info` on the `log` crate), so this holds even for a logger set up
+/// elsewhere.
+const RELEASE_LOG_LIMITS: &[&str] = &["tokio_xmpp=info", "xmpp_parsers=info", "minidom=info"];
+
 pub(crate) fn init_tracing() {
     TRACING.call_once(|| {
-        let filter = tracing_subscriber::EnvFilter::try_from_env("XENIA_LOG")
+        let mut filter = tracing_subscriber::EnvFilter::try_from_env("XENIA_LOG")
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,xenia_core=info,matrix_sdk::encryption=warn"));
+        if !cfg!(debug_assertions) {
+            for directive in RELEASE_LOG_LIMITS.iter().filter_map(|d| d.parse().ok()) {
+                filter = filter.add_directive(directive);
+            }
+        }
         let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_target(false).try_init();
     });
 }

@@ -1,0 +1,203 @@
+//! Private messages in rooms, room passwords, the outbox, DNS discovery and peer capabilities
+//! against a real Quark server.
+
+mod common;
+
+use std::{io, sync::Arc, time::Duration};
+
+use common::{Client, TestServer};
+use futures_util::future::BoxFuture;
+use xenia_xmpp::{
+    BareJid, Bookmark, ConversationKind, EncryptionState, Jid, RoomOptions, SendOptions, SendState, SrvRecord,
+    SrvResolver, XmppEvent,
+};
+
+fn room(name: &str) -> BareJid {
+    BareJid::new(&format!("{name}@rooms.{}", common::DOMAIN)).expect("room")
+}
+
+async fn pair(server: &TestServer) -> (Client, Client) {
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let mut alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    common::befriend(&mut alice, &mut bob).await;
+    (alice, bob)
+}
+
+async fn wait_in_room(client: &mut Client, room: &BareJid, nick: &str) {
+    let account = client.account.clone();
+    let (room, nick) = (room.clone(), nick.to_owned());
+    client
+        .wait_for("occupant", |e| {
+            matches!(e, XmppEvent::OccupantsChanged { room: r } if *r == room)
+                .then(|| account.occupants(&room))
+                .filter(|o| o.iter().any(|o| o.nick == nick))
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn private_messages_in_a_room_are_their_own_conversation() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    let mut laptop = server.connect_device("alice", "alice-laptop").await;
+    let lobby = room("lobby");
+    let open = RoomOptions { members_only: false, non_anonymous: false, ..RoomOptions::default() };
+    alice.account.create_room(&lobby, "alice", open).await.expect("creates");
+    bob.account.join_room(&lobby, "bob", None).await.expect("joins");
+    wait_in_room(&mut alice, &lobby, "bob").await;
+
+    let to_bob = Jid::new(&format!("{lobby}/bob")).expect("occupant");
+    let sent = alice.account.send_message(&to_bob, "psst", SendOptions::default()).await.expect("sends");
+    assert_eq!(sent.conversation, to_bob);
+    let from_alice = Jid::new(&format!("{lobby}/alice")).expect("occupant");
+    let got = bob.wait_for_body_in(&from_alice, "psst").await;
+    assert!(!got.is_outgoing);
+    assert_eq!(got.sender.nick.as_deref(), Some("alice"));
+    let conversation = bob.account.conversation(&from_alice).await.expect("reads").expect("exists");
+    assert_eq!(conversation.kind, ConversationKind::Private);
+    assert_eq!(conversation.name.as_deref(), Some("alice"));
+    assert_eq!(bob.account.encryption_state(&from_alice).await.expect("state"), EncryptionState::Unavailable);
+
+    bob.account.send_message(&from_alice, "what?", SendOptions::default()).await.expect("replies");
+    alice.wait_for_body_in(&to_bob, "what?").await;
+    let room_history = alice.account.messages(&lobby, None, 10).await.expect("page").messages;
+    assert!(room_history.is_empty(), "private messages stay out of the room: {room_history:?}");
+
+    // The laptop isn't in the room: it gets no copies (XEP-0280 §6). A one-to-one message sent
+    // after them arrives after them, so by then any copy would have been seen.
+    alice.account.send_message(&bob.jid(), "unrelated", SendOptions::default()).await.expect("sends");
+    laptop.wait_for_body(&bob.jid(), "unrelated").await;
+    let conversations = laptop.account.conversations(0, 50).await.expect("list");
+    assert!(conversations.iter().all(|c| c.kind != ConversationKind::Private), "{conversations:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn room_passwords_live_in_the_secret_store_and_the_bookmark() {
+    let server = quark_or_skip!();
+    let (alice, bob) = pair(&server).await;
+    let vault = room("vault");
+    let locked = RoomOptions { members_only: false, password: Some("open sesame".into()), ..RoomOptions::default() };
+    alice.account.create_room(&vault, "alice", locked).await.expect("creates");
+    assert!(matches!(bob.account.join_room(&vault, "bob", None).await, Err(xenia_xmpp::XmppError::PasswordRequired)));
+    bob.account.join_room(&vault, "bob", Some("open sesame")).await.expect("joins with the password");
+
+    // Not in the database: only the secret store has it.
+    let data = server.dir.path().join("clients").join("bob");
+    for file in ["xmpp.sqlite3", "xmpp.sqlite3-wal"] {
+        if let Ok(bytes) = std::fs::read(data.join(file)) {
+            assert!(!bytes.windows(11).any(|w| w == b"open sesame"), "{file} holds the password");
+        }
+    }
+
+    // Rejoining after the app was killed uses the stored password.
+    bob.account.simulate_connection_loss();
+    drop(bob);
+    let mut bob = server.connect("bob").await;
+    bob.wait_for("rejoined", |e| matches!(e, XmppEvent::RoomJoined { room } if *room == vault).then_some(())).await;
+
+    // The bookmark carries it to a new device, whose secret store starts empty.
+    let bookmark =
+        Bookmark { room: vault.clone(), name: None, nick: Some("bob".into()), autojoin: true, password: None };
+    bob.account.set_bookmark(&bookmark).await.expect("saves");
+    assert_eq!(
+        bob.account.bookmarks().await.expect("list").first().and_then(|b| b.password.clone()).as_deref(),
+        Some("open sesame")
+    );
+    bob.account.leave_room(&vault).await.expect("leaves");
+    bob.account.disconnect().await;
+    let mut phone = server.connect_device("bob", "bob-new-phone").await;
+    phone.wait_for("autojoin", |e| matches!(e, XmppEvent::RoomJoined { room } if *room == vault).then_some(())).await;
+    assert_eq!(
+        phone.account.bookmarks().await.expect("list").first().and_then(|b| b.password.clone()).as_deref(),
+        Some("open sesame")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_outbox_retries_on_the_next_session_and_fails_visibly_in_the_end() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    alice.account.send_message(&bob.jid(), "warm up", SendOptions::default()).await.expect("sends");
+    bob.wait_for_body(&alice.jid(), "warm up").await;
+
+    // Written while the connection is gone: it waits, then goes out with the next session.
+    alice.account.disconnect().await;
+    let waiting = alice.account.send_message(&bob.jid(), "queued", SendOptions::default()).await.expect("stores");
+    assert_eq!(waiting.send_state, Some(SendState::Pending));
+    alice.account.connect().await.expect("reconnects");
+    alice.wait_for_update("acked after reconnecting", waiting.id, |m| m.send_state == Some(SendState::Acked)).await;
+    bob.wait_for_body(&alice.jid(), "queued").await;
+
+    // An account whose outbox gives up at once: the message shows as failed, then retries.
+    let quick = server.dir.path().join("clients").join("alice-quick");
+    let mut quick =
+        server.connect_with("alice", &quick, |config| config.timeouts.outbox_expiry = Duration::from_millis(1)).await;
+    // A session with bob's devices first: encrypting needs no server after that.
+    quick.account.send_message(&bob.jid(), "from the quick one", SendOptions::default()).await.expect("sends");
+    bob.wait_for_body(&alice.jid(), "from the quick one").await;
+    quick.account.disconnect().await;
+    let doomed = quick.account.send_message(&bob.jid(), "too late", SendOptions::default()).await.expect("stores");
+    quick.account.connect().await.expect("reconnects");
+    quick.wait_for_update("failed", doomed.id, |m| m.send_state == Some(SendState::Failed)).await;
+    let retried = quick.account.retry_message(doomed.id).await.expect("retries");
+    assert_eq!(retried.send_state, Some(SendState::Pending));
+    quick.wait_for_update("acked on retry", doomed.id, |m| m.send_state == Some(SendState::Acked)).await;
+    bob.wait_for_body(&alice.jid(), "too late").await;
+}
+
+/// SRV answers the host app gives, as an OS resolver would.
+struct FixedSrv {
+    port: u16,
+}
+
+impl SrvResolver for FixedSrv {
+    fn lookup_srv<'a>(&'a self, name: &'a str) -> BoxFuture<'a, io::Result<Vec<SrvRecord>>> {
+        let records = if name.starts_with("_xmpps-client._tcp.") {
+            vec![SrvRecord { target: "localhost.".into(), port: self.port, priority: 0, weight: 0 }]
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move { Ok(records) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_injected_srv_resolver_finds_the_server() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    let data = server.dir.path().join("clients").join("srv");
+    let port = server.c2s_tls;
+    let client = server
+        .connect_with("alice", &data, |config| {
+            config.server = None;
+            config.srv_resolver = Some(Arc::new(FixedSrv { port }));
+        })
+        .await;
+    assert!(client.account.connection_state().is_connected());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_features_come_from_disco_and_the_caps_cache() {
+    let server = quark_or_skip!();
+    let (mut alice, bob) = pair(&server).await;
+    // Bob is online and subscribed both ways, so alice gets his presence and caps.
+    let bob_jid = bob.jid();
+    if alice.account.presence(&bob_jid).devices == 0 {
+        alice
+            .wait_for("bob's presence", |e| {
+                matches!(e, XmppEvent::PresenceChanged { jid, presence } if *jid == bob_jid && presence.devices > 0)
+                    .then_some(())
+            })
+            .await;
+    }
+    let features = alice.account.peer_features(&bob.jid()).await.expect("features");
+    assert!(features.known);
+    assert!(features.receipts && features.markers && features.corrections && features.reactions);
+    assert!(features.retractions && features.replies && features.omemo);
+    // Asked again: the same answer, now from the cache.
+    assert_eq!(alice.account.peer_features(&bob.jid()).await.expect("features"), features);
+    let unknown = alice.account.peer_features(&BareJid::new("nobody@quark.test").expect("jid")).await.expect("ok");
+    assert!(!unknown.known);
+}
