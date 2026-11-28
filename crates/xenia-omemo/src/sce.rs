@@ -9,7 +9,9 @@
 use rand::rngs::OsRng;
 use rand::{CryptoRng, Rng, TryRngCore};
 use xmpp_parsers::jid::{BareJid, Jid};
-use xmpp_parsers::minidom::Element;
+use xmpp_parsers::minidom::rxml::{RawEvent, RawReader};
+use xmpp_parsers::minidom::tree_builder::TreeBuilder;
+use xmpp_parsers::minidom::{Element, Node};
 
 use crate::error::{OmemoError, Result};
 use crate::v2::attr_name;
@@ -19,6 +21,14 @@ pub const NS: &str = "urn:xmpp:sce:1";
 const NS_CLIENT: &str = "jabber:client";
 /// Up to this many characters of padding; XEP-0420 suggests 0 to 200.
 const MAX_PADDING: usize = 200;
+/// The largest envelope read. A message body of a few dozen kilobytes, escaped, fits many
+/// times over.
+pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
+/// How deep an envelope's elements may nest: the envelope, its content, a protected element
+/// and a few levels inside that.
+const MAX_DEPTH: usize = 16;
+/// How many elements an envelope may hold in all.
+const MAX_ELEMENTS: usize = 1024;
 const PADDING_CHARACTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// A decrypted envelope.
@@ -65,14 +75,20 @@ impl Envelope {
         String::from(&envelope.build()).into_bytes()
     }
 
-    /// Parses a decrypted envelope.
+    /// Parses a decrypted envelope. Envelopes over [`MAX_ENVELOPE_BYTES`], nested deeper than
+    /// a few levels or with very many elements are refused before a tree is built, so a hostile
+    /// one costs little.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let text = std::str::from_utf8(bytes).map_err(|_| OmemoError::Malformed("envelope encoding"))?;
-        let element: Element = text.parse().map_err(|_| OmemoError::Malformed("envelope XML"))?;
+        if bytes.len() > MAX_ENVELOPE_BYTES {
+            return Err(OmemoError::TooLarge("envelope"));
+        }
+        std::str::from_utf8(bytes).map_err(|_| OmemoError::Malformed("envelope encoding"))?;
+        let mut element = parse_bounded(bytes)?;
         if !element.is("envelope", NS) {
             return Err(OmemoError::Malformed("not an SCE envelope"));
         }
-        let content = element.get_child("content", NS).ok_or(OmemoError::Malformed("envelope without content"))?;
+        let mut content =
+            element.remove_child("content", NS).ok_or(OmemoError::Malformed("envelope without content"))?;
         let affix = |name: &str| -> Result<Option<Jid>> {
             element
                 .get_child(name, NS)
@@ -81,7 +97,16 @@ impl Envelope {
                 })
                 .transpose()
         };
-        Ok(Self { content: content.children().cloned().collect(), from: affix("from")?, to: affix("to")? })
+        let (from, to) = (affix("from")?, affix("to")?);
+        let content = content
+            .take_nodes()
+            .into_iter()
+            .filter_map(|node| match node {
+                Node::Element(element) => Some(element),
+                Node::Text(_) => None,
+            })
+            .collect();
+        Ok(Self { content, from, to })
     }
 
     /// Checks the affixes against the stanza: the sender's account, and the account or room
@@ -95,6 +120,37 @@ impl Envelope {
             Some(to) if to.to_bare() != *recipient => Err(OmemoError::Malformed("envelope for another recipient")),
             None if group => Err(OmemoError::Malformed("group message envelope without a recipient")),
             _ => Ok(()),
+        }
+    }
+}
+
+/// Parses XML without ever holding more than [`MAX_DEPTH`] open elements or building more than
+/// [`MAX_ELEMENTS`]: minidom's own parser has no such limits, and its trees clone and drop
+/// recursively.
+fn parse_bounded(bytes: &[u8]) -> Result<Element> {
+    let mut reader = RawReader::new(bytes);
+    let mut builder = TreeBuilder::new();
+    let (mut depth, mut elements) = (0usize, 0usize);
+    loop {
+        let event = reader.read().map_err(|_| OmemoError::Malformed("envelope XML"))?;
+        let Some(event) = event else { return Err(OmemoError::Malformed("envelope XML")) };
+        match &event {
+            RawEvent::ElementHeadOpen(..) => {
+                depth += 1;
+                elements += 1;
+                if depth > MAX_DEPTH {
+                    return Err(OmemoError::TooLarge("envelope nesting"));
+                }
+                if elements > MAX_ELEMENTS {
+                    return Err(OmemoError::TooLarge("envelope elements"));
+                }
+            }
+            RawEvent::ElementFoot(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        builder.process_event(event).map_err(|_| OmemoError::Malformed("envelope XML"))?;
+        if let Some(root) = builder.root.take() {
+            return Ok(root);
         }
     }
 }
@@ -134,5 +190,31 @@ mod tests {
         let bare = Envelope { to: None, ..parsed };
         assert!(bare.check(&ellen, &houston, false).is_ok());
         assert!(bare.check(&ellen, &houston, true).is_err());
+    }
+
+    fn wrapped(content: &str) -> Vec<u8> {
+        format!("<envelope xmlns='urn:xmpp:sce:1'><content>{content}</content><rpad/></envelope>").into_bytes()
+    }
+
+    // Tens of thousands of nested elements fit in a payload OMEMO accepts; minidom would build
+    // them, and cloning or dropping the tree would overflow the stack.
+    #[test]
+    fn deeply_nested_envelopes_are_refused_without_building_them() {
+        let nested = |depth| wrapped(&format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth)));
+        let hostile = nested(20_000);
+        assert!(hostile.len() < MAX_ENVELOPE_BYTES);
+        assert!(matches!(Envelope::parse(&hostile), Err(OmemoError::TooLarge(_))));
+        let shallow = nested(10);
+        assert_eq!(Envelope::parse(&shallow).expect("parses").content.len(), 1);
+    }
+
+    #[test]
+    fn envelopes_with_too_many_elements_or_bytes_are_refused() {
+        let many = wrapped(&"<a xmlns='urn:x'/>".repeat(MAX_ELEMENTS));
+        assert!(matches!(Envelope::parse(&many), Err(OmemoError::TooLarge(_))));
+        let big = wrapped(&format!("<body xmlns='jabber:client'>{}</body>", "x".repeat(MAX_ENVELOPE_BYTES)));
+        assert!(matches!(Envelope::parse(&big), Err(OmemoError::TooLarge(_))));
+        let fine = wrapped(&format!("<body xmlns='jabber:client'>{}</body>", "&amp;".repeat(32 * 1024)));
+        assert_eq!(Envelope::parse(&fine).expect("parses").body_text().map(|b| b.len()), Some(32 * 1024));
     }
 }
