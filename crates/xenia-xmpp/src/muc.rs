@@ -2,7 +2,7 @@
 //! occupants with occupant ids (XEP-0421), room archives, self-ping (XEP-0410), invitations
 //! (XEP-0249 direct and mediated), subjects and moderation (XEP-0425).
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use jid::{BareJid, Jid, ResourcePart};
 use minidom::Element;
@@ -44,11 +44,14 @@ pub struct RoomOptions {
     pub public: bool,
     /// Everyone sees real addresses (needed for OMEMO in groups).
     pub non_anonymous: bool,
+    /// Joining needs this password. It's kept in the secret store, like the ones given to
+    /// `join_room`.
+    pub password: Option<String>,
 }
 
 impl Default for RoomOptions {
     fn default() -> Self {
-        Self { name: None, persistent: true, members_only: true, public: false, non_anonymous: true }
+        Self { name: None, persistent: true, members_only: true, public: false, non_anonymous: true, password: None }
     }
 }
 
@@ -97,6 +100,9 @@ pub(crate) async fn handle_presence(inner: &Arc<Inner>, presence: Presence) {
         PresenceType::None => {
             let occupant = occupant_from(&nick, &presence, user.as_ref());
             let created = user.as_ref().is_some_and(|u| status_has(u, Status::RoomHasBeenCreated));
+            if let (Some(oid), Some(jid)) = (&occupant.occupant_id, &occupant.jid) {
+                crate::chat::remember_occupant(inner, &room, oid, jid).await;
+            }
             let joined_now = {
                 let mut rt = inner.rt();
                 let Some(state) = rt.rooms.get_mut(&room) else { return };
@@ -215,6 +221,8 @@ fn configured_form(mut form: DataForm, options: &RoomOptions) -> DataForm {
             "muc#roomconfig_membersonly" => Some(bool_value(options.members_only)),
             "muc#roomconfig_publicroom" => Some(bool_value(options.public)),
             "muc#roomconfig_whois" => Some(if options.non_anonymous { "anyone" } else { "moderators" }.to_owned()),
+            "muc#roomconfig_passwordprotectedroom" => Some(bool_value(options.password.is_some())),
+            "muc#roomconfig_roomsecret" => Some(options.password.clone().unwrap_or_default()),
             _ => None,
         };
         if let Some(value) = value {
@@ -243,14 +251,19 @@ pub(crate) async fn join(
         return Ok(false);
     }
     let info = crate::disco::info(inner, Jid::from(room.clone()), None).await;
-    let (supports_mam, room_name) = match &info {
+    let (supports_mam, room_name, private) = match &info {
         Ok(info) => (
             info.features.contains(ns::MAM),
             info.identities.first().and_then(|i| i.name.as_deref()).and_then(|n| clean_line(n, MAX_NAME_CHARS)),
+            is_private(&info.features),
         ),
-        Err(XmppError::NotFound) if create.is_some() => (true, None),
+        Err(XmppError::NotFound) if create.is_some() => {
+            (true, None, create.is_some_and(|o| o.members_only && o.non_anonymous))
+        }
         Err(error) => return Err(error.clone()),
     };
+    // A password given now, else the one saved when we last joined (or from a bookmark).
+    let password = password.map(str::to_owned).or_else(|| inner.room_password(room));
     let key = room.to_string();
     let name = create.and_then(|o| o.name.clone()).or(room_name);
     let saved_nick = nick.clone();
@@ -258,25 +271,21 @@ pub(crate) async fn join(
         .store
         .call(move |c| {
             store::ensure_conversation(c, &key, ConversationKind::Group)?;
+            store::set_room_private(c, &key, private)?;
             store::set_conversation_fields(c, &key, Some(name.as_deref()), None, Some(Some(&saved_nick)), None)
         })
         .await?;
     let (tx, rx) = oneshot::channel();
     inner.rt().rooms.insert(
         room.clone(),
-        RoomState {
-            nick: nick.clone(),
-            password: password.map(str::to_owned),
-            joining: Some(tx),
-            ..Default::default()
-        },
+        RoomState { nick: nick.clone(), password: password.clone(), joining: Some(tx), private, ..Default::default() },
     );
     // With an archive, history comes from it (deduplicated); the room's own replay would
     // only repeat it without stanza-ids.
     let history = if supports_mam { History::new().with_maxstanzas(0) } else { History::new().with_maxstanzas(50) };
     let mut muc = Muc::new().with_history(history);
-    if let Some(password) = password {
-        muc = muc.with_password(password.to_owned());
+    if let Some(password) = &password {
+        muc = muc.with_password(password.clone());
     }
     let mut presence = Presence::available().with_to(room.with_resource(&resource)).with_payload(muc);
     presence.payloads.extend(crate::disco::caps_elements(inner));
@@ -307,8 +316,20 @@ pub(crate) async fn join(
             None => DataForm { type_: DataFormType::Submit, title: None, instructions: None, fields: Vec::new() },
         };
         inner.link.iq_set(to, MucOwner { form: Some(submit) }).await?;
+        if let Some(password) = &options.password {
+            inner.save_room_password(room, password);
+        }
     } else if create.is_some() && info.is_ok() {
         tracing::debug!(%room, "room already existed; joined it");
+    }
+    if let Some(password) = &password {
+        inner.save_room_password(room, password);
+    }
+    if private {
+        let members = fetch_members(inner, room).await;
+        if let Some(state) = inner.rt().rooms.get_mut(room) {
+            state.members = members;
+        }
     }
     inner.emit(XmppEvent::RoomJoined { room: room.clone() });
     inner.emit(XmppEvent::ConversationsChanged);
@@ -324,6 +345,41 @@ pub(crate) async fn join(
     Ok(created)
 }
 
+/// Members-only and showing real addresses to everyone: what OMEMO in a room needs.
+pub(crate) fn is_private(features: &std::collections::BTreeSet<String>) -> bool {
+    features.contains("muc_membersonly") && features.contains("muc_nonanonymous")
+}
+
+const NS_MUC_ADMIN: &str = "http://jabber.org/protocol/muc#admin";
+/// The most members kept per room.
+const MAX_MEMBERS: usize = 1_000;
+
+/// The room's owners, admins and members by real address (XEP-0045 §9.5), for OMEMO. Rooms that
+/// show real addresses let members read these lists; a refusal leaves just the occupants.
+async fn fetch_members(inner: &Inner, room: &BareJid) -> HashSet<BareJid> {
+    let mut members = HashSet::new();
+    for affiliation in ["owner", "admin", "member"] {
+        let mut item = Element::bare("item", NS_MUC_ADMIN);
+        crate::util::set_attr(&mut item, "affiliation", affiliation);
+        let query = Element::builder("query", NS_MUC_ADMIN).append(item).build();
+        match inner.link.iq_get(Some(Jid::from(room.clone())), query).await {
+            Ok(Some(answer)) => {
+                for item in answer.children().filter(|c| c.is("item", NS_MUC_ADMIN)) {
+                    if members.len() >= MAX_MEMBERS {
+                        break;
+                    }
+                    if let Some(jid) = item.attr("jid").and_then(|j| Jid::new(j).ok()) {
+                        members.insert(jid.to_bare());
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::debug!(%error, affiliation, "couldn't read a room's member list"),
+        }
+    }
+    members
+}
+
 /// Rejoins every room we were in, and every bookmark set to autojoin, after a fresh session.
 pub(crate) async fn rejoin_all(inner: &Arc<Inner>) {
     let Ok(conversations) = inner.store.call(|c| store::conversations(c, 0, 1000)).await else { return };
@@ -332,7 +388,7 @@ pub(crate) async fn rejoin_all(inner: &Arc<Inner>) {
     let mut rooms: Vec<(BareJid, String)> = conversations
         .into_iter()
         .filter(|c| c.kind == ConversationKind::Group && c.joined)
-        .map(|c| (c.jid, c.nick.unwrap_or_else(|| default_nick.clone())))
+        .map(|c| (c.jid.to_bare(), c.nick.unwrap_or_else(|| default_nick.clone())))
         .collect();
     for bookmark in bookmarks.into_iter().filter(|b| b.autojoin) {
         if !rooms.iter().any(|(room, _)| *room == bookmark.room) {
@@ -431,7 +487,8 @@ impl XmppAccount {
             invite.payloads.push(user.into());
             self.inner.link.send(invite).await?;
         }
-        let password = self.inner.rt().rooms.get(room).and_then(|r| r.password.clone());
+        let password =
+            self.inner.rt().rooms.get(room).and_then(|r| r.password.clone()).or_else(|| self.inner.room_password(room));
         let mut direct = Message::new(Some(Jid::from(jid.clone())));
         direct.payloads.push(DirectInvite { jid: Jid::from(room.clone()), password, reason }.into());
         self.inner.link.send(direct).await.map(|_| ())
@@ -447,6 +504,6 @@ impl XmppAccount {
             reason: reason.and_then(|r| clean_line(r, MAX_SUBJECT_CHARS)),
         };
         let element: Element = moderate.into();
-        self.inner.link.iq_set(Some(Jid::from(record.conversation.clone())), element).await.map(|_| ())
+        self.inner.link.iq_set(Some(Jid::from(record.conversation.to_bare())), element).await.map(|_| ())
     }
 }

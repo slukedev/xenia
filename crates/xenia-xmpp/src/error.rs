@@ -69,6 +69,10 @@ pub enum XmppError {
     /// The invite expired, was used up, or never existed.
     #[error("invite invalid")]
     InviteInvalid,
+    /// End-to-end encryption is on for the conversation and the message couldn't be encrypted.
+    /// Nothing was sent.
+    #[error("encryption: {0}")]
+    Encryption(crate::models::EncryptionError),
     /// The local database failed.
     #[error("storage: {message}")]
     Storage { message: String },

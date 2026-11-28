@@ -135,6 +135,8 @@ pub struct TestServer {
     pub c2s_tls: u16,
     pub https: u16,
     child: Option<Child>,
+    /// One secret store per device (data folder), surviving restarts like the Keychain.
+    secrets: Mutex<HashMap<PathBuf, Arc<MemorySecrets>>>,
 }
 
 impl TestServer {
@@ -187,7 +189,17 @@ impl TestServer {
             };
             if started {
                 let (c2s, c2s_tls, _, https) = ports;
-                return Some(Self { dir, config_path, bin, ca, c2s, c2s_tls, https, child: Some(child) });
+                return Some(Self {
+                    dir,
+                    config_path,
+                    bin,
+                    ca,
+                    c2s,
+                    c2s_tls,
+                    https,
+                    child: Some(child),
+                    secrets: Mutex::default(),
+                });
             }
         }
         panic!(
@@ -238,7 +250,8 @@ impl TestServer {
 
     /// An account config pointing at this server, trusting its CA.
     pub fn config(&self, user: &str, data_dir: &Path) -> AccountConfig {
-        let mut config = AccountConfig::new(data_dir, self.jid(user), Arc::new(MemorySecrets::default()));
+        let secrets = self.secrets.lock().expect("lock").entry(data_dir.to_owned()).or_default().clone();
+        let mut config = AccountConfig::new(data_dir, self.jid(user), secrets);
         config.trust = self.ca.verifier();
         config.server =
             Some(ServerAddress { host: "127.0.0.1".into(), port: self.c2s, transport: Transport::StartTls });
@@ -261,7 +274,14 @@ impl TestServer {
     }
 
     pub async fn connect_in(&self, user: &str, data: &Path) -> Client {
-        let account = XmppAccount::open(self.config(user, data)).await.expect("opens");
+        self.connect_with(user, data, |_| {}).await
+    }
+
+    /// Like [`connect_in`](Self::connect_in), with the account config adjusted first.
+    pub async fn connect_with(&self, user: &str, data: &Path, adjust: impl FnOnce(&mut AccountConfig)) -> Client {
+        let mut config = self.config(user, data);
+        adjust(&mut config);
+        let account = XmppAccount::open(config).await.expect("opens");
         let events = account.subscribe();
         account.set_password(PASSWORD).expect("password");
         account.connect().await.expect("connects");
@@ -317,6 +337,12 @@ impl Client {
 
     /// Waits for a new message with `body` in `conversation`.
     pub async fn wait_for_body(&mut self, conversation: &BareJid, body: &str) -> xenia_xmpp::Message {
+        self.wait_for_body_in(&xenia_xmpp::Jid::from(conversation.clone()), body).await
+    }
+
+    /// Waits for a new message with `body` in `conversation`, a room occupant's for private
+    /// messages.
+    pub async fn wait_for_body_in(&mut self, conversation: &xenia_xmpp::Jid, body: &str) -> xenia_xmpp::Message {
         let what = format!("message {body:?}");
         self.wait_for(&what, |e| match e {
             XmppEvent::MessagesAdded { conversation: c, messages } if c == conversation => {
@@ -337,6 +363,22 @@ impl Client {
         self.wait_for(what, |e| match e {
             XmppEvent::MessagesUpdated { messages, .. } | XmppEvent::MessagesAdded { messages, .. } => {
                 messages.iter().find(|m| m.id == id && check(m)).cloned()
+            }
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for a new message in `conversation` that `check` accepts.
+    pub async fn wait_for_message(
+        &mut self,
+        what: &str,
+        conversation: &BareJid,
+        mut check: impl FnMut(&xenia_xmpp::Message) -> bool,
+    ) -> xenia_xmpp::Message {
+        self.wait_for(what, |e| match e {
+            XmppEvent::MessagesAdded { conversation: c, messages } if c == conversation => {
+                messages.iter().find(|m| check(m)).cloned()
             }
             _ => None,
         })

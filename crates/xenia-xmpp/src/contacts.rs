@@ -183,6 +183,7 @@ pub(crate) async fn handle_presence(inner: &Arc<Inner>, presence: Presence) {
                             availability: availability_of(&presence),
                             status,
                             priority: presence.priority.0,
+                            caps: crate::caps::CapsRef::from_presence(&presence),
                         },
                     );
                 }

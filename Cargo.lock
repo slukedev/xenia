@@ -6750,11 +6750,17 @@ dependencies = [
 name = "xenia-xmpp"
 version = "1.0.0"
 dependencies = [
+ "aes-gcm",
+ "async-trait",
  "chrono",
+ "ctr 0.10.1",
  "futures-util",
+ "ghash 0.6.0",
  "hickory-resolver",
  "jid",
+ "log",
  "minidom",
+ "rand 0.9.5",
  "rcgen",
  "reqwest",
  "rusqlite",
@@ -6772,8 +6778,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "xenia-omemo",
  "xmpp-parsers",
  "xso",
+ "zeroize",
 ]
 
 [[package]]

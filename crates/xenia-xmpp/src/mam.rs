@@ -42,10 +42,10 @@ pub(crate) struct Page {
     pub added: usize,
 }
 
-fn build_query(query_id: &str, with: Option<&BareJid>, position: &Position, extended: bool, max: usize) -> Query {
+fn build_query(query_id: &str, with: Option<&Jid>, position: &Position, extended: bool, max: usize) -> Query {
     let mut fields = Vec::new();
     if let Some(with) = with {
-        fields.push(Field::text_single("with", with.as_str()));
+        fields.push(Field::text_single("with", &with.to_string()));
     }
     let mut set = SetQuery { max: Some(max), after: None, before: None, index: None };
     match position {
@@ -71,7 +71,7 @@ fn build_query(query_id: &str, with: Option<&BareJid>, position: &Position, exte
 pub(crate) async fn fetch_page(
     inner: &Arc<Inner>,
     archive: Option<&BareJid>,
-    with: Option<&BareJid>,
+    with: Option<&Jid>,
     position: Position,
 ) -> Result<Page> {
     let extended = inner.rt().server.features.iter().any(|f| f == NS_MAM_EXTENDED) && archive.is_none();
@@ -147,7 +147,8 @@ pub(crate) async fn catch_up(inner: &Arc<Inner>, archive: Option<&BareJid>) -> R
 impl XmppAccount {
     /// Loads one page of older history for a conversation from the server's archive, before
     /// the oldest message stored. Returns how many messages were new.
-    pub async fn load_older(&self, conversation: &BareJid) -> Result<usize> {
+    pub async fn load_older(&self, conversation: &(impl crate::models::ConversationJid + ?Sized)) -> Result<usize> {
+        let conversation = conversation.conversation_jid();
         let key = conversation.to_string();
         let (conv, kind) = self
             .inner
@@ -158,13 +159,13 @@ impl XmppAccount {
         let oldest = self.inner.store.call(move |c| store::oldest_stanza_id(c, conv)).await?;
         let position = oldest.map_or(Position::Latest, Position::Before);
         let page = match kind {
-            ConversationKind::Chat => {
+            ConversationKind::Chat | ConversationKind::Private => {
                 if !self.inner.rt().server.supports_mam {
                     return Err(XmppError::Unsupported { feature: ns::MAM.into() });
                 }
-                fetch_page(&self.inner, None, Some(conversation), position).await?
+                fetch_page(&self.inner, None, Some(&conversation), position).await?
             }
-            ConversationKind::Group => fetch_page(&self.inner, Some(conversation), None, position).await?,
+            ConversationKind::Group => fetch_page(&self.inner, Some(&conversation.to_bare()), None, position).await?,
         };
         Ok(page.added)
     }
@@ -195,7 +196,7 @@ mod tests {
 
     #[test]
     fn the_latest_page_asks_before_nothing() {
-        let query = element(build_query("q", Some(&BareJid::new("bob@x").expect("jid")), &Position::Latest, false, 50));
+        let query = element(build_query("q", Some(&Jid::new("bob@x").expect("jid")), &Position::Latest, false, 50));
         let set = query.get_child("set", ns::RSM).expect("rsm");
         assert!(set.get_child("before", ns::RSM).is_some());
         let form = query.get_child("x", ns::DATA_FORMS).expect("form");

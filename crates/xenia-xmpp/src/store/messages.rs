@@ -3,16 +3,20 @@
 
 use std::collections::BTreeMap;
 
-use jid::BareJid;
+use jid::{BareJid, Jid};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{
     limits::MAX_REACTIONS_PER_SENDER,
     models::{
-        Attachment, Conversation, ConversationKind, Message, MessageId, MessagePage, ReactionSummary, ReplyRef,
-        Retraction, SendState, Sender,
+        Attachment, Conversation, ConversationKind, DeviceTrust, Message, MessageEncryption, MessageId, MessagePage,
+        ReactionSummary, ReplyRef, Retraction, SendState, Sender,
     },
 };
+
+/// How many of my messages one read marker in a room may mark displayed: a marker for an old
+/// message must not rewrite a whole history.
+const MAX_ROOM_MARKER_ROWS: i64 = 100;
 
 /// A message about to be stored, already validated and cleaned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,6 +37,12 @@ pub(crate) struct NewMessage {
     pub markable: bool,
     /// Archived tombstone of a retracted message.
     pub retracted: Option<Retraction>,
+    /// For encrypted messages: who sent it and whether it could be read.
+    pub encryption: Option<MessageEncryption>,
+    /// Only fold this into a message we already have; never store it as new. For a second
+    /// copy of an encrypted message (OMEMO decrypts each message once), whose text we can't
+    /// read again.
+    pub merge_only: bool,
 }
 
 /// What storing a message did.
@@ -44,12 +54,15 @@ pub(crate) enum Stored {
     Duplicate(MessageId),
     /// We had it (our own, sent from here) and learned its server id or that the server has it.
     Merged(MessageId),
+    /// Not stored: a `merge_only` message we didn't have.
+    Skipped,
 }
 
 impl Stored {
-    pub fn id(self) -> MessageId {
+    pub fn id(self) -> Option<MessageId> {
         match self {
-            Self::New(id) | Self::Duplicate(id) | Self::Merged(id) => id,
+            Self::New(id) | Self::Duplicate(id) | Self::Merged(id) => Some(id),
+            Self::Skipped => None,
         }
     }
 }
@@ -74,7 +87,7 @@ pub(crate) enum RefKind {
 impl RefKind {
     pub fn for_kind(kind: ConversationKind) -> Self {
         match kind {
-            ConversationKind::Chat => Self::SenderId,
+            ConversationKind::Chat | ConversationKind::Private => Self::SenderId,
             ConversationKind::Group => Self::StanzaId,
         }
     }
@@ -134,6 +147,29 @@ pub(crate) fn set_conversation_fields(
 
 pub(crate) fn set_archived(c: &Connection, jid: &str, archived: bool) -> rusqlite::Result<bool> {
     Ok(c.execute("UPDATE conversations SET archived = ?2 WHERE jid = ?1", params![jid, archived])? > 0)
+}
+
+/// The person's encryption choice for a conversation: `None` follows the default.
+pub(crate) fn encryption_setting(c: &Connection, jid: &str) -> rusqlite::Result<Option<bool>> {
+    Ok(c.query_row("SELECT encryption FROM conversations WHERE jid = ?1", [jid], |r| r.get::<_, Option<bool>>(0))
+        .optional()?
+        .flatten())
+}
+
+pub(crate) fn set_encryption_setting(c: &Connection, jid: &str, on: Option<bool>) -> rusqlite::Result<bool> {
+    Ok(c.execute("UPDATE conversations SET encryption = ?2 WHERE jid = ?1", params![jid, on])? > 0)
+}
+
+/// Whether a room is members-only and shows real addresses, as last discovered.
+pub(crate) fn room_private(c: &Connection, jid: &str) -> rusqlite::Result<Option<bool>> {
+    Ok(c.query_row("SELECT room_private FROM conversations WHERE jid = ?1", [jid], |r| r.get::<_, Option<bool>>(0))
+        .optional()?
+        .flatten())
+}
+
+pub(crate) fn set_room_private(c: &Connection, jid: &str, private: bool) -> rusqlite::Result<()> {
+    c.execute("UPDATE conversations SET room_private = ?2 WHERE jid = ?1", params![jid, private])?;
+    Ok(())
 }
 
 fn find_by_stanza_id(c: &Connection, conv: i64, stanza_id: &str) -> rusqlite::Result<Option<i64>> {
@@ -211,6 +247,9 @@ pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusql
             }
         }
     }
+    if m.merge_only {
+        return Ok(Stored::Skipped);
+    }
     let attachment = m.attachment.as_ref();
     let (reply_id, reply_to) = match &m.reply {
         Some((id, to)) => (Some(id.as_str()), to.as_deref()),
@@ -220,8 +259,10 @@ pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusql
     c.execute(
         "INSERT INTO messages (conversation_id, outgoing, sender_jid, sender_nick, occupant_id, message_id, origin_id,
             stanza_id, body, attachment_url, attachment_name, attachment_mime, attachment_size, attachment_desc,
-            timestamp_ms, reply_id, reply_to, send_state, encrypted, markable, retracted, moderated, retract_reason)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            timestamp_ms, reply_id, reply_to, send_state, encrypted, markable, retracted, moderated, retract_reason,
+            sender_device, sender_trust, decryption_failed)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+            ?24, ?25, ?26)",
         params![
             conv,
             m.outgoing,
@@ -246,6 +287,9 @@ pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusql
             retracted.is_some(),
             retracted.is_some_and(|r| r.by_moderator),
             retracted.and_then(|r| r.reason.as_deref()),
+            m.encryption.and_then(|e| e.sender_device),
+            m.encryption.and_then(|e| e.sender_trust).map(DeviceTrust::to_db),
+            m.encryption.is_some_and(|e| e.failed),
         ],
     )?;
     let id = c.last_insert_rowid();
@@ -308,7 +352,7 @@ fn authored(
         return Ok(None);
     }
     let same = match kind {
-        ConversationKind::Chat => row.outgoing || row.sender_jid == author.jid,
+        ConversationKind::Chat | ConversationKind::Private => row.outgoing || row.sender_jid == author.jid,
         ConversationKind::Group if row.outgoing => true,
         ConversationKind::Group => match (&row.occupant_id, &author.occupant_id) {
             (Some(a), Some(b)) => a == b,
@@ -421,12 +465,16 @@ pub(crate) fn mark_displayed_up_to(
     id: &str,
 ) -> rusqlite::Result<Vec<MessageId>> {
     let Some(row) = find_ref(c, conv, RefKind::for_kind(kind), id)? else { return Ok(Vec::new()) };
+    let limit = if kind == ConversationKind::Group { MAX_ROOM_MARKER_ROWS } else { -1 };
     let mut stmt = c.prepare_cached(
         "UPDATE messages SET displayed = 1, delivered = 1
-         WHERE conversation_id = ?1 AND outgoing = 1 AND displayed = 0 AND (timestamp_ms < ?2 OR (timestamp_ms = ?2 AND id <= ?3))
+         WHERE id IN (SELECT id FROM messages
+            WHERE conversation_id = ?1 AND outgoing = 1 AND displayed = 0
+              AND (timestamp_ms < ?2 OR (timestamp_ms = ?2 AND id <= ?3))
+            ORDER BY timestamp_ms DESC, id DESC LIMIT ?4)
          RETURNING id",
     )?;
-    stmt.query_map(params![conv, row.timestamp_ms, row.id], |r| Ok(MessageId(r.get(0)?)))?.collect()
+    stmt.query_map(params![conv, row.timestamp_ms, row.id, limit], |r| Ok(MessageId(r.get(0)?)))?.collect()
 }
 
 /// I read up to the message `id` refers to (here or on another device).
@@ -454,7 +502,7 @@ pub(crate) fn latest_markable(
     kind: ConversationKind,
 ) -> rusqlite::Result<Option<(i64, String, Option<String>)>> {
     let column = match kind {
-        ConversationKind::Chat => "COALESCE(message_id, origin_id)",
+        ConversationKind::Chat | ConversationKind::Private => "COALESCE(message_id, origin_id)",
         ConversationKind::Group => "stanza_id",
     };
     let sql = format!(
@@ -467,6 +515,16 @@ pub(crate) fn latest_markable(
 
 pub(crate) fn latest_timestamp(c: &Connection, conv: i64) -> rusqlite::Result<Option<i64>> {
     c.query_row("SELECT MAX(timestamp_ms) FROM messages WHERE conversation_id = ?1", [conv], |r| r.get(0))
+}
+
+/// The conversation a message belongs to.
+pub(crate) fn conversation_jid_of(c: &Connection, id: MessageId) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT c.jid FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE m.id = ?1",
+        [id.0],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 pub(crate) fn set_send_state(c: &Connection, id: MessageId, state: SendState) -> rusqlite::Result<bool> {
@@ -492,13 +550,22 @@ const MESSAGE_COLUMNS: &str =
     "m.id, c.jid, m.outgoing, m.sender_jid, m.sender_nick, m.occupant_id, m.body, m.attachment_url,
     m.attachment_name, m.attachment_mime, m.attachment_size, m.attachment_desc, m.timestamp_ms, m.edited, m.retracted,
     m.moderated, m.retract_reason, m.reply_id, m.reply_to, m.send_state, m.delivered, m.displayed, m.encrypted,
-    m.message_id, m.origin_id, m.stanza_id, m.conversation_id, c.kind";
+    m.message_id, m.origin_id, m.stanza_id, m.conversation_id, c.kind, m.sender_device, m.sender_trust,
+    m.decryption_failed";
+
+fn parse_conversation_jid(text: &str, column: usize) -> rusqlite::Result<Jid> {
+    Jid::new(text)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e)))
+}
 
 fn message_from_row(r: &Row<'_>) -> rusqlite::Result<(Message, i64, ConversationKind)> {
     let parse_bare = |s: Option<String>| s.and_then(|s| BareJid::new(&s).ok());
     let conversation: String = r.get(1)?;
-    let conversation = BareJid::new(&conversation)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e)))?;
+    let conversation = parse_conversation_jid(&conversation, 1)?;
+    let encrypted: bool = r.get(22)?;
+    let sender_device: Option<i64> = r.get(28)?;
+    let sender_trust: Option<i64> = r.get(29)?;
+    let failed: bool = r.get(30)?;
     let attachment = r.get::<_, Option<String>>(7)?.map(|url| -> rusqlite::Result<Attachment> {
         Ok(Attachment {
             url,
@@ -531,7 +598,12 @@ fn message_from_row(r: &Row<'_>) -> rusqlite::Result<(Message, i64, Conversation
         send_state: r.get::<_, Option<i64>>(19)?.map(SendState::from_db),
         delivered: r.get(20)?,
         displayed: r.get(21)?,
-        encrypted: r.get(22)?,
+        encrypted,
+        encryption: encrypted.then(|| MessageEncryption {
+            sender_device: sender_device.and_then(|d| u32::try_from(d).ok()),
+            sender_trust: sender_trust.and_then(DeviceTrust::from_db),
+            failed,
+        }),
         message_id: r.get(23)?,
         origin_id: r.get(24)?,
         stanza_id: r.get(25)?,
@@ -621,8 +693,7 @@ pub(crate) fn messages_page(
 fn conversation_from_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<Conversation> {
     let conv: i64 = r.get(0)?;
     let jid: String = r.get(1)?;
-    let jid = BareJid::new(&jid)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e)))?;
+    let jid = parse_conversation_jid(&jid, 1)?;
     let kind = ConversationKind::parse(&r.get::<_, String>(2)?);
     let last_read: i64 = r.get(8)?;
     let unread: i64 = c.query_row(
@@ -703,6 +774,66 @@ mod tests {
         c
     }
 
+    fn stored_id(result: rusqlite::Result<Stored>) -> MessageId {
+        result.expect("insert").id().expect("stored")
+    }
+
+    #[test]
+    fn a_merge_only_copy_is_never_stored_new() {
+        let c = db();
+        let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
+        let mut replay = incoming("bob@example.org", "m1", Some("s1"), "fallback", 10);
+        replay.merge_only = true;
+        assert_eq!(insert_message(&c, conv, &replay).expect("insert"), Stored::Skipped);
+        let first = stored_id(insert_message(&c, conv, &incoming("bob@example.org", "m1", None, "secret", 10)));
+        assert_eq!(insert_message(&c, conv, &replay).expect("insert"), Stored::Duplicate(first));
+        let kept = message(&c, first).expect("read").expect("exists");
+        assert_eq!(kept.body.as_deref(), Some("secret"), "the first decryption's text stays");
+    }
+
+    #[test]
+    fn room_markers_mark_a_bounded_number_of_messages() {
+        let c = db();
+        let conv = ensure_conversation(&c, "room@muc.example.org", ConversationKind::Group).expect("conv");
+        for i in 0..150 {
+            let mut m = outgoing(&format!("o{i}"), "x", i);
+            m.stanza_id = Some(format!("s{i}"));
+            insert_message(&c, conv, &m).expect("insert");
+        }
+        let marked = mark_displayed_up_to(&c, conv, ConversationKind::Group, "s149").expect("ok");
+        assert_eq!(marked.len() as i64, MAX_ROOM_MARKER_ROWS);
+    }
+
+    #[test]
+    fn encryption_details_round_trip() {
+        let c = db();
+        let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
+        let mut m = incoming("bob@example.org", "m1", None, "hi", 10);
+        m.encrypted = true;
+        m.encryption = Some(MessageEncryption {
+            sender_device: Some(42),
+            sender_trust: Some(DeviceTrust::Undecided),
+            failed: false,
+        });
+        let id = stored_id(insert_message(&c, conv, &m));
+        let stored = message(&c, id).expect("read").expect("exists");
+        assert_eq!(stored.encryption, m.encryption);
+        assert!(stored.encryption.is_some_and(|e| e.from_untrusted_device()));
+    }
+
+    #[test]
+    fn private_conversations_keep_the_full_address() {
+        let c = db();
+        let conv = ensure_conversation(&c, "room@muc.example.org/maya", ConversationKind::Private).expect("conv");
+        let mut m = incoming("room@muc.example.org/maya", "m1", None, "psst", 10);
+        m.sender_nick = Some("maya".into());
+        let id = stored_id(insert_message(&c, conv, &m));
+        let stored = message(&c, id).expect("read").expect("exists");
+        assert_eq!(stored.conversation.to_string(), "room@muc.example.org/maya");
+        let listed = conversation(&c, "room@muc.example.org/maya").expect("read").expect("exists");
+        assert_eq!(listed.kind, ConversationKind::Private);
+    }
+
     fn incoming(from: &str, id: &str, stanza_id: Option<&str>, body: &str, ts: i64) -> NewMessage {
         NewMessage {
             sender_jid: Some(from.into()),
@@ -743,8 +874,8 @@ mod tests {
         let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
         let first = insert_message(&c, conv, &incoming("bob@example.org", "m1", None, "hi", 10)).expect("insert");
         let again = insert_message(&c, conv, &incoming("bob@example.org", "m1", Some("s1"), "hi", 10)).expect("insert");
-        assert_eq!(again, Stored::Duplicate(first.id()));
-        let stored = message(&c, first.id()).expect("read").expect("exists");
+        assert_eq!(again, first.id().map(Stored::Duplicate).expect("stored"));
+        let stored = message(&c, first.id().expect("stored")).expect("read").expect("exists");
         assert_eq!(stored.stanza_id.as_deref(), Some("s1"));
     }
 
@@ -765,12 +896,12 @@ mod tests {
     fn our_own_echo_merges_and_acks() {
         let c = db();
         let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
-        let sent = insert_message(&c, conv, &outgoing("o1", "hi", 10)).expect("insert");
+        let sent = insert_message(&c, conv, &outgoing("o1", "hi", 10)).expect("insert").id().expect("stored");
         let mut echo = outgoing("o1", "hi", 11);
         echo.stanza_id = Some("s9".into());
         echo.send_state = None;
-        assert_eq!(insert_message(&c, conv, &echo).expect("insert"), Stored::Merged(sent.id()));
-        let stored = message(&c, sent.id()).expect("read").expect("exists");
+        assert_eq!(insert_message(&c, conv, &echo).expect("insert"), Stored::Merged(sent));
+        let stored = message(&c, sent).expect("read").expect("exists");
         assert_eq!(stored.send_state, Some(SendState::Acked));
         assert_eq!(stored.stanza_id.as_deref(), Some("s9"));
     }
@@ -779,7 +910,7 @@ mod tests {
     fn only_the_author_can_correct() {
         let c = db();
         let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
-        let id = insert_message(&c, conv, &incoming("bob@example.org", "m1", None, "teh", 10)).expect("insert").id();
+        let id = stored_id(insert_message(&c, conv, &incoming("bob@example.org", "m1", None, "teh", 10)));
         let mallory = Author { jid: Some("mallory@example.org".into()), ..Default::default() };
         assert_eq!(apply_correction(&c, conv, ConversationKind::Chat, "m1", &mallory, "evil").expect("ok"), None);
         let bob = Author { jid: Some("bob@example.org".into()), ..Default::default() };
@@ -806,7 +937,7 @@ mod tests {
         m.sender_jid = None;
         m.sender_nick = Some("maya".into());
         m.occupant_id = Some("occ-maya".into());
-        let id = insert_message(&c, conv, &m).expect("insert").id();
+        let id = stored_id(insert_message(&c, conv, &m));
         let impostor =
             Author { nick: Some("maya".into()), occupant_id: Some("occ-other".into()), ..Default::default() };
         assert_eq!(apply_retraction(&c, conv, ConversationKind::Group, "s1", &impostor).expect("ok"), None);
@@ -821,7 +952,7 @@ mod tests {
     fn reactions_replace_the_senders_set() {
         let c = db();
         let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
-        let id = insert_message(&c, conv, &incoming("bob@example.org", "m1", None, "hi", 10)).expect("insert").id();
+        let id = stored_id(insert_message(&c, conv, &incoming("bob@example.org", "m1", None, "hi", 10)));
         set_reactions(&c, conv, ConversationKind::Chat, "m1", "bob@example.org", false, &["👍".into(), "🎉".into()])
             .expect("ok");
         set_reactions(&c, conv, ConversationKind::Chat, "m1", "bob@example.org", false, &["🎉".into()]).expect("ok");
@@ -836,8 +967,8 @@ mod tests {
     fn read_markers_cover_earlier_messages() {
         let c = db();
         let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
-        let a = insert_message(&c, conv, &outgoing("o1", "one", 10)).expect("insert").id();
-        let b = insert_message(&c, conv, &outgoing("o2", "two", 20)).expect("insert").id();
+        let a = stored_id(insert_message(&c, conv, &outgoing("o1", "one", 10)));
+        let b = stored_id(insert_message(&c, conv, &outgoing("o2", "two", 20)));
         insert_message(&c, conv, &outgoing("o3", "three", 30)).expect("insert");
         let marked = mark_displayed_up_to(&c, conv, ConversationKind::Chat, "o2").expect("ok");
         assert_eq!(marked.len(), 2);
@@ -879,7 +1010,7 @@ mod tests {
     fn acked_messages_stay_acked() {
         let c = db();
         let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
-        let id = insert_message(&c, conv, &outgoing("o1", "hi", 10)).expect("insert").id();
+        let id = stored_id(insert_message(&c, conv, &outgoing("o1", "hi", 10)));
         set_send_state(&c, id, SendState::Acked).expect("ok");
         set_send_state(&c, id, SendState::Sent).expect("ok");
         assert_eq!(message(&c, id).expect("read").expect("exists").send_state, Some(SendState::Acked));

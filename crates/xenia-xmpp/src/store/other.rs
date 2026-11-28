@@ -6,6 +6,13 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::models::{Bookmark, Subscription, SubscriptionRequest};
 
+/// The most devices remembered for one account's OMEMO device list.
+pub(crate) const MAX_DEVICES_PER_ACCOUNT: usize = 64;
+/// The most rooms' worth of occupant addresses kept per room.
+const MAX_OCCUPANT_JIDS_PER_ROOM: i64 = 5_000;
+/// The most capability sets cached.
+const MAX_CAPS_CACHE: i64 = 1_000;
+
 pub(crate) fn meta_get(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()
 }
@@ -193,7 +200,7 @@ pub(crate) fn bookmarks(c: &Connection) -> rusqlite::Result<Vec<Bookmark>> {
     for row in rows {
         let (jid, name, nick, autojoin) = row?;
         if let Ok(room) = BareJid::new(&jid) {
-            out.push(Bookmark { room, name, nick, autojoin });
+            out.push(Bookmark { room, name, nick, autojoin, password: None });
         }
     }
     Ok(out)
@@ -256,12 +263,89 @@ pub(crate) fn avatar_get(c: &Connection, jid: &str) -> rusqlite::Result<Option<(
     c.query_row("SELECT hash, mime FROM avatars WHERE jid = ?1", [jid], |r| Ok((r.get(0)?, r.get(1)?))).optional()
 }
 
+/// An account's published OMEMO device list, as last seen. `None` when it was never read.
+pub(crate) fn device_list(c: &Connection, jid: &str) -> rusqlite::Result<Option<Vec<u32>>> {
+    let text: Option<String> =
+        c.query_row("SELECT devices FROM omemo_device_lists WHERE jid = ?1", [jid], |r| r.get(0)).optional()?;
+    Ok(text.map(|t| t.split(',').filter_map(|d| d.parse().ok()).collect()))
+}
+
+/// Remembers an account's device list. Returns whether it changed.
+pub(crate) fn set_device_list(c: &Connection, jid: &str, devices: &[u32], now_ms: i64) -> rusqlite::Result<bool> {
+    let mut devices: Vec<u32> = devices.to_vec();
+    devices.sort_unstable();
+    devices.dedup();
+    devices.truncate(MAX_DEVICES_PER_ACCOUNT);
+    let text = devices.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let before: Option<String> =
+        c.query_row("SELECT devices FROM omemo_device_lists WHERE jid = ?1", [jid], |r| r.get(0)).optional()?;
+    c.execute(
+        "INSERT INTO omemo_device_lists (jid, devices, updated_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT(jid) DO UPDATE SET devices = excluded.devices, updated_ms = excluded.updated_ms",
+        params![jid, text, now_ms],
+    )?;
+    Ok(before.as_deref() != Some(text.as_str()))
+}
+
+/// Remembers who is behind an occupant id in a room that shows real addresses, so archived
+/// messages can be decrypted after they left.
+pub(crate) fn set_occupant_jid(c: &Connection, room: &str, occupant_id: &str, jid: &str) -> rusqlite::Result<()> {
+    let count: i64 = c.query_row("SELECT COUNT(*) FROM occupant_jids WHERE room = ?1", [room], |r| r.get(0))?;
+    if count >= MAX_OCCUPANT_JIDS_PER_ROOM {
+        return Ok(());
+    }
+    c.execute(
+        "INSERT INTO occupant_jids (room, occupant_id, jid) VALUES (?1, ?2, ?3)
+         ON CONFLICT(room, occupant_id) DO UPDATE SET jid = excluded.jid",
+        params![room, occupant_id, jid],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn occupant_jid(c: &Connection, room: &str, occupant_id: &str) -> rusqlite::Result<Option<String>> {
+    c.query_row("SELECT jid FROM occupant_jids WHERE room = ?1 AND occupant_id = ?2", params![room, occupant_id], |r| {
+        r.get(0)
+    })
+    .optional()
+}
+
+/// A verified capability set (XEP-0115 `ver`), as its features.
+pub(crate) fn caps_features(c: &Connection, ver: &str) -> rusqlite::Result<Option<Vec<String>>> {
+    let text: Option<String> =
+        c.query_row("SELECT features FROM caps_cache WHERE ver = ?1", [ver], |r| r.get(0)).optional()?;
+    Ok(text.map(|t| t.split('\n').filter(|f| !f.is_empty()).map(str::to_owned).collect()))
+}
+
+pub(crate) fn set_caps_features(c: &Connection, ver: &str, features: &[String]) -> rusqlite::Result<()> {
+    let count: i64 = c.query_row("SELECT COUNT(*) FROM caps_cache", [], |r| r.get(0))?;
+    if count >= MAX_CAPS_CACHE {
+        c.execute("DELETE FROM caps_cache WHERE rowid IN (SELECT rowid FROM caps_cache ORDER BY rowid LIMIT 100)", [])?;
+    }
+    c.execute(
+        "INSERT INTO caps_cache (ver, features) VALUES (?1, ?2) ON CONFLICT(ver) DO UPDATE SET features = excluded.features",
+        params![ver, features.join("\n")],
+    )?;
+    Ok(())
+}
+
+/// Every room this account has a conversation with, for cleaning up their stored passwords.
+pub(crate) fn room_jids(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut rooms: Vec<String> = c
+        .prepare("SELECT jid FROM conversations WHERE kind = 'group' UNION SELECT jid FROM bookmarks")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    rooms.sort();
+    rooms.dedup();
+    Ok(rooms)
+}
+
 /// A stanza waiting to be (re)sent until the server confirms it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutboxEntry {
     pub id: i64,
     pub message_row: Option<i64>,
     pub stanza: String,
+    pub created_ms: i64,
 }
 
 pub(crate) fn outbox_add(c: &Connection, message_row: Option<i64>, stanza: &str, now_ms: i64) -> rusqlite::Result<i64> {
@@ -278,9 +362,17 @@ pub(crate) fn outbox_remove(c: &Connection, id: i64) -> rusqlite::Result<()> {
 }
 
 pub(crate) fn outbox(c: &Connection) -> rusqlite::Result<Vec<OutboxEntry>> {
-    c.prepare_cached("SELECT id, message_row, stanza FROM outbox ORDER BY id")?
-        .query_map([], |r| Ok(OutboxEntry { id: r.get(0)?, message_row: r.get(1)?, stanza: r.get(2)? }))?
+    c.prepare_cached("SELECT id, message_row, stanza, created_ms FROM outbox ORDER BY id")?
+        .query_map([], |r| {
+            Ok(OutboxEntry { id: r.get(0)?, message_row: r.get(1)?, stanza: r.get(2)?, created_ms: r.get(3)? })
+        })?
         .collect()
+}
+
+/// Drops whatever the outbox holds for one message (before it's sent again).
+pub(crate) fn outbox_remove_for_message(c: &Connection, message_row: i64) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM outbox WHERE message_row = ?1", [message_row])?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -345,6 +437,30 @@ mod tests {
         blocklist_change(&c, &["spam.example".into()], true).expect("ok");
         assert!(is_blocked(&c, "bot@spam.example", "spam.example").expect("ok"));
         assert!(!is_blocked(&c, "a@x", "x").expect("ok"));
+    }
+
+    #[test]
+    fn device_lists_report_changes_and_stay_bounded() {
+        let c = db();
+        assert_eq!(device_list(&c, "a@x").expect("ok"), None);
+        assert!(set_device_list(&c, "a@x", &[3, 1, 3], 1).expect("ok"));
+        assert!(!set_device_list(&c, "a@x", &[1, 3], 2).expect("ok"));
+        assert_eq!(device_list(&c, "a@x").expect("ok"), Some(vec![1, 3]));
+        let many: Vec<u32> = (0..500).collect();
+        set_device_list(&c, "a@x", &many, 3).expect("ok");
+        assert_eq!(device_list(&c, "a@x").expect("ok").map(|d| d.len()), Some(MAX_DEVICES_PER_ACCOUNT));
+        assert!(set_device_list(&c, "b@x", &[], 4).expect("ok"));
+        assert_eq!(device_list(&c, "b@x").expect("ok"), Some(Vec::new()), "an empty list is known, not unknown");
+    }
+
+    #[test]
+    fn caps_and_occupants_round_trip() {
+        let c = db();
+        set_caps_features(&c, "sha-1:abc", &["urn:a".into(), "urn:b".into()]).expect("ok");
+        assert_eq!(caps_features(&c, "sha-1:abc").expect("ok"), Some(vec!["urn:a".to_owned(), "urn:b".to_owned()]));
+        set_occupant_jid(&c, "room@x", "occ1", "maya@x").expect("ok");
+        assert_eq!(occupant_jid(&c, "room@x", "occ1").expect("ok").as_deref(), Some("maya@x"));
+        assert_eq!(occupant_jid(&c, "other@x", "occ1").expect("ok"), None);
     }
 
     #[test]

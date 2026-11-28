@@ -9,12 +9,15 @@
 //! [`connect`]: XmppAccount::connect
 
 mod account;
+mod aesgcm;
+mod caps;
 mod chat;
 pub mod config;
 mod connection;
 mod contacts;
 mod disco;
 pub mod error;
+mod files;
 mod handler;
 pub mod limits;
 mod mam;
@@ -42,3 +45,15 @@ pub use jid::{BareJid, FullJid, Jid};
 pub use models::*;
 pub use muc::RoomOptions;
 pub use uri::{UriError, XmppUri, parse_uri};
+
+#[cfg(test)]
+mod tests {
+    /// tokio-xmpp logs every stanza through `log` at trace level. The `release_max_level_info`
+    /// feature this crate turns on removes those records from release builds at compile time,
+    /// whatever logger the app installs. (Debug builds keep them for development.)
+    #[test]
+    fn raw_stanza_logs_are_compiled_out_of_release_builds() {
+        let release = !cfg!(debug_assertions);
+        assert!(!release || log::STATIC_MAX_LEVEL <= log::LevelFilter::Info);
+    }
+}

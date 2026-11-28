@@ -150,8 +150,13 @@ async fn bookmarks_survive_a_restart_and_autojoin() {
     let alice = server.connect("alice").await;
     let team = room("saved");
     alice.account.create_room(&team, "alice", RoomOptions::default()).await.expect("creates");
-    let bookmark =
-        Bookmark { room: team.clone(), name: Some("Saved".into()), nick: Some("ally".into()), autojoin: true };
+    let bookmark = Bookmark {
+        room: team.clone(),
+        name: Some("Saved".into()),
+        nick: Some("ally".into()),
+        autojoin: true,
+        password: None,
+    };
     alice.account.set_bookmark(&bookmark).await.expect("saves");
     // Updating it again exercises the node's existing configuration.
     alice.account.set_bookmark(&bookmark).await.expect("saves again");
@@ -175,6 +180,8 @@ async fn files_upload_and_download() {
     let alice = server.connect("alice").await;
     let mut bob = server.connect("bob").await;
     assert!(alice.account.server_info().upload_service.is_some());
+    // In the clear: the encrypted kind has its own test with OMEMO.
+    alice.account.set_encryption(&bob.jid(), false).await.expect("turns encryption off");
     let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
     let path = server.dir.path().join("photo.jpg");
     std::fs::write(&path, &bytes).expect("writes");
@@ -196,9 +203,34 @@ async fn files_upload_and_download() {
     let attachment = received.attachment.expect("attachment");
     assert!(attachment.url.starts_with("https://"));
     assert!(received.body.is_none(), "the URL body is the attachment, not text");
-    let downloaded = bob.account.download(&attachment.url, 1 << 20).await.expect("downloads");
-    assert_eq!(downloaded, bytes);
-    assert!(matches!(bob.account.download(&attachment.url, 1000).await, Err(xenia_xmpp::XmppError::TooLarge { .. })));
+    assert!(!received.encrypted);
+    // File metadata (XEP-0446 in XEP-0447) says what the file is before it's downloaded.
+    assert_eq!(attachment.name.as_deref(), Some("photogpj.jpg"));
+    assert_eq!(attachment.mime.as_deref(), Some("image/jpeg"));
+    assert_eq!(attachment.size, Some(bytes.len() as u64));
+
+    let target = server.dir.path().join("downloaded.jpg");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let progress = move |p: xenia_xmpp::TransferProgress| record.lock().expect("lock").push(p.bytes);
+    let size = bob.account.download_to(&attachment.url, &target, 1 << 20, Some(&progress)).await.expect("downloads");
+    assert_eq!(size, bytes.len() as u64);
+    assert_eq!(std::fs::read(&target).expect("reads"), bytes);
+    let seen = seen.lock().expect("lock").clone();
+    assert_eq!(seen.last().copied(), Some(bytes.len() as u64), "progress ends at the size");
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "progress only grows");
+
+    let capped = server.dir.path().join("capped.jpg");
+    assert!(matches!(
+        bob.account.download_to(&attachment.url, &capped, 1000, None).await,
+        Err(xenia_xmpp::XmppError::TooLarge { .. })
+    ));
+    assert!(!capped.exists(), "nothing is left behind");
+    let plain_http = attachment.url.replacen("https://", "http://", 1);
+    assert!(matches!(
+        bob.account.download_to(&plain_http, &capped, 1 << 20, None).await,
+        Err(xenia_xmpp::XmppError::InvalidInput { .. })
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]

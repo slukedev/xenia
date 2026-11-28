@@ -1,6 +1,6 @@
 //! Personal eventing (XEP-0163) and what lives there: bookmarks (XEP-0402), avatars
 //! (XEP-0084, with XEP-0153 vCard photos as fallback), nicknames (XEP-0172, vCard4 XEP-0292),
-//! and generic access for the encryption provider.
+//! OMEMO device lists (handed to [`crate::omemo`]), and generic access.
 
 use std::{str::FromStr, sync::Arc};
 
@@ -32,7 +32,6 @@ use crate::{
     error::{Result, XmppError},
     limits::{MAX_AVATAR_BYTES, MAX_NAME_CHARS, clean_line},
     models::{Avatar, Bookmark, XmppEvent},
-    omemo::PepEvent,
     payloads::{NODE_VCARD4, VCard4},
     store,
     util::payload,
@@ -137,6 +136,9 @@ pub(crate) async fn retract(inner: &Inner, node: &str, id: &str) -> Result<()> {
     inner.link.iq_set(None, request).await.map(|_| ())
 }
 
+/// The longest room password kept.
+const MAX_PASSWORD_CHARS: usize = 256;
+
 fn bookmark_from(id: Option<&str>, payload: Element) -> Option<Bookmark> {
     let room = BareJid::new(id?).ok()?;
     room.node()?;
@@ -146,7 +148,17 @@ fn bookmark_from(id: Option<&str>, payload: Element) -> Option<Bookmark> {
         name: conference.name.as_deref().and_then(|n| clean_line(n, MAX_NAME_CHARS)),
         nick: conference.nick.as_ref().and_then(|n| clean_line(n.as_str(), MAX_NAME_CHARS)),
         autojoin: conference.autojoin,
+        password: conference.password.filter(|p| !p.is_empty() && p.chars().count() <= MAX_PASSWORD_CHARS),
     })
+}
+
+/// Bookmarks go to the database without their passwords, which go to the secret store.
+fn keep_passwords(inner: &Inner, bookmarks: &mut [Bookmark]) {
+    for bookmark in bookmarks {
+        if let Some(password) = bookmark.password.take() {
+            inner.save_room_password(&bookmark.room, &password);
+        }
+    }
 }
 
 pub(crate) async fn fetch_bookmarks(inner: &Inner) -> Result<()> {
@@ -156,8 +168,9 @@ pub(crate) async fn fetch_bookmarks(inner: &Inner) -> Result<()> {
         Err(XmppError::NotFound) => Vec::new(),
         Err(error) => return Err(error),
     };
-    let bookmarks: Vec<Bookmark> =
+    let mut bookmarks: Vec<Bookmark> =
         found.into_iter().take(1000).filter_map(|(id, el)| bookmark_from(id.as_deref(), el)).collect();
+    keep_passwords(inner, &mut bookmarks);
     inner.store.call(move |c| store::bookmarks_replace(c, &bookmarks)).await?;
     inner.emit(XmppEvent::BookmarksChanged);
     inner.emit(XmppEvent::ConversationsChanged);
@@ -249,10 +262,11 @@ pub(crate) async fn handle_event(inner: &Arc<Inner>, message: &Message) {
     let own = from == *inner.me();
     match node.0.as_str() {
         NODE_BOOKMARKS if own => {
-            let added: Vec<Bookmark> = published
+            let mut added: Vec<Bookmark> = published
                 .into_iter()
                 .filter_map(|i| bookmark_from(i.id.as_ref().map(|id| id.0.as_str()), i.payload?))
                 .collect();
+            keep_passwords(inner, &mut added);
             let removed: Vec<String> = retracted.into_iter().map(|id| id.0).collect();
             let result = inner
                 .store
@@ -306,40 +320,44 @@ pub(crate) async fn handle_event(inner: &Arc<Inner>, message: &Message) {
                 set_nickname(inner, &from, Some(name)).await;
             }
         }
-        node => {
-            let Some(provider) = inner.encryption() else { return };
-            if provider.pep_nodes().iter().any(|n| n == node) {
-                provider.on_pep_event(PepEvent {
-                    from,
-                    node: node.to_owned(),
-                    items: published.into_iter().filter_map(|i| Some((i.id.map(|id| id.0), i.payload?))).collect(),
-                    retracted: retracted.into_iter().map(|id| id.0).collect(),
-                });
-            }
+        crate::omemo::DEVICE_LIST_NODE => {
+            let items = published.into_iter().filter_map(|i| Some((i.id.map(|id| id.0), i.payload?))).collect();
+            crate::omemo::on_device_list_event(inner, &from, items).await;
         }
+        _ => {}
     }
 }
 
 impl XmppAccount {
-    /// Saved rooms.
+    /// Saved rooms, with their passwords from the secret store.
     pub async fn bookmarks(&self) -> Result<Vec<Bookmark>> {
-        self.inner.store.call(store::bookmarks).await
+        let mut bookmarks = self.inner.store.call(store::bookmarks).await?;
+        for bookmark in &mut bookmarks {
+            bookmark.password = self.inner.room_password(&bookmark.room);
+        }
+        Ok(bookmarks)
     }
 
-    /// Saves (or updates) a room bookmark on the server, privately (XEP-0402).
+    /// Saves (or updates) a room bookmark on the server, privately (XEP-0402), with the room's
+    /// password when there is one.
     pub async fn set_bookmark(&self, bookmark: &Bookmark) -> Result<()> {
         if bookmark.room.node().is_none() {
             return Err(XmppError::invalid("a room address has a name before the @"));
         }
+        let password =
+            bookmark.password.clone().filter(|p| !p.is_empty()).or_else(|| self.inner.room_password(&bookmark.room));
         let conference = Conference {
             autojoin: bookmark.autojoin,
             name: bookmark.name.as_deref().and_then(|n| clean_line(n, MAX_NAME_CHARS)),
             nick: bookmark.nick.as_deref().and_then(|n| jid::ResourcePart::new(n).ok()).map(|n| n.into_owned()),
-            password: None,
+            password: password.clone(),
             extensions: None,
         };
         publish(&self.inner, NODE_BOOKMARKS, Some(bookmark.room.as_str()), conference.into(), PRIVATE_NODE).await?;
-        let saved = bookmark.clone();
+        if let Some(password) = &password {
+            self.inner.save_room_password(&bookmark.room, password);
+        }
+        let saved = Bookmark { password: None, ..bookmark.clone() };
         self.inner.store.call(move |c| store::bookmark_upsert(c, &saved)).await?;
         self.inner.emit(XmppEvent::BookmarksChanged);
         Ok(())
@@ -401,8 +419,8 @@ impl XmppAccount {
             .and_then(|c| c.display_name().and_then(|n| clean_line(n, MAX_NAME_CHARS))))
     }
 
-    /// Publishes an item to one of our PEP nodes (for the encryption provider's device list
-    /// and bundles), configuring the node to `options` when it disagrees.
+    /// Publishes an item to one of our PEP nodes, configuring the node to `options` when it
+    /// disagrees.
     pub async fn pep_publish(
         &self,
         node: &str,
@@ -438,6 +456,13 @@ mod tests {
             Conference { autojoin: true, name: Some("Team".into()), nick: None, password: None, extensions: None }
                 .into();
         assert!(bookmark_from(Some("team@rooms.example.org"), conference.clone()).is_some_and(|b| b.autojoin));
+        let locked: Element =
+            Conference { autojoin: false, name: None, nick: None, password: Some("hunter2".into()), extensions: None }
+                .into();
+        assert_eq!(
+            bookmark_from(Some("team@rooms.example.org"), locked).and_then(|b| b.password).as_deref(),
+            Some("hunter2")
+        );
         assert!(bookmark_from(Some("rooms.example.org"), conference.clone()).is_none());
         assert!(bookmark_from(None, conference).is_none());
     }

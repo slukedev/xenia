@@ -1,0 +1,433 @@
+//! OMEMO end to end against a real Quark server: devices publishing and finding each other,
+//! carbons and second devices, archives, trust, encrypted files and private rooms.
+
+mod common;
+
+use common::{Client, TestServer};
+use xenia_xmpp::{
+    BareJid, DeviceTrust, EncryptionError, EncryptionState, Jid, RoomOptions, SendOptions, XmppError, XmppEvent,
+};
+
+async fn pair(server: &TestServer) -> (Client, Client) {
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let mut alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    common::befriend(&mut alice, &mut bob).await;
+    (alice, bob)
+}
+
+fn room(name: &str) -> BareJid {
+    BareJid::new(&format!("{name}@rooms.{}", common::DOMAIN)).expect("room")
+}
+
+/// The device ids `who` sees for `jid`, fresh from the server.
+async fn devices(who: &Client, jid: &BareJid) -> Vec<u32> {
+    who.account
+        .omemo_devices(jid)
+        .await
+        .expect("devices")
+        .into_iter()
+        .filter(|d| d.active)
+        .map(|d| d.device_id)
+        .collect()
+}
+
+/// Waits for a message with this text that arrived encrypted and readable.
+async fn wait_encrypted(client: &mut Client, conversation: &BareJid, body: &str) -> xenia_xmpp::Message {
+    let message = client.wait_for_body(conversation, body).await;
+    assert!(message.encrypted, "{body:?} arrived in the clear");
+    let encryption = message.encryption.expect("encryption details");
+    assert!(!encryption.failed, "{body:?} didn't decrypt");
+    message
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn encrypted_chat_reaches_every_device_both_ways() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    let mut laptop = server.connect_device("alice", "alice-laptop").await;
+    let mut tablet = server.connect_device("bob", "bob-tablet").await;
+    // Fresh lists, so nobody waits on a notification that is still on its way.
+    assert_eq!(devices(&alice, &bob.jid()).await.len(), 2);
+    assert_eq!(devices(&alice, &alice.jid()).await.len(), 1, "the laptop, not this device");
+    assert_eq!(devices(&tablet, &alice.jid()).await.len(), 2);
+    assert_eq!(devices(&tablet, &bob.jid()).await.len(), 1);
+
+    assert_eq!(alice.account.encryption_state(&bob.jid()).await.expect("state"), EncryptionState::On);
+    let sent = alice.account.send_message(&bob.jid(), "the plan is on", SendOptions::default()).await.expect("sends");
+    assert!(sent.encrypted);
+    let at_bob = wait_encrypted(&mut bob, &alice.jid(), "the plan is on").await;
+    let encryption = at_bob.encryption.expect("details");
+    assert_eq!(encryption.sender_trust, Some(DeviceTrust::BlindlyTrusted));
+    assert_eq!(encryption.sender_device, Some(alice.account.own_device_id()));
+    wait_encrypted(&mut tablet, &alice.jid(), "the plan is on").await;
+    let copy = wait_encrypted(&mut laptop, &bob.jid(), "the plan is on").await;
+    assert!(copy.is_outgoing, "the laptop reads the sent carbon");
+
+    tablet.account.send_message(&alice.jid(), "count me in", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "count me in").await;
+    wait_encrypted(&mut laptop, &bob.jid(), "count me in").await;
+    let own_copy = wait_encrypted(&mut bob, &alice.jid(), "count me in").await;
+    assert!(own_copy.is_outgoing);
+
+    // Corrections are encrypted too.
+    alice.account.correct_message(sent.id, "the plan is off").await.expect("corrects");
+    bob.wait_for_update("correction", at_bob.id, |m| m.body.as_deref() == Some("the plan is off")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encrypted_message_waits_in_the_archive_and_decrypts_once() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    alice.account.send_message(&bob.jid(), "before", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "before").await;
+    let bob_jid = bob.jid();
+    bob.account.disconnect().await;
+    drop(bob);
+
+    for i in 0..3 {
+        alice.account.send_message(&bob_jid, &format!("while away {i}"), SendOptions::default()).await.expect("sends");
+    }
+    let mut bob = server.connect("bob").await;
+    let expected: Vec<String> = ["before", "while away 0", "while away 1", "while away 2"].map(String::from).to_vec();
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    loop {
+        let page = bob.account.messages(&alice.jid(), None, 50).await.expect("page");
+        if page.messages.len() >= expected.len() {
+            let bodies: Vec<String> = page.messages.iter().filter_map(|m| m.body.clone()).collect();
+            assert_eq!(bodies, expected, "each message once, readable");
+            assert!(page.messages.iter().all(|m| m.encryption.is_some_and(|e| !e.failed)));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "missing messages: {:?}", page.messages);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), bob.events.recv()).await;
+    }
+
+    // Replaying the archive again (a second reconnect) changes nothing and breaks no session.
+    bob.account.disconnect().await;
+    drop(bob);
+    let mut bob = server.connect("bob").await;
+    let page = bob.account.messages(&alice.jid(), None, 50).await.expect("page");
+    assert_eq!(page.messages.len(), expected.len());
+    bob.account.send_message(&alice.jid(), "still readable", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "still readable").await;
+    alice.account.send_message(&bob.jid(), "and back", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "and back").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_devices_are_trusted_blindly_until_one_is_verified() {
+    let server = quark_or_skip!();
+    let (alice, mut bob) = pair(&server).await;
+    alice.account.send_message(&bob.jid(), "hi", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "hi").await;
+    let phone = bob.account.own_device_id();
+
+    // Blind trust: a new device of bob's just gets messages.
+    let mut tablet = server.connect_device("bob", "bob-tablet").await;
+    let tablet_id = tablet.account.own_device_id();
+    assert!(devices(&alice, &bob.jid()).await.contains(&tablet_id));
+    alice.account.send_message(&bob.jid(), "to both", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut tablet, &alice.jid(), "to both").await;
+    let known = alice.account.omemo_devices(&bob.jid()).await.expect("devices");
+    assert!(known.iter().all(|d| d.trust == Some(DeviceTrust::BlindlyTrusted)), "{known:?}");
+
+    // Alice compares bob's phone's fingerprint and verifies it.
+    let fingerprint = bob.account.own_fingerprint().await.expect("fingerprint");
+    let wrong = tablet.account.own_fingerprint().await.expect("fingerprint");
+    assert!(alice.account.verify_device(&bob.jid(), phone, &wrong).await.is_err(), "a wrong fingerprint is refused");
+    alice.account.verify_device(&bob.jid(), phone, &fingerprint).await.expect("verifies");
+
+    // From now on a new device needs alice's decision, and nothing goes out until then.
+    let mut laptop = server.connect_device("bob", "bob-laptop").await;
+    let laptop_id = laptop.account.own_device_id();
+    assert!(devices(&alice, &bob.jid()).await.contains(&laptop_id));
+    let refused = alice.account.send_message(&bob.jid(), "secret", SendOptions::default()).await;
+    let Err(XmppError::Encryption(EncryptionError::UndecidedDevices { devices: undecided })) = refused else {
+        panic!("expected undecided devices, got {refused:?}");
+    };
+    assert_eq!(undecided.len(), 1);
+    assert_eq!(undecided[0].device_id, laptop_id);
+    assert_eq!(undecided[0].fingerprint, laptop.account.own_fingerprint().await.expect("fingerprint"));
+    let stored = alice.account.messages(&bob.jid(), None, 50).await.expect("page");
+    assert!(stored.messages.iter().all(|m| m.body.as_deref() != Some("secret")), "nothing was stored or sent");
+    let listed = alice.account.omemo_devices(&bob.jid()).await.expect("devices");
+    assert!(listed.iter().any(|d| d.device_id == laptop_id && d.trust == Some(DeviceTrust::Undecided)));
+    assert!(listed.iter().any(|d| d.device_id == phone && d.trust == Some(DeviceTrust::Verified)));
+
+    alice.account.trust_device(&bob.jid(), laptop_id).await.expect("accepts");
+    alice.account.send_message(&bob.jid(), "secret", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut laptop, &alice.jid(), "secret").await;
+    wait_encrypted(&mut bob, &alice.jid(), "secret").await;
+
+    // A rejected device gets nothing it can read.
+    alice.account.distrust_device(&bob.jid(), tablet_id).await.expect("rejects");
+    alice.account.send_message(&bob.jid(), "not for the tablet", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "not for the tablet").await;
+    let unreadable = tablet
+        .wait_for_message("an unreadable message", &alice.jid(), |m| m.encryption.is_some_and(|e| e.failed))
+        .await;
+    assert!(unreadable.body.is_none());
+}
+
+/// Base64 for test stanzas.
+fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(TABLE[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A well-formed OMEMO 0.3 Signal message whose MAC can't verify: what a session that drifted
+/// apart produces.
+fn undecryptable_signal_message() -> Vec<u8> {
+    let mut message = vec![0x33];
+    message.extend([0x0a, 33, 0x05]);
+    message.extend((1..=32u8).map(|i| i.wrapping_mul(37)));
+    message.extend([0x10, 7, 0x18, 0]);
+    message.extend([0x22, 32]);
+    message.extend([0xAB; 32]);
+    message.extend([0x5A; 8]);
+    message
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_session_is_repaired_with_a_key_transport_nobody_sees() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    alice.account.send_message(&bob.jid(), "hi", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "hi").await;
+    bob.account.send_message(&alice.jid(), "hey", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "hey").await;
+    while alice.events.try_recv().is_ok() {}
+
+    // A message from alice's device that bob's session can't read.
+    let stanza = format!(
+        "<message xmlns='jabber:client' to='{bob}' type='chat' id='broken-1'>\
+           <encrypted xmlns='eu.siacs.conversations.axolotl'><header sid='{sid}'>\
+             <key rid='{rid}'>{key}</key><iv>{iv}</iv></header><payload>{payload}</payload></encrypted>\
+           <body>encrypted</body><store xmlns='urn:xmpp:hints'/></message>",
+        bob = bob.jid(),
+        sid = alice.account.own_device_id(),
+        rid = bob.account.own_device_id(),
+        key = base64(&undecryptable_signal_message()),
+        iv = base64(&[1; 12]),
+        payload = base64(&[2; 24]),
+    );
+    alice.account.send_raw_for_tests(stanza.parse().expect("stanza")).await.expect("sends");
+    let unreadable =
+        bob.wait_for_message("the broken message", &alice.jid(), |m| m.encryption.is_some_and(|e| e.failed)).await;
+    assert!(unreadable.body.is_none(), "no fallback text shown as if it were the message");
+
+    // Bob rebuilt the session and told alice's device with a key transport.
+    let bob_jid = bob.jid();
+    alice
+        .wait_for("bob's new session", |e| {
+            matches!(e, XmppEvent::DevicesChanged { jid } if *jid == bob_jid).then_some(())
+        })
+        .await;
+    alice.account.send_message(&bob.jid(), "after the repair", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "after the repair").await;
+    bob.account.send_message(&alice.jid(), "all good", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "all good").await;
+    let seen: Vec<Option<String>> = alice
+        .account
+        .messages(&bob.jid(), None, 20)
+        .await
+        .expect("page")
+        .messages
+        .into_iter()
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(
+        seen,
+        vec![Some("hi".into()), Some("hey".into()), Some("after the repair".into()), Some("all good".into())],
+        "the key transport left nothing visible"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_list_node_with_other_settings_is_reconfigured_and_merged() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    server.create_user("carol").await;
+    let alice = server.connect("alice").await;
+    let own = alice.account.own_device_id();
+    // Another client left the node readable by contacts only, and without this device.
+    let other: minidom::Element =
+        "<list xmlns='eu.siacs.conversations.axolotl'><device id='12345'/></list>".parse().expect("list");
+    alice
+        .account
+        .pep_publish(
+            xenia_xmpp::omemo::DEVICE_LIST_NODE,
+            Some("current"),
+            other,
+            &[("pubsub#access_model", "presence")],
+        )
+        .await
+        .expect("publishes");
+    alice.account.disconnect().await;
+    drop(alice);
+
+    // On the next session the node is made public again (Quark refuses the publish options
+    // until it's reconfigured) and this device joins the other one in the list.
+    let _alice = server.connect("alice").await;
+    let carol = server.connect("carol").await;
+    let seen = devices(&carol, &server.jid("alice")).await;
+    assert!(seen.contains(&own) && seen.contains(&12345), "a stranger reads the merged list: {seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_from_undecided_devices_are_flagged() {
+    let server = quark_or_skip!();
+    let (mut alice, bob) = pair(&server).await;
+    bob.account.send_message(&alice.jid(), "hello", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &bob.jid(), "hello").await;
+    let fingerprint = bob.account.own_fingerprint().await.expect("fingerprint");
+    alice.account.verify_device(&bob.jid(), bob.account.own_device_id(), &fingerprint).await.expect("verifies");
+
+    let tablet = server.connect_device("bob", "bob-tablet").await;
+    assert!(devices(&tablet, &alice.jid()).await.len() == 1);
+    tablet.account.send_message(&alice.jid(), "from the tablet", SendOptions::default()).await.expect("sends");
+    let flagged = wait_encrypted(&mut alice, &bob.jid(), "from the tablet").await;
+    let encryption = flagged.encryption.expect("details");
+    assert_eq!(encryption.sender_trust, Some(DeviceTrust::Undecided));
+    assert!(encryption.from_untrusted_device());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn encrypted_files_upload_and_download() {
+    let server = quark_or_skip!();
+    let (alice, mut bob) = pair(&server).await;
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 253) as u8).collect();
+    let path = server.dir.path().join("secret.png");
+    std::fs::write(&path, &bytes).expect("writes");
+
+    let sent = alice.account.send_file(&bob.jid(), &path, "secret.png", "image/png").await.expect("sends");
+    assert!(sent.encrypted);
+    let url = sent.attachment.as_ref().map(|a| a.url.clone()).expect("attachment");
+    assert!(url.starts_with("aesgcm://"), "{url}");
+    let received = bob.wait_for_message("encrypted file", &alice.jid(), |m| m.attachment.is_some()).await;
+    assert!(received.encrypted && received.body.is_none());
+    let attachment = received.attachment.expect("attachment");
+    assert_eq!(attachment.url, url);
+    assert_eq!(attachment.name.as_deref(), Some("secret.png"));
+
+    let target = server.dir.path().join("got.png");
+    let size = bob.account.download_to(&attachment.url, &target, 1 << 20, None).await.expect("downloads");
+    assert_eq!(size, bytes.len() as u64);
+    assert_eq!(std::fs::read(&target).expect("reads"), bytes);
+
+    // The server only ever had ciphertext: the same URL without the key gives noise and a tag.
+    let https = format!("https://{}", url.trim_start_matches("aesgcm://").split('#').next().expect("location"));
+    let raw = server.dir.path().join("raw.bin");
+    bob.account.download_to(&https, &raw, 1 << 20, None).await.expect("downloads the blob");
+    let blob = std::fs::read(&raw).expect("reads");
+    assert_eq!(blob.len(), bytes.len() + 16);
+    assert_ne!(&blob[..bytes.len()], &bytes[..]);
+
+    // A wrong key is caught and leaves nothing behind.
+    let (location, fragment) = url.split_once('#').expect("fragment");
+    let mut key = fragment.to_owned();
+    key.replace_range(60..62, if &fragment[60..62] == "00" { "01" } else { "00" });
+    let tampered = format!("{location}#{key}");
+    let bad = server.dir.path().join("bad.png");
+    assert!(bob.account.download_to(&tampered, &bad, 1 << 20, None).await.is_err());
+    assert!(!bad.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_room_encrypts_for_every_member_and_public_rooms_cannot() {
+    let server = quark_or_skip!();
+    for user in ["alice", "bob", "carol"] {
+        server.create_user(user).await;
+    }
+    let mut alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    let mut carol = server.connect("carol").await;
+    let team = room("inner-circle");
+    alice.account.create_room(&team, "alice", RoomOptions::default()).await.expect("creates");
+    for invitee in [bob.jid(), carol.jid()] {
+        alice.account.invite_to_room(&team, &invitee, None, true).await.expect("invites");
+    }
+    bob.account.join_room(&team, "bob", None).await.expect("joins");
+    carol.account.join_room(&team, "carol", None).await.expect("joins");
+    for client in [&mut alice, &mut bob] {
+        let account = client.account.clone();
+        let room = team.clone();
+        client
+            .wait_for("everyone in the room", |e| {
+                matches!(e, XmppEvent::OccupantsChanged { room: r } if *r == room)
+                    .then(|| account.occupants(&room))
+                    .filter(|o| o.len() == 3 && o.iter().all(|o| o.jid.is_some()))
+            })
+            .await;
+    }
+    for client in [&alice, &bob, &carol] {
+        assert_eq!(client.account.encryption_state(&team).await.expect("state"), EncryptionState::On);
+    }
+
+    let sent = alice.account.send_message(&team, "eyes only", SendOptions::default()).await.expect("sends");
+    assert!(sent.encrypted);
+    let at_bob = wait_encrypted(&mut bob, &team, "eyes only").await;
+    assert_eq!(at_bob.sender.nick.as_deref(), Some("alice"));
+    wait_encrypted(&mut carol, &team, "eyes only").await;
+    bob.account.send_message(&team, "understood", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &team, "understood").await;
+    wait_encrypted(&mut carol, &team, "understood").await;
+    let mine = alice.account.messages(&team, None, 10).await.expect("page").messages;
+    assert_eq!(
+        mine.iter().filter(|m| m.body.as_deref() == Some("eyes only")).count(),
+        1,
+        "the room's echo merged into what alice sent"
+    );
+
+    // Read markers in a small private room: alice learns her message was read.
+    bob.account.mark_read(&team).await.expect("marks read");
+    alice.wait_for_update("displayed in the room", sent.id, |m| m.displayed).await;
+
+    // A public room can't be encrypted: it says so, and refuses to pretend.
+    let lobby = room("lobby");
+    let open = RoomOptions { members_only: false, public: true, non_anonymous: false, ..RoomOptions::default() };
+    alice.account.create_room(&lobby, "alice", open).await.expect("creates");
+    assert_eq!(alice.account.encryption_state(&lobby).await.expect("state"), EncryptionState::Unavailable);
+    assert!(matches!(
+        alice.account.set_encryption(&lobby, true).await,
+        Err(XmppError::Encryption(EncryptionError::NotPossible))
+    ));
+    let plain = alice.account.send_message(&lobby, "hello all", SendOptions::default()).await.expect("sends");
+    assert!(!plain.encrypted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_encryption_off_is_kept_and_on_without_devices_fails() {
+    let server = quark_or_skip!();
+    let (alice, mut bob) = pair(&server).await;
+    alice.account.set_encryption(&bob.jid(), false).await.expect("turns off");
+    assert_eq!(alice.account.encryption_state(&bob.jid()).await.expect("state"), EncryptionState::Off);
+    let sent = alice.account.send_message(&bob.jid(), "in the clear", SendOptions::default()).await.expect("sends");
+    assert!(!sent.encrypted);
+    let got = bob.wait_for_body(&alice.jid(), "in the clear").await;
+    assert!(!got.encrypted);
+    alice.account.set_encryption(&bob.jid(), true).await.expect("turns on");
+    alice.account.send_message(&bob.jid(), "secret again", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice.jid(), "secret again").await;
+
+    // Someone without any OMEMO device: encryption on by choice fails the send, by name.
+    let nobody = BareJid::new(&format!("nobody@{}", common::DOMAIN)).expect("jid");
+    assert_eq!(alice.account.encryption_state(&nobody).await.expect("state"), EncryptionState::Off);
+    alice.account.set_encryption(&nobody, true).await.expect("turns on");
+    let refused = alice.account.send_message(&nobody, "hello?", SendOptions::default()).await;
+    assert_eq!(refused.err(), Some(XmppError::Encryption(EncryptionError::NoDevices { jid: nobody.clone() })));
+    assert!(alice.account.messages(&Jid::from(nobody), None, 10).await.expect("page").messages.is_empty());
+}

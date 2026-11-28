@@ -109,6 +109,9 @@ pub struct Timeouts {
     pub dead_after: Duration,
     /// The longest wait between reconnection attempts.
     pub max_backoff: Duration,
+    /// How long a message may wait for the server's confirmation, over however many sessions,
+    /// before it's marked [`SendState::Failed`](crate::SendState::Failed).
+    pub outbox_expiry: Duration,
 }
 
 impl Default for Timeouts {
@@ -119,6 +122,7 @@ impl Default for Timeouts {
             keepalive: Duration::from_secs(120),
             dead_after: Duration::from_secs(30),
             max_backoff: Duration::from_secs(300),
+            outbox_expiry: Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -184,5 +188,10 @@ impl AccountConfig {
     /// The secret store key holding this account's password.
     pub fn password_key(&self) -> String {
         format!("xenia.xmpp.{}.password", self.jid)
+    }
+
+    /// The secret store key holding a room's password.
+    pub fn room_password_key(&self, room: &BareJid) -> String {
+        format!("xenia.xmpp.{}.room.{}.password", self.jid, room)
     }
 }

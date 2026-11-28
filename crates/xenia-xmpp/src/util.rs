@@ -28,6 +28,13 @@ pub(crate) fn payload<T: TryFrom<Element>>(payloads: &[Element], name: &str, ns:
     payloads.iter().find(|p| p.is(name, ns)).and_then(|p| T::try_from(p.clone()).ok())
 }
 
+/// Sets an attribute without a namespace; names that aren't valid XML names are skipped.
+pub(crate) fn set_attr(element: &mut Element, name: &str, value: &str) {
+    if let Ok(name) = minidom::rxml::NcName::try_from(name) {
+        element.set_attr(minidom::rxml::Namespace::NONE, name, value);
+    }
+}
+
 pub(crate) fn has_payload(payloads: &[Element], name: &str, ns: &str) -> bool {
     payloads.iter().any(|p| p.is(name, ns))
 }

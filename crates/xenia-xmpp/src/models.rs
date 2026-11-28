@@ -2,9 +2,35 @@
 
 use std::time::Duration;
 
-use jid::BareJid;
+use jid::{BareJid, FullJid, Jid};
 
 use crate::error::XmppError;
+pub use xenia_omemo::Fingerprint;
+
+/// Anything that names a conversation: a contact or a room ([`BareJid`]), one person in a room
+/// for private messages ([`FullJid`]), or either as a [`Jid`].
+pub trait ConversationJid {
+    /// The conversation's address: bare for chats and rooms, full for private messages.
+    fn conversation_jid(&self) -> Jid;
+}
+
+impl ConversationJid for BareJid {
+    fn conversation_jid(&self) -> Jid {
+        Jid::from(self.clone())
+    }
+}
+
+impl ConversationJid for FullJid {
+    fn conversation_jid(&self) -> Jid {
+        Jid::from(self.clone())
+    }
+}
+
+impl ConversationJid for Jid {
+    fn conversation_jid(&self) -> Jid {
+        self.clone()
+    }
+}
 
 /// Where the connection stands, for "Connecting…" and offline indicators.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,11 +146,14 @@ pub struct SubscriptionRequest {
     pub received_ms: i64,
 }
 
-/// One-to-one or group.
+/// One-to-one, group, or private messages with someone in a group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversationKind {
     Chat,
     Group,
+    /// Private messages with one occupant of a room (XEP-0045 §7.5). The conversation's address
+    /// is the occupant's (`room@service/nick`).
+    Private,
 }
 
 impl ConversationKind {
@@ -132,18 +161,24 @@ impl ConversationKind {
         match self {
             Self::Chat => "chat",
             Self::Group => "group",
+            Self::Private => "private",
         }
     }
 
     pub(crate) fn parse(text: &str) -> Self {
-        if text == "group" { Self::Group } else { Self::Chat }
+        match text {
+            "group" => Self::Group,
+            "private" => Self::Private,
+            _ => Self::Chat,
+        }
     }
 }
 
 /// A conversation, as the list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conversation {
-    pub jid: BareJid,
+    /// Bare for chats and rooms; `room@service/nick` for private messages in a room.
+    pub jid: Jid,
     pub kind: ConversationKind,
     /// The roster name, the bookmark's or the room's name.
     pub name: Option<String>,
@@ -177,7 +212,9 @@ pub struct Sender {
 /// A file a message points to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
-    /// Always https.
+    /// https, or `aesgcm://` for a file encrypted end to end (XEP-0454): the key travels in the
+    /// URL's fragment, so treat the URL like the message text. Download either with
+    /// `XmppAccount::download_to`.
     pub url: String,
     pub name: Option<String>,
     pub mime: Option<String>,
@@ -188,12 +225,16 @@ pub struct Attachment {
 /// How far a message I sent got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendState {
-    /// Waiting for a connection or written but not confirmed by the server.
+    /// Waiting for a connection or written but not confirmed by the server. Pending messages are
+    /// sent again on every new session until the server confirms them, or until
+    /// [`Timeouts::outbox_expiry`](crate::Timeouts::outbox_expiry) has passed.
     Pending,
     /// Written to the server; no stream management to confirm it.
     Sent,
     /// The server confirmed it has it (XEP-0198), or it came back from the archive or room.
     Acked,
+    /// The server bounced it, or it couldn't be delivered in time. `XmppAccount::retry_message`
+    /// sends it again.
     Failed,
 }
 
@@ -246,11 +287,84 @@ pub struct ReactionSummary {
     pub includes_me: bool,
 }
 
+/// How far I trust an OMEMO device (XEP-0384), see `XmppAccount::omemo_devices`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeviceTrust {
+    /// New after I verified another device of the account: I have to decide. Nothing is
+    /// encrypted for it meanwhile, and sending fails with
+    /// [`EncryptionError::UndecidedDevices`] until I do.
+    Undecided,
+    /// Trusted without verification (Blind Trust Before Verification, or accepted).
+    BlindlyTrusted,
+    /// I compared its fingerprint.
+    Verified,
+    /// I rejected it: it never gets a key.
+    Distrusted,
+}
+
+impl DeviceTrust {
+    /// Messages are encrypted for it.
+    pub fn is_trusted(self) -> bool {
+        matches!(self, Self::BlindlyTrusted | Self::Verified)
+    }
+
+    pub(crate) fn to_db(self) -> i64 {
+        match self {
+            Self::Undecided => 0,
+            Self::BlindlyTrusted => 1,
+            Self::Verified => 2,
+            Self::Distrusted => 3,
+        }
+    }
+
+    pub(crate) fn from_db(value: i64) -> Option<Self> {
+        Some(match value {
+            0 => Self::Undecided,
+            1 => Self::BlindlyTrusted,
+            2 => Self::Verified,
+            3 => Self::Distrusted,
+            _ => return None,
+        })
+    }
+}
+
+impl From<xenia_omemo::Trust> for DeviceTrust {
+    fn from(trust: xenia_omemo::Trust) -> Self {
+        match trust {
+            xenia_omemo::Trust::Undecided => Self::Undecided,
+            xenia_omemo::Trust::BlindlyTrusted => Self::BlindlyTrusted,
+            xenia_omemo::Trust::Verified => Self::Verified,
+            xenia_omemo::Trust::Distrusted => Self::Distrusted,
+        }
+    }
+}
+
+/// How an end-to-end encrypted message reached us.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageEncryption {
+    /// The OMEMO device that sent it. `None` for my own messages sent from this device.
+    pub sender_device: Option<u32>,
+    /// How far I trusted that device when the message arrived. `None` when it couldn't be
+    /// decrypted or is my own.
+    pub sender_trust: Option<DeviceTrust>,
+    /// It couldn't be decrypted here (not encrypted for this device, or a broken session that
+    /// is being repaired). The body is a placeholder.
+    pub failed: bool,
+}
+
+impl MessageEncryption {
+    /// Show a warning: the sender's device is one I haven't accepted, or have rejected.
+    pub fn from_untrusted_device(&self) -> bool {
+        self.sender_trust.is_some_and(|trust| !trust.is_trusted())
+    }
+}
+
 /// A message in a conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub id: MessageId,
-    pub conversation: BareJid,
+    /// The conversation's address, as in [`Conversation::jid`].
+    pub conversation: Jid,
     pub is_outgoing: bool,
     pub sender: Sender,
     /// The text, without reply fallbacks. `None` when retracted or for file-only messages.
@@ -267,7 +381,10 @@ pub struct Message {
     pub delivered: bool,
     /// The recipient read it (XEP-0333).
     pub displayed: bool,
+    /// End-to-end encrypted (OMEMO) or not.
     pub encrypted: bool,
+    /// For encrypted messages: the sending device and its trust.
+    pub encryption: Option<MessageEncryption>,
     /// Wire ids, for whoever needs to refer to the message elsewhere.
     pub message_id: Option<String>,
     pub origin_id: Option<String>,
@@ -300,6 +417,10 @@ pub struct Bookmark {
     pub name: Option<String>,
     pub nick: Option<String>,
     pub autojoin: bool,
+    /// The room's password. Kept in the host's [`SecretStore`](crate::SecretStore) and in the
+    /// private bookmark on the server, never in the database. Saving with `None` keeps the one
+    /// already stored.
+    pub password: Option<String>,
 }
 
 /// Typing notifications (XEP-0085).
@@ -347,19 +468,19 @@ pub enum XmppEvent {
     /// The conversation list changed (new conversation, last message, unread counts).
     ConversationsChanged,
     MessagesAdded {
-        conversation: BareJid,
+        conversation: Jid,
         messages: Vec<Message>,
     },
     MessagesUpdated {
-        conversation: BareJid,
+        conversation: Jid,
         messages: Vec<Message>,
     },
     MessagesRemoved {
-        conversation: BareJid,
+        conversation: Jid,
         ids: Vec<MessageId>,
     },
     Typing {
-        conversation: BareJid,
+        conversation: Jid,
         from: String,
         state: ChatState,
     },
@@ -388,6 +509,96 @@ pub enum XmppEvent {
     HistorySynced {
         archive: BareJid,
     },
+    /// Someone's OMEMO devices changed (their published list, or my trust in one). Read
+    /// `omemo_devices`; an open conversation may want `encryption_state` again.
+    DevicesChanged {
+        jid: BareJid,
+    },
     /// Something failed in the background.
     Error(XmppError),
+}
+
+/// Whether a conversation is end-to-end encrypted (OMEMO, XEP-0384 v0.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncryptionState {
+    /// Messages are encrypted. Sending fails with [`XmppError::Encryption`] rather than going
+    /// out in the clear when that isn't possible.
+    On,
+    /// Messages go out in the clear (the person turned encryption off, or the contact has no
+    /// OMEMO devices and nobody turned it on).
+    Off,
+    /// The conversation can't be encrypted: a public or semi-anonymous room, where the real
+    /// addresses OMEMO needs aren't known, or private messages in a room.
+    Unavailable,
+}
+
+/// One OMEMO device of an account, for the devices screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmemoDevice {
+    pub device_id: u32,
+    /// What the person compares. `None` when the device's bundle couldn't be read.
+    pub fingerprint: Option<Fingerprint>,
+    /// `None` for a device we have never exchanged keys with yet: it gets blind trust (or needs
+    /// a decision) on first use.
+    pub trust: Option<DeviceTrust>,
+    /// In the account's published device list now (inactive devices are only remembered).
+    pub active: bool,
+    /// Messages have been exchanged with it.
+    pub has_session: bool,
+}
+
+/// A device that needs the person's decision before messages can be sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndecidedDevice {
+    pub jid: BareJid,
+    pub device_id: u32,
+    pub fingerprint: Fingerprint,
+}
+
+/// Why an encrypted message couldn't be sent. Nothing was sent in the clear instead.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EncryptionError {
+    /// The recipient has published no OMEMO devices.
+    #[error("{jid} has no OMEMO devices")]
+    NoDevices { jid: BareJid },
+    /// New devices need the person's decision (`trust_device`, `verify_device` or
+    /// `distrust_device`) before anything is sent.
+    #[error("{} device(s) need a decision", devices.len())]
+    UndecidedDevices { devices: Vec<UndecidedDevice> },
+    /// None of the recipient's devices can get the message: distrusted, no bundle, a bundle
+    /// that doesn't verify, or a changed identity.
+    #[error("none of the devices of {jid} can receive the message")]
+    NoUsableDevices { jid: BareJid },
+    /// The recipient's device list couldn't be read, so it's unknown whether they use OMEMO.
+    #[error("the device list of {jid} couldn't be read")]
+    DeviceListUnavailable { jid: BareJid },
+    /// The conversation can't be encrypted (see [`EncryptionState::Unavailable`]).
+    #[error("this conversation can't be encrypted")]
+    NotPossible,
+    /// The local OMEMO store failed. `message` is for logs.
+    #[error("OMEMO engine: {message}")]
+    Engine { message: String },
+}
+
+/// What a contact's clients support, from service discovery (XEP-0030, cached through entity
+/// capabilities, XEP-0115). A feature counts when any online device has it; with nobody
+/// online `known` is false and every flag is false.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerFeatures {
+    pub known: bool,
+    pub receipts: bool,
+    pub markers: bool,
+    pub corrections: bool,
+    pub reactions: bool,
+    pub retractions: bool,
+    pub replies: bool,
+    pub omemo: bool,
+}
+
+/// How far a download got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub bytes: u64,
+    /// The size, when the server said.
+    pub total: Option<u64>,
 }

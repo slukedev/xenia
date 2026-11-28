@@ -101,6 +101,27 @@ const MIGRATIONS: &[&str] = &[
         hash TEXT NOT NULL,
         mime TEXT
     );",
+    // 2: end-to-end encryption, peer capabilities, and real addresses behind room occupant ids.
+    "ALTER TABLE conversations ADD COLUMN encryption INTEGER;
+    ALTER TABLE conversations ADD COLUMN room_private INTEGER;
+    ALTER TABLE messages ADD COLUMN sender_device INTEGER;
+    ALTER TABLE messages ADD COLUMN sender_trust INTEGER;
+    ALTER TABLE messages ADD COLUMN decryption_failed INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE omemo_device_lists (
+        jid TEXT PRIMARY KEY,
+        devices TEXT NOT NULL,
+        updated_ms INTEGER NOT NULL
+    );
+    CREATE TABLE occupant_jids (
+        room TEXT NOT NULL,
+        occupant_id TEXT NOT NULL,
+        jid TEXT NOT NULL,
+        PRIMARY KEY (room, occupant_id)
+    );
+    CREATE TABLE caps_cache (
+        ver TEXT PRIMARY KEY,
+        features TEXT NOT NULL
+    );",
 ];
 
 /// The newest schema version this build knows.

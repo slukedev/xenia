@@ -26,7 +26,7 @@ pub(crate) const CAPS_NODE: &str = "https://xenia.chat";
 pub(crate) const NODE_INVITE: &str = "urn:xmpp:invite#invite";
 
 /// Features this client supports, sorted for a stable hash.
-pub(crate) fn our_features(inner: &Inner) -> Vec<String> {
+pub(crate) fn our_features(_inner: &Inner) -> Vec<String> {
     let mut features: Vec<String> = [
         ns::DISCO_INFO,
         ns::CAPS,
@@ -53,9 +53,8 @@ pub(crate) fn our_features(inner: &Inner) -> Vec<String> {
     .map(|f| (*f).to_owned())
     .collect();
     features.push(format!("{NODE_VCARD4}+notify"));
-    if let Some(provider) = inner.encryption() {
-        features.extend(provider.pep_nodes().into_iter().map(|node| format!("{node}+notify")));
-    }
+    features.push(crate::omemo::DEVICE_LIST_NOTIFY.to_owned());
+    features.extend([crate::files::NS_SFS.to_owned(), crate::files::NS_FILE_METADATA.to_owned()]);
     features.sort();
     features.dedup();
     features

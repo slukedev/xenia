@@ -1,6 +1,7 @@
 //! Messages, both ways: carbons (XEP-0280), stanza-ids (0359), receipts (0184), markers (0333),
 //! chat states (0085), corrections (0308), retractions (0424), moderation (0425), reactions
-//! (0444), replies (0461 with 0428 fallbacks) and out-of-band files (0066).
+//! (0444), replies (0461 with 0428 fallbacks), files (0066, 0447, 0454), private messages in
+//! rooms (0045 §7.5) and OMEMO (0384, see [`crate::omemo`]).
 //!
 //! Every incoming message is hostile until checked: carbons only from our own account, archive
 //! results only from the archive asked (checked in `connection`), edits and retractions only from
@@ -18,6 +19,7 @@ use xmpp_parsers::{
     displayed_markers::{Displayed, Markable},
     message::{Id, Lang, Message, MessageType},
     message_correct::Replace,
+    muc::user::MucUser,
     ns,
     occupant_id::OccupantId,
     oob::Oob,
@@ -33,12 +35,12 @@ use crate::{
     error::{Result, XmppError},
     limits::{
         MAX_REACTIONS_PER_SENDER, MAX_SUBJECT_CHARS, checked_url, clean_body, clean_id, clean_line, clean_reaction,
-        sanitize_file_name,
     },
     models::{
-        Attachment, ChatState, Conversation, ConversationKind, Message as Record, MessageId, MessagePage, SendState,
-        XmppEvent,
+        Attachment, ChatState, Conversation, ConversationJid, ConversationKind, Message as Record, MessageEncryption,
+        MessageId, MessagePage, SendState, XmppEvent,
     },
+    omemo::{self, Decoded},
     payloads::{
         Fallback, FallbackRange, NS_FALLBACK, NS_REPLY, NS_RETRACT, NoStoreHint, Reply, Retract, Retracted, StoreHint,
         strip_fallback,
@@ -46,6 +48,9 @@ use crate::{
     store::{self, Author, NewMessage, Stored},
     util::{from_xml, has_payload, new_id, now_ms, payload, sane_timestamp, to_xml},
 };
+
+/// Read markers go to rooms up to this size: in bigger ones they'd be noise for everyone.
+const MAX_MARKER_ROOM_OCCUPANTS: usize = 50;
 
 /// Where a message reached us from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,13 +92,13 @@ impl Effects {
 /// Sends the gathered events, with the records.
 pub(crate) async fn emit_effects(inner: &Inner, effects: Effects) {
     for (conversation, ids) in effects.added {
-        let Ok(jid) = BareJid::new(&conversation) else { continue };
+        let Ok(jid) = Jid::new(&conversation) else { continue };
         if let Ok(messages) = inner.store.call(move |c| store::messages_by_id(c, &ids)).await {
             inner.emit(XmppEvent::MessagesAdded { conversation: jid, messages });
         }
     }
     for (conversation, ids) in effects.updated {
-        let Ok(jid) = BareJid::new(&conversation) else { continue };
+        let Ok(jid) = Jid::new(&conversation) else { continue };
         if let Ok(messages) = inner.store.call(move |c| store::messages_by_id(c, &ids)).await {
             inner.emit(XmppEvent::MessagesUpdated { conversation: jid, messages });
         }
@@ -118,6 +123,11 @@ pub(crate) async fn handle_message(inner: &Arc<Inner>, mut message: Message) {
             (None, Some(s)) => (s.forwarded, Origin::CarbonSent),
             (None, None) => return,
         };
+        // Private messages in a room belong to the device that joined it (XEP-0280 §6,
+        // XEP-0045 §7.5): a copy elsewhere has no room to answer in.
+        if has_payload(&forwarded.message.payloads, "x", ns::MUC_USER) {
+            return;
+        }
         let delay = forwarded.delay.as_ref().map(|d| d.stamp.0.timestamp_millis());
         let mut effects = Effects::default();
         process(inner, forwarded.message, delay, origin, &mut effects).await;
@@ -138,11 +148,60 @@ pub(crate) async fn handle_message(inner: &Arc<Inner>, mut message: Message) {
 
 /// Who a message is from and which conversation it belongs to.
 struct Context {
-    conversation: BareJid,
+    conversation: Jid,
     kind: ConversationKind,
     author: Author,
-    /// The other side's address (for receipts): bare in one-to-one, the room otherwise.
+    /// The other side's address (for receipts): bare in one-to-one, the room or the occupant
+    /// otherwise.
     peer: Jid,
+    /// The sender's real account, for OMEMO: ours for our own messages; in rooms, when known.
+    sender_account: Option<BareJid>,
+}
+
+/// Whether `jid` is a room we know (in it now, or have a conversation with).
+pub(crate) async fn is_room(inner: &Inner, jid: &BareJid) -> bool {
+    if inner.rt().rooms.contains_key(jid) {
+        return true;
+    }
+    let key = jid.to_string();
+    matches!(inner.store.call(move |c| store::conversation_kind(c, &key)).await, Ok(Some(ConversationKind::Group)))
+}
+
+/// The real account behind a room occupant: from the room's presence, else the occupant id seen
+/// before, else what an archived message of a non-anonymous room says.
+async fn room_sender_account(
+    inner: &Inner,
+    room: &BareJid,
+    nick: Option<&str>,
+    occupant_id: Option<&str>,
+    message: &Message,
+    archived: bool,
+) -> Option<BareJid> {
+    let from_presence = {
+        let rt = inner.rt();
+        let state = rt.rooms.get(room);
+        state.and_then(|s| match (occupant_id, nick) {
+            (Some(oid), _) => {
+                s.occupants.values().find(|o| o.occupant_id.as_deref() == Some(oid)).and_then(|o| o.jid.clone())
+            }
+            (None, Some(nick)) => s.occupants.get(nick).and_then(|o| o.jid.clone()),
+            (None, None) => None,
+        })
+    };
+    if from_presence.is_some() {
+        return from_presence;
+    }
+    if let Some(oid) = occupant_id {
+        let (key, oid) = (room.to_string(), oid.to_owned());
+        if let Ok(Some(jid)) = inner.store.call(move |c| store::occupant_jid(c, &key, &oid)).await {
+            return BareJid::new(&jid).ok();
+        }
+    }
+    if archived {
+        let user = payload::<MucUser>(&message.payloads, "x", ns::MUC_USER)?;
+        return user.items.first().and_then(|i| i.jid.as_ref()).map(|j| j.to_bare());
+    }
+    None
 }
 
 async fn resolve(inner: &Inner, message: &Message, origin: &Origin) -> Option<Context> {
@@ -182,76 +241,117 @@ async fn resolve(inner: &Inner, message: &Message, origin: &Origin) -> Option<Co
             (Some(mine), Some(theirs)) => mine == theirs,
             _ => sender_nick.is_some() && sender_nick == nick,
         };
+        let sender_account = if outgoing {
+            Some(me.clone())
+        } else {
+            let archived = matches!(origin, Origin::Archive { .. });
+            room_sender_account(inner, &room, sender_nick.as_deref(), occupant_id.as_deref(), message, archived).await
+        };
         return Some(Context {
-            conversation: room.clone(),
+            conversation: Jid::from(room.clone()),
             kind: ConversationKind::Group,
             author: Author { outgoing, jid: outgoing.then(|| me.to_string()), nick: sender_nick, occupant_id },
             peer: Jid::from(room),
+            sender_account,
         });
     }
     let (peer, outgoing) = match origin {
-        Origin::CarbonSent => (message.to.as_ref()?.to_bare(), true),
-        Origin::CarbonReceived | Origin::Live => (message.from.as_ref()?.to_bare(), false),
-        Origin::Archive { .. } => {
-            let from = message.from.as_ref()?.to_bare();
-            if from == me { (message.to.as_ref()?.to_bare(), true) } else { (from, false) }
+        Origin::CarbonSent => (message.to.clone()?, true),
+        Origin::CarbonReceived | Origin::Live => (message.from.clone()?, false),
+        Origin::Archive { archive: None, .. } => {
+            let from = message.from.clone()?;
+            if from.to_bare() == me { (message.to.clone()?, true) } else { (from, false) }
         }
+        // A room's archive holds the room's messages only.
+        Origin::Archive { archive: Some(_), .. } => return None,
     };
-    // Private messages through a room aren't one-to-one chats with the room.
-    if inner.rt().rooms.contains_key(&peer) {
-        return None;
+    let bare = peer.to_bare();
+    if is_room(inner, &bare).await {
+        // Private messages through a room: their own conversation per occupant. Copies from our
+        // other devices are left alone (XEP-0280 §6).
+        let nick = peer.resource()?.as_str().to_owned();
+        if matches!(origin, Origin::CarbonSent | Origin::CarbonReceived) {
+            return None;
+        }
+        let occupant_id =
+            payload::<OccupantId>(&message.payloads, "occupant-id", ns::OID).and_then(|o| clean_id(&o.id));
+        return Some(Context {
+            conversation: peer.clone(),
+            kind: ConversationKind::Private,
+            author: Author {
+                outgoing,
+                jid: Some(if outgoing { me.to_string() } else { peer.to_string() }),
+                nick: (!outgoing).then_some(nick),
+                occupant_id: occupant_id.filter(|_| !outgoing),
+            },
+            peer,
+            sender_account: outgoing.then_some(me),
+        });
     }
     Some(Context {
-        conversation: peer.clone(),
+        conversation: Jid::from(bare.clone()),
         kind: ConversationKind::Chat,
         author: Author {
             outgoing,
-            jid: Some(if outgoing { me.to_string() } else { peer.to_string() }),
+            jid: Some(if outgoing { me.to_string() } else { bare.to_string() }),
             nick: None,
             occupant_id: None,
         },
-        peer: Jid::from(peer),
+        peer: Jid::from(bare.clone()),
+        sender_account: Some(if outgoing { me } else { bare }),
     })
 }
 
-/// The body to show, after decryption and with reply fallbacks taken out. `Err` means the
-/// message is refused (a body over the limit).
-async fn read_body(
-    inner: &Inner,
-    message: &mut Message,
-    encrypted: &mut bool,
-) -> std::result::Result<Option<String>, ()> {
-    if let Some(provider) = inner.encryption() {
-        let namespaces = provider.namespaces();
-        if let Some(position) = message.payloads.iter().position(|p| namespaces.iter().any(|n| p.has_ns(n.as_str()))) {
-            *encrypted = true;
-            let element = message.payloads[position].clone();
-            let from = message.from.clone().unwrap_or_else(|| Jid::from(inner.me().clone()));
-            match provider.decrypt(&from, element).await {
-                Ok(decrypted) => {
-                    let mut plain_body = None;
-                    for payload in decrypted.payloads {
-                        if payload.is("body", ns::JABBER_CLIENT) {
-                            plain_body = Some(payload.text());
-                        } else {
-                            message.payloads.push(payload);
-                        }
-                    }
-                    if let Some(body) = plain_body {
-                        message.bodies = BTreeMap::from([(Lang::new(), body)]);
-                    }
-                }
-                Err(error) => tracing::info!(%error, "couldn't decrypt a message"),
+/// The text of a message, after decryption, and what decryption said.
+#[derive(Debug, Default)]
+struct Body {
+    text: Option<String>,
+    encrypted: bool,
+    encryption: Option<MessageEncryption>,
+    /// A second copy of an encrypted message: fold into the stored one, never store anew.
+    merge_only: bool,
+}
+
+/// What reading a message's body gave.
+enum BodyOutcome {
+    Body(Body),
+    /// A key-transport message: nothing to show.
+    Nothing,
+    /// Refused (a body over the limit).
+    Refused,
+}
+
+/// Decrypts the message when it's encrypted, then reads its body with reply fallbacks taken out.
+async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context) -> BodyOutcome {
+    let mut body = Body::default();
+    if let Some(element) = omemo::encrypted_payload(message).cloned() {
+        body.encrypted = true;
+        let decoded = match &cx.sender_account {
+            Some(sender) => omemo::decrypt(inner, sender, &element).await,
+            None => Decoded::Failed,
+        };
+        match decoded {
+            Decoded::Text { text, encryption } => {
+                message.bodies = BTreeMap::from([(Lang::new(), text)]);
+                body.encryption = Some(encryption);
+            }
+            Decoded::KeyTransport => return BodyOutcome::Nothing,
+            Decoded::Duplicate | Decoded::FromThisDevice => {
+                body.merge_only = true;
+                message.bodies.clear();
+            }
+            Decoded::Failed => {
+                message.bodies.clear();
+                body.encryption = Some(MessageEncryption { sender_device: None, sender_trust: None, failed: true });
             }
         }
-    } else if message.payloads.iter().any(|p| {
-        p.name() == "encrypted" && (p.has_ns("urn:xmpp:omemo:2") || p.has_ns("eu.siacs.conversations.axolotl"))
-    }) {
-        *encrypted = true;
+    } else if message.payloads.iter().any(|p| p.name() == "encrypted" && p.has_ns("urn:xmpp:omemo:2")) {
+        // OMEMO 2, which we don't speak: kept with its fallback text, marked.
+        body.encrypted = true;
     }
-    let Some((_, raw)) = message.get_best_body_cloned(vec![]) else { return Ok(None) };
+    let Some((_, raw)) = message.get_best_body_cloned(vec![]) else { return BodyOutcome::Body(body) };
     if raw.len() > crate::limits::MAX_BODY_BYTES {
-        return Err(());
+        return BodyOutcome::Refused;
     }
     let ranges: Vec<(usize, usize)> = message
         .payloads
@@ -261,45 +361,9 @@ async fn read_body(
         .filter(|f| f.for_.as_deref() == Some(NS_REPLY))
         .flat_map(|f| f.bodies.into_iter().filter_map(|b| Some((b.start?, b.end?))))
         .collect();
-    let body = if ranges.is_empty() { raw } else { strip_fallback(&raw, &ranges) };
-    Ok(clean_body(&body))
-}
-
-fn attachment_of(message: &Message, allow_loopback_http: bool) -> Option<Attachment> {
-    let oob = payload::<Oob>(&message.payloads, "x", ns::OOB)?;
-    let url = checked_url(&oob.url, allow_loopback_http)?;
-    let name = url
-        .path_segments()
-        .and_then(|mut s| s.next_back().map(str::to_owned))
-        .filter(|s| !s.is_empty())
-        .map(|s| sanitize_file_name(&percent_decode(&s)));
-    Some(Attachment {
-        url: url.to_string(),
-        name,
-        mime: None,
-        size: None,
-        description: oob.desc.as_deref().and_then(|d| clean_line(d, MAX_SUBJECT_CHARS)),
-    })
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-        {
-            out.push(high << 4 | low);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    let text = if ranges.is_empty() { raw } else { strip_fallback(&raw, &ranges) };
+    body.text = clean_body(&text);
+    BodyOutcome::Body(body)
 }
 
 fn wire_chat_state(state: &WireChatState) -> ChatState {
@@ -326,6 +390,14 @@ async fn mark_failed(inner: &Inner, id: &str) {
         let mut effects = Effects::default();
         effects.update(&conversation, message);
         emit_effects(inner, effects).await;
+    }
+}
+
+/// Remembers who is behind occupant ids in rooms with real addresses, for archived messages.
+pub(crate) async fn remember_occupant(inner: &Inner, room: &BareJid, occupant_id: &str, jid: &BareJid) {
+    let (room, oid, jid) = (room.to_string(), occupant_id.to_owned(), jid.to_string());
+    if let Err(error) = inner.store.call(move |c| store::set_occupant_jid(c, &room, &oid, &jid)).await {
+        tracing::debug!(%error, "couldn't remember an occupant");
     }
 }
 
@@ -357,15 +429,24 @@ pub(crate) async fn process(
     let delay = delay_ms
         .or_else(|| payload::<Delay>(&message.payloads, "delay", ns::DELAY).map(|d| d.stamp.0.timestamp_millis()));
     let timestamp_ms = sane_timestamp(delay, now);
-    let mut encrypted = false;
-    let Ok(body) = read_body(inner, &mut message, &mut encrypted).await else {
-        tracing::warn!("dropping a message with an oversized body");
-        return;
+    let read = match read_body(inner, &mut message, &cx).await {
+        BodyOutcome::Body(read) => read,
+        BodyOutcome::Nothing => return,
+        BodyOutcome::Refused => {
+            tracing::warn!("dropping a message with an oversized body");
+            return;
+        }
     };
+    let failed = read.encryption.is_some_and(|e| e.failed);
+    let body = read.text;
     let conversation = cx.conversation.to_string();
     let kind = cx.kind;
 
     if let Some(replace) = payload::<Replace>(&message.payloads, "replace", ns::MESSAGE_CORRECT) {
+        // A correction we can't read (again) changes nothing.
+        if read.merge_only || failed {
+            return;
+        }
         let (Some(body), Some(original)) = (body, clean_id(&replace.id.0)) else { return };
         let author = cx.author.clone();
         let key = conversation.clone();
@@ -434,7 +515,7 @@ pub(crate) async fn process(
         return;
     }
 
-    if kind == ConversationKind::Chat
+    if kind != ConversationKind::Group
         && !cx.author.outgoing
         && let Some(receipt) = payload::<ReceiptReceived>(&message.payloads, "received", ns::RECEIPTS)
         && let Some(id) = clean_id(&receipt.id)
@@ -463,11 +544,9 @@ pub(crate) async fn process(
                 let Some(conv) = store::conversation_id(c, &key)? else { return Ok((false, Vec::new())) };
                 if mine {
                     Ok((store::mark_read_up_to_ref(c, conv, kind, &id)?, Vec::new()))
-                } else if kind == ConversationKind::Chat {
-                    Ok((false, store::mark_displayed_up_to(c, conv, kind, &id)?))
                 } else {
-                    // In rooms a marker is one person's; showing "read" needs everyone's.
-                    Ok((false, Vec::new()))
+                    // In rooms: someone read it. Bounded, so an old marker can't touch everything.
+                    Ok((false, store::mark_displayed_up_to(c, conv, kind, &id)?))
                 }
             })
             .await;
@@ -491,7 +570,7 @@ pub(crate) async fn process(
         inner.emit(XmppEvent::Typing { conversation: cx.conversation.clone(), from, state: wire_chat_state(&state) });
     }
 
-    if kind == ConversationKind::Group && body.is_none() && !message.subjects.is_empty() {
+    if kind == ConversationKind::Group && body.is_none() && !message.subjects.is_empty() && !read.encrypted {
         let subject = message.get_best_subject_cloned(vec![]).and_then(|(_, s)| clean_line(&s, MAX_SUBJECT_CHARS));
         let key = conversation.clone();
         if inner
@@ -506,21 +585,27 @@ pub(crate) async fn process(
     }
 
     let tombstone = payload::<Retracted>(&message.payloads, "retracted", NS_RETRACT);
-    let attachment = attachment_of(&message, inner.allow_loopback_http());
+    let loopback = inner.allow_loopback_http();
+    let attachment = if read.encrypted {
+        // Only what was encrypted counts: elements beside the ciphertext could come from anyone.
+        crate::files::attachment_of(&Message::new(None), body.as_deref(), loopback)
+    } else {
+        crate::files::attachment_of(&message, body.as_deref(), loopback)
+    };
     // Clients send the file's URL as the body too, for those without OOB.
     let body = match (&attachment, body) {
         (Some(a), Some(b)) if b.trim() == a.url => None,
         (_, body) => body,
     };
-    if body.is_none() && attachment.is_none() && tombstone.is_none() {
+    if body.is_none() && attachment.is_none() && tombstone.is_none() && !failed && !read.merge_only {
         return;
     }
     let stanza_id = match &origin {
         Origin::Archive { id, .. } => clean_id(id),
         _ => {
             let by: BareJid = match kind {
-                ConversationKind::Chat => inner.me().clone(),
-                ConversationKind::Group => cx.conversation.clone(),
+                ConversationKind::Chat | ConversationKind::Private => inner.me().clone(),
+                ConversationKind::Group => cx.conversation.to_bare(),
             };
             message
                 .payloads
@@ -535,7 +620,7 @@ pub(crate) async fn process(
         .and_then(|r| Some((clean_id(&r.id)?, r.to.map(|t| t.to_string()))));
     let new = NewMessage {
         outgoing: cx.author.outgoing,
-        sender_jid: cx.author.jid.clone().filter(|_| kind == ConversationKind::Chat || cx.author.outgoing),
+        sender_jid: cx.author.jid.clone().filter(|_| kind != ConversationKind::Group || cx.author.outgoing),
         sender_nick: cx.author.nick.clone(),
         occupant_id: cx.author.occupant_id.clone(),
         message_id: message.id.as_ref().and_then(|id| clean_id(&id.0)),
@@ -546,15 +631,21 @@ pub(crate) async fn process(
         timestamp_ms,
         reply,
         send_state: None,
-        encrypted,
+        encrypted: read.encrypted,
+        encryption: read.encryption,
+        merge_only: read.merge_only,
         markable: has_payload(&message.payloads, "markable", ns::DISPLAYED_MARKERS),
         retracted: tombstone.map(|t| crate::models::Retraction { by_moderator: t.moderated.is_some(), reason: None }),
     };
     let key = conversation.clone();
+    let name = (kind == ConversationKind::Private).then(|| cx.conversation.resource().map(|r| r.to_string())).flatten();
     let stored = inner
         .store
         .transaction(move |c| {
             let conv = store::ensure_conversation(c, &key, kind)?;
+            if let Some(name) = &name {
+                store::set_conversation_fields(c, &key, Some(Some(name)), None, None, None)?;
+            }
             store::insert_message(c, conv, &new)
         })
         .await;
@@ -567,7 +658,7 @@ pub(crate) async fn process(
             }
         }
         Ok(Stored::Merged(id)) => effects.update(&conversation, id),
-        Ok(Stored::Duplicate(_)) => {}
+        Ok(Stored::Duplicate(_) | Stored::Skipped) => {}
         Err(error) => tracing::warn!(%error, "couldn't store a message"),
     }
 }
@@ -576,8 +667,8 @@ pub(crate) async fn process(
 /// nickname) in rooms.
 fn reaction_key(inner: &Inner, cx: &Context) -> Option<String> {
     match cx.kind {
-        ConversationKind::Chat if cx.author.outgoing => Some(inner.me().to_string()),
-        ConversationKind::Chat => cx.author.jid.clone(),
+        ConversationKind::Chat | ConversationKind::Private if cx.author.outgoing => Some(inner.me().to_string()),
+        ConversationKind::Chat | ConversationKind::Private => cx.author.jid.clone(),
         ConversationKind::Group => cx.author.occupant_id.clone().or_else(|| cx.author.nick.clone()),
     }
 }
@@ -609,6 +700,8 @@ pub(crate) async fn send_reliably(inner: &Arc<Inner>, message: Message, row: Opt
     Ok(())
 }
 
+/// Hands one outbox entry to the stream and follows it until the server confirms it. A stream
+/// that breaks first leaves it in the outbox for the next session.
 fn dispatch(inner: Arc<Inner>, outbox_id: i64, row: Option<MessageId>, message: Message) {
     if !inner.rt().in_flight.insert(outbox_id) {
         return;
@@ -637,60 +730,177 @@ fn dispatch(inner: Arc<Inner>, outbox_id: i64, row: Option<MessageId>, message: 
         };
         inner.rt().in_flight.remove(&outbox_id);
         let Some(state) = final_state else { return };
-        let changed = inner
-            .store
-            .call(move |c| {
-                store::outbox_remove(c, outbox_id)?;
-                let Some(row) = row else { return Ok(None) };
-                store::set_send_state(c, row, state)?;
-                Ok(store::message(c, row)?.map(|m| m.conversation.to_string()))
-            })
-            .await;
-        if let (Ok(Some(conversation)), Some(row)) = (changed, row) {
-            let mut effects = Effects::default();
-            effects.update(&conversation, row);
-            emit_effects(&inner, effects).await;
-        }
+        settle(&inner, outbox_id, row, state).await;
     });
 }
 
-/// Sends whatever the outbox still holds (after a fresh session, or a restart).
+/// Records how an outbox entry ended and drops it from the outbox.
+async fn settle(inner: &Inner, outbox_id: i64, row: Option<MessageId>, state: SendState) {
+    let changed = inner
+        .store
+        .call(move |c| {
+            store::outbox_remove(c, outbox_id)?;
+            let Some(row) = row else { return Ok(None) };
+            store::set_send_state(c, row, state)?;
+            store::conversation_jid_of(c, row)
+        })
+        .await;
+    if let (Ok(Some(conversation)), Some(row)) = (changed, row) {
+        let mut effects = Effects::default();
+        effects.update(&conversation, row);
+        emit_effects(inner, effects).await;
+    }
+}
+
+/// Sends whatever the outbox still holds (after every new session, or a restart). Entries older
+/// than the expiry are given up on: their messages show as failed, for the person to retry.
 pub(crate) async fn flush_outbox(inner: &Arc<Inner>) {
     let Ok(entries) = inner.store.call(store::outbox).await else { return };
+    let expiry = i64::try_from(inner.config.timeouts.outbox_expiry.as_millis()).unwrap_or(i64::MAX);
+    let now = now_ms();
     for entry in entries {
         if inner.rt().in_flight.contains(&entry.id) {
+            continue;
+        }
+        let row = entry.message_row.map(MessageId);
+        if now.saturating_sub(entry.created_ms) > expiry {
+            tracing::info!("giving up on a message the server never confirmed");
+            settle(inner, entry.id, row, SendState::Failed).await;
             continue;
         }
         let Some(message) = from_xml(&entry.stanza).and_then(|el| Message::try_from(el).ok()) else {
             let _ = inner.store.call(move |c| store::outbox_remove(c, entry.id)).await;
             continue;
         };
-        dispatch(inner.clone(), entry.id, entry.message_row.map(MessageId), message);
+        dispatch(inner.clone(), entry.id, row, message);
     }
 }
 
-/// Options for [`XmppAccount::send_message`].
+/// Options for [`XmppAccount::send_message`]. Whether the message is encrypted follows the
+/// conversation (see [`XmppAccount::encryption_state`]), never a per-message choice.
 #[derive(Debug, Clone, Default)]
 pub struct SendOptions {
     /// Answer this message (XEP-0461).
     pub reply_to: Option<MessageId>,
-    /// Encrypt with the installed provider (see [`crate::omemo`]).
-    pub encrypt: bool,
-    /// A file already uploaded (its https URL), sent with XEP-0066.
+    /// A file already uploaded, sent with XEP-0066 and XEP-0447 (an https URL) or inside the
+    /// encrypted message (an `aesgcm://` URL from `upload_file` in an encrypted conversation).
     pub attachment: Option<Attachment>,
 }
 
 const RETRACT_FALLBACK: &str =
     "This person attempted to retract a previous message, but it's unsupported by your client.";
-const ENCRYPTED_FALLBACK: &str = "This message is encrypted, and your client can't read it.";
+const ENCRYPTED_FALLBACK: &str = "I sent you an OMEMO encrypted message but your client doesn't seem to support that.";
+
+/// A message to compose: the same for a first send and a retry, which reuses the ids.
+struct Draft {
+    to: Jid,
+    kind: ConversationKind,
+    id: String,
+    text: Option<String>,
+    attachment: Option<Attachment>,
+    /// The answered message's reference, its author, and the lines to quote.
+    reply: Option<(String, Option<Jid>, Option<String>)>,
+    /// A correction of the message with this id (XEP-0308).
+    replaces: Option<String>,
+}
+
+/// Builds the stanza for a draft, encrypting it when the conversation is encrypted. Returns
+/// whether it was. Fails, without anything sent, when encryption is on and impossible.
+async fn compose(inner: &Arc<Inner>, draft: &Draft) -> Result<(Message, bool)> {
+    let mut message = Message::new(Some(draft.to.clone()));
+    message.type_ = match draft.kind {
+        ConversationKind::Group => MessageType::Groupchat,
+        ConversationKind::Chat | ConversationKind::Private => MessageType::Chat,
+    };
+    message.id = Some(Id(draft.id.clone()));
+    message.payloads.push(OriginId { id: draft.id.clone() }.into());
+    if draft.kind == ConversationKind::Private {
+        // Marks a private message through a room, so our server doesn't copy it to our other
+        // devices, which aren't in the room (XEP-0280 §6).
+        message.payloads.push(MucUser::new().into());
+    }
+    if let Some(original) = &draft.replaces {
+        message.payloads.push(Replace { id: Id(original.clone()) }.into());
+    } else {
+        message.payloads.push(Markable.into());
+        if draft.kind == ConversationKind::Chat {
+            message.payloads.push(ReceiptRequest.into());
+            message.payloads.push(WireChatState::Active.into());
+        }
+    }
+
+    let mut wire_body = draft.text.clone().unwrap_or_default();
+    if let Some((ref_id, reply_to, quoted)) = &draft.reply {
+        let quote: String =
+            quoted.as_deref().unwrap_or_default().lines().take(3).map(|line| format!("> {line}\n")).collect();
+        if !quote.is_empty() {
+            let len = quote.chars().count();
+            wire_body = format!("{quote}{wire_body}");
+            message.payloads.push(
+                Fallback {
+                    for_: Some(NS_REPLY.to_owned()),
+                    bodies: vec![FallbackRange { start: Some(0), end: Some(len) }],
+                }
+                .into(),
+            );
+        }
+        message.payloads.push(Reply { to: reply_to.clone(), id: ref_id.clone() }.into());
+    }
+
+    let recipients = omemo::recipients(inner, &draft.to, draft.kind).await?;
+    let loopback = inner.allow_loopback_http();
+    if let Some(attachment) = &draft.attachment {
+        if crate::aesgcm::parse_link(&attachment.url, loopback).is_some() {
+            if recipients.is_none() {
+                return Err(XmppError::invalid("an encrypted file goes to an encrypted conversation"));
+            }
+            if !wire_body.is_empty() {
+                return Err(XmppError::invalid("an encrypted file goes in a message of its own"));
+            }
+            wire_body = attachment.url.clone();
+        } else {
+            let url = checked_url(&attachment.url, loopback)
+                .ok_or_else(|| XmppError::invalid("attachments need an https URL"))?;
+            if recipients.is_none() {
+                message.payloads.push(Oob { url: url.to_string(), desc: attachment.description.clone() }.into());
+                message.payloads.push(crate::files::sfs_element(attachment));
+            }
+            if wire_body.is_empty() {
+                wire_body = url.to_string();
+            }
+        }
+    }
+    let encrypted = match recipients {
+        Some(recipients) => {
+            let element = omemo::encrypt(inner, &recipients, &wire_body).await?;
+            message.payloads.push(element);
+            message.payloads.push(omemo::eme_hint());
+            wire_body = ENCRYPTED_FALLBACK.to_owned();
+            true
+        }
+        None => false,
+    };
+    message.bodies.insert(Lang::new(), wire_body);
+    message.payloads.push(StoreHint.into());
+    Ok((message, encrypted))
+}
+
+fn own_encryption(encrypted: bool) -> Option<MessageEncryption> {
+    encrypted.then_some(MessageEncryption { sender_device: None, sender_trust: None, failed: false })
+}
 
 impl XmppAccount {
-    async fn kind_of(&self, jid: &BareJid) -> Result<ConversationKind> {
-        if self.inner.rt().rooms.contains_key(jid) {
-            return Ok(ConversationKind::Group);
+    /// The conversation an address means, and its kind: a room occupant's address is a private
+    /// conversation; any other full address is the contact's one-to-one chat.
+    pub(crate) async fn resolve_conversation(&self, jid: &Jid) -> Result<(Jid, ConversationKind)> {
+        let bare = jid.to_bare();
+        if is_room(&self.inner, &bare).await {
+            return Ok(match jid.resource() {
+                Some(_) => (jid.clone(), ConversationKind::Private),
+                None => (Jid::from(bare), ConversationKind::Group),
+            });
         }
-        let key = jid.to_string();
-        Ok(self.inner.store.call(move |c| store::conversation_kind(c, &key)).await?.unwrap_or(ConversationKind::Chat))
+        Ok((Jid::from(bare), ConversationKind::Chat))
     }
 
     fn my_room_nick(&self, room: &BareJid) -> Option<String> {
@@ -702,8 +912,8 @@ impl XmppAccount {
         self.inner.store.call(move |c| store::conversations(c, offset, limit)).await
     }
 
-    pub async fn conversation(&self, jid: &BareJid) -> Result<Option<Conversation>> {
-        let key = jid.to_string();
+    pub async fn conversation(&self, jid: &(impl ConversationJid + ?Sized)) -> Result<Option<Conversation>> {
+        let key = jid.conversation_jid().to_string();
         self.inner.store.call(move |c| store::conversation(c, &key)).await
     }
 
@@ -726,11 +936,11 @@ impl XmppAccount {
     /// Up to `limit` messages before `before` (or the newest), oldest first.
     pub async fn messages(
         &self,
-        conversation: &BareJid,
+        conversation: &(impl ConversationJid + ?Sized),
         before: Option<MessageId>,
         limit: usize,
     ) -> Result<MessagePage> {
-        let key = conversation.to_string();
+        let key = conversation.conversation_jid().to_string();
         self.inner.store.call(move |c| store::messages_page(c, &key, before, limit)).await
     }
 
@@ -738,8 +948,8 @@ impl XmppAccount {
         self.inner.store.call(move |c| store::message(c, id)).await
     }
 
-    pub async fn set_archived(&self, conversation: &BareJid, archived: bool) -> Result<()> {
-        let key = conversation.to_string();
+    pub async fn set_archived(&self, conversation: &(impl ConversationJid + ?Sized), archived: bool) -> Result<()> {
+        let key = conversation.conversation_jid().to_string();
         if !self.inner.store.call(move |c| store::set_archived(c, &key, archived)).await? {
             return Err(XmppError::NotFound);
         }
@@ -747,9 +957,43 @@ impl XmppAccount {
         Ok(())
     }
 
+    /// The reference, author and text of a message being answered.
+    async fn reply_target(
+        &self,
+        target: MessageId,
+        kind: ConversationKind,
+    ) -> Result<(String, Option<Jid>, Option<String>)> {
+        let original = self.message(target).await?.ok_or(XmppError::NotFound)?;
+        let ref_id = match kind {
+            ConversationKind::Chat | ConversationKind::Private => {
+                original.message_id.clone().or(original.origin_id.clone())
+            }
+            ConversationKind::Group => original.stanza_id.clone(),
+        }
+        .ok_or(XmppError::NotFound)?;
+        let reply_to: Option<Jid> = match kind {
+            ConversationKind::Chat => original.sender.jid.clone().map(Jid::from),
+            ConversationKind::Private => (!original.is_outgoing).then(|| original.conversation.clone()),
+            ConversationKind::Group => original
+                .sender
+                .nick
+                .as_deref()
+                .and_then(|nick| jid::ResourcePart::new(nick).ok())
+                .map(|nick| Jid::from(original.conversation.to_bare().with_resource(&nick))),
+        };
+        Ok((ref_id, reply_to, original.body))
+    }
+
     /// Sends a message; it's stored right away (as pending) and goes out as soon as there's a
-    /// connection. Returns the stored message.
-    pub async fn send_message(&self, to: &BareJid, body: &str, options: SendOptions) -> Result<Record> {
+    /// connection. `to` is a contact, a room, or a room occupant for a private message. In an
+    /// encrypted conversation the message is encrypted; when that can't be done the send fails
+    /// with [`XmppError::Encryption`] and nothing is stored or sent. Returns the stored message.
+    pub async fn send_message(
+        &self,
+        to: &(impl ConversationJid + ?Sized),
+        body: &str,
+        options: SendOptions,
+    ) -> Result<Record> {
         let text = clean_body(body);
         if body.len() > crate::limits::MAX_BODY_BYTES {
             return Err(XmppError::TooLarge { max_bytes: Some(crate::limits::MAX_BODY_BYTES as u64) });
@@ -757,85 +1001,28 @@ impl XmppAccount {
         if text.is_none() && options.attachment.is_none() {
             return Err(XmppError::invalid("empty message"));
         }
-        let kind = self.kind_of(to).await?;
-        let id = new_id();
-        let mut message = Message::new(Some(Jid::from(to.clone())));
-        message.type_ = match kind {
-            ConversationKind::Chat => MessageType::Chat,
-            ConversationKind::Group => MessageType::Groupchat,
+        let (to, kind) = self.resolve_conversation(&to.conversation_jid()).await?;
+        let reply = match options.reply_to {
+            Some(target) => Some(self.reply_target(target, kind).await?),
+            None => None,
         };
-        message.id = Some(Id(id.clone()));
-        message.payloads.push(OriginId { id: id.clone() }.into());
-        message.payloads.push(Markable.into());
-        if kind == ConversationKind::Chat {
-            message.payloads.push(ReceiptRequest.into());
-            message.payloads.push(WireChatState::Active.into());
-        }
-
-        let mut wire_body = text.clone().unwrap_or_default();
-        let mut reply_ref = None;
-        if let Some(target) = options.reply_to {
-            let original = self.message(target).await?.ok_or(XmppError::NotFound)?;
-            let ref_id = match kind {
-                ConversationKind::Chat => original.message_id.clone().or(original.origin_id.clone()),
-                ConversationKind::Group => original.stanza_id.clone(),
-            }
-            .ok_or(XmppError::NotFound)?;
-            let reply_to: Option<Jid> = match kind {
-                ConversationKind::Chat => original.sender.jid.clone().map(Jid::from),
-                ConversationKind::Group => original
-                    .sender
-                    .nick
-                    .as_deref()
-                    .and_then(|nick| jid::ResourcePart::new(nick).ok())
-                    .map(|nick| Jid::from(to.with_resource(&nick))),
-            };
-            let quote: String = original
-                .body
-                .as_deref()
-                .unwrap_or_default()
-                .lines()
-                .take(3)
-                .map(|line| format!("> {line}\n"))
-                .collect();
-            if !quote.is_empty() {
-                let len = quote.chars().count();
-                wire_body = format!("{quote}{wire_body}");
-                message.payloads.push(
-                    Fallback {
-                        for_: Some(NS_REPLY.to_owned()),
-                        bodies: vec![FallbackRange { start: Some(0), end: Some(len) }],
-                    }
-                    .into(),
-                );
-            }
-            message.payloads.push(Reply { to: reply_to.clone(), id: ref_id.clone() }.into());
-            reply_ref = Some((ref_id, reply_to.map(|j| j.to_string())));
-        }
-        if let Some(attachment) = &options.attachment {
-            let url = checked_url(&attachment.url, self.inner.allow_loopback_http())
-                .ok_or_else(|| XmppError::invalid("attachments need an https URL"))?;
-            message.payloads.push(Oob { url: url.to_string(), desc: attachment.description.clone() }.into());
-            if wire_body.is_empty() {
-                wire_body = url.to_string();
-            }
-        }
-        if options.encrypt {
-            let provider = self.inner.encryption().ok_or(XmppError::Unsupported { feature: "encryption".into() })?;
-            let body_element = Element::builder("body", ns::JABBER_CLIENT).append(wire_body.clone()).build();
-            let recipients = vec![to.clone()];
-            let encrypted = provider.encrypt(to, &recipients, vec![body_element]).await?;
-            message.payloads.extend(encrypted);
-            wire_body = ENCRYPTED_FALLBACK.to_owned();
-        }
-        message.bodies.insert(Lang::new(), wire_body);
-        message.payloads.push(StoreHint.into());
+        let id = new_id();
+        let draft = Draft {
+            to: to.clone(),
+            kind,
+            id: id.clone(),
+            text: text.clone(),
+            attachment: options.attachment.clone(),
+            reply: reply.clone(),
+            replaces: None,
+        };
+        let (message, encrypted) = compose(&self.inner, &draft).await?;
 
         let me = self.jid().to_string();
         let new = NewMessage {
             outgoing: true,
             sender_jid: Some(me),
-            sender_nick: if kind == ConversationKind::Group { self.my_room_nick(to) } else { None },
+            sender_nick: if kind == ConversationKind::Group { self.my_room_nick(&to.to_bare()) } else { None },
             occupant_id: None,
             message_id: Some(id.clone()),
             origin_id: Some(id),
@@ -843,48 +1030,111 @@ impl XmppAccount {
             body: text,
             attachment: options.attachment.clone(),
             timestamp_ms: now_ms(),
-            reply: reply_ref,
+            reply: reply.map(|(id, to, _)| (id, to.map(|j| j.to_string()))),
             send_state: Some(SendState::Pending),
-            encrypted: options.encrypt,
+            encrypted,
+            encryption: own_encryption(encrypted),
             markable: true,
             retracted: None,
+            merge_only: false,
         };
         let key = to.to_string();
+        let name = (kind == ConversationKind::Private).then(|| to.resource().map(|r| r.to_string())).flatten();
         let stored = self
             .inner
             .store
             .transaction(move |c| {
                 let conv = store::ensure_conversation(c, &key, kind)?;
+                if let Some(name) = &name {
+                    store::set_conversation_fields(c, &key, Some(Some(name)), None, None, None)?;
+                }
                 store::insert_message(c, conv, &new)
             })
             .await?;
-        let row = stored.id();
+        let row = stored.id().ok_or(XmppError::NotFound)?;
         send_reliably(&self.inner, message, Some(row)).await?;
         let record = self.message(row).await?.ok_or(XmppError::NotFound)?;
-        self.inner.emit(XmppEvent::MessagesAdded { conversation: to.clone(), messages: vec![record.clone()] });
+        self.inner.emit(XmppEvent::MessagesAdded { conversation: to, messages: vec![record.clone()] });
         self.inner.emit(XmppEvent::ConversationsChanged);
+        Ok(record)
+    }
+
+    /// Sends a failed message of mine again (same ids, so a copy that did arrive isn't shown
+    /// twice). Encrypted conversations encrypt it afresh, for the devices there are now.
+    pub async fn retry_message(&self, id: MessageId) -> Result<Record> {
+        let original = self.message(id).await?.ok_or(XmppError::NotFound)?;
+        if !original.is_outgoing || original.retraction.is_some() {
+            return Err(XmppError::Forbidden { message: "only your own messages can be sent again".into() });
+        }
+        if original.send_state != Some(SendState::Failed) {
+            return Ok(original);
+        }
+        let (to, kind) = self.resolve_conversation(&original.conversation).await?;
+        let wire_id = original.origin_id.clone().or(original.message_id.clone()).unwrap_or_else(new_id);
+        let reply = match &original.reply_to {
+            Some(reply) => {
+                let quoted = match reply.message {
+                    Some(target) => self.message(target).await?.and_then(|m| m.body),
+                    None => None,
+                };
+                let to = reply.to.as_deref().and_then(|t| Jid::new(t).ok());
+                Some((reply.id.clone(), to, quoted))
+            }
+            None => None,
+        };
+        let draft = Draft {
+            to,
+            kind,
+            id: wire_id,
+            text: original.body.clone(),
+            attachment: original.attachment.clone(),
+            reply,
+            replaces: None,
+        };
+        let (message, encrypted) = compose(&self.inner, &draft).await?;
+        let row = original.id;
+        self.inner
+            .store
+            .call(move |c| {
+                store::outbox_remove_for_message(c, row.0)?;
+                c.execute(
+                    "UPDATE messages SET send_state = ?2, encrypted = ?3 WHERE id = ?1",
+                    rusqlite::params![row.0, SendState::Pending.to_db(), encrypted],
+                )?;
+                Ok(())
+            })
+            .await?;
+        send_reliably(&self.inner, message, Some(row)).await?;
+        let record = self.message(row).await?.ok_or(XmppError::NotFound)?;
+        self.inner.emit(XmppEvent::MessagesUpdated {
+            conversation: record.conversation.clone(),
+            messages: vec![record.clone()],
+        });
         Ok(record)
     }
 
     async fn own_message(&self, id: MessageId) -> Result<(Record, ConversationKind)> {
         let message = self.message(id).await?.ok_or(XmppError::NotFound)?;
-        let kind = self.kind_of(&message.conversation).await?;
+        let (_, kind) = self.resolve_conversation(&message.conversation).await?;
         Ok((message, kind))
     }
 
-    fn base_message(&self, to: &BareJid, kind: ConversationKind) -> Message {
+    fn base_message(&self, to: &Jid, kind: ConversationKind) -> Message {
         let id = new_id();
-        let mut message = Message::new(Some(Jid::from(to.clone())));
+        let mut message = Message::new(Some(to.clone()));
         message.type_ = match kind {
-            ConversationKind::Chat => MessageType::Chat,
             ConversationKind::Group => MessageType::Groupchat,
+            ConversationKind::Chat | ConversationKind::Private => MessageType::Chat,
         };
         message.id = Some(Id(id.clone()));
         message.payloads.push(OriginId { id }.into());
+        if kind == ConversationKind::Private {
+            message.payloads.push(MucUser::new().into());
+        }
         message
     }
 
-    /// Replaces the text of one of my messages (XEP-0308).
+    /// Replaces the text of one of my messages (XEP-0308), encrypted when the conversation is.
     pub async fn correct_message(&self, id: MessageId, body: &str) -> Result<Record> {
         let (original, kind) = self.own_message(id).await?;
         if !original.is_outgoing || original.retraction.is_some() {
@@ -892,10 +1142,16 @@ impl XmppAccount {
         }
         let text = clean_body(body).ok_or_else(|| XmppError::invalid("empty message"))?;
         let target = original.message_id.clone().or(original.origin_id.clone()).ok_or(XmppError::NotFound)?;
-        let mut message = self.base_message(&original.conversation, kind);
-        message.bodies.insert(Lang::new(), text.clone());
-        message.payloads.push(Replace { id: Id(target.clone()) }.into());
-        message.payloads.push(StoreHint.into());
+        let draft = Draft {
+            to: original.conversation.clone(),
+            kind,
+            id: new_id(),
+            text: Some(text.clone()),
+            attachment: None,
+            reply: None,
+            replaces: Some(target.clone()),
+        };
+        let (message, _) = compose(&self.inner, &draft).await?;
         let key = original.conversation.to_string();
         let me = Author { outgoing: true, jid: Some(self.jid().to_string()), ..Default::default() };
         self.inner
@@ -924,7 +1180,9 @@ impl XmppAccount {
             });
         }
         let target = match kind {
-            ConversationKind::Chat => original.message_id.clone().or(original.origin_id.clone()),
+            ConversationKind::Chat | ConversationKind::Private => {
+                original.message_id.clone().or(original.origin_id.clone())
+            }
             ConversationKind::Group => original.stanza_id.clone(),
         }
         .ok_or(XmppError::NotFound)?;
@@ -960,7 +1218,9 @@ impl XmppAccount {
             return Err(XmppError::TooLarge { max_bytes: None });
         }
         let ref_id = match kind {
-            ConversationKind::Chat => target.message_id.clone().or(target.origin_id.clone()),
+            ConversationKind::Chat | ConversationKind::Private => {
+                target.message_id.clone().or(target.origin_id.clone())
+            }
             ConversationKind::Group => target.stanza_id.clone(),
         }
         .ok_or(XmppError::NotFound)?;
@@ -971,10 +1231,10 @@ impl XmppAccount {
         );
         message.payloads.push(StoreHint.into());
         let sender = match kind {
-            ConversationKind::Chat => self.jid().to_string(),
+            ConversationKind::Chat | ConversationKind::Private => self.jid().to_string(),
             ConversationKind::Group => {
                 let rt = self.inner.rt();
-                let room = rt.rooms.get(&target.conversation);
+                let room = rt.rooms.get(&target.conversation.to_bare());
                 room.and_then(|r| r.my_occupant_id.clone().or_else(|| Some(r.nick.clone())))
                     .ok_or(XmppError::NotConnected)?
             }
@@ -996,10 +1256,25 @@ impl XmppAccount {
         Ok(record)
     }
 
+    /// Whether read markers go to this conversation: always one-to-one; in rooms only private
+    /// (members-only) ones small enough for them to mean something.
+    fn markers_wanted(&self, conversation: &Jid, kind: ConversationKind) -> bool {
+        match kind {
+            ConversationKind::Chat | ConversationKind::Private => true,
+            ConversationKind::Group => {
+                let rt = self.inner.rt();
+                rt.rooms
+                    .get(&conversation.to_bare())
+                    .is_some_and(|r| r.private && r.occupants.len() <= MAX_MARKER_ROOM_OCCUPANTS)
+            }
+        }
+    }
+
     /// Marks a conversation read here and tells the sender (and my other devices) with a chat
-    /// marker (XEP-0333).
-    pub async fn mark_read(&self, conversation: &BareJid) -> Result<()> {
-        let kind = self.kind_of(conversation).await?;
+    /// marker (XEP-0333). In private rooms the marker goes to the room, so people see who read
+    /// what; in bigger or public rooms only my other devices learn it from the archive.
+    pub async fn mark_read(&self, conversation: &(impl ConversationJid + ?Sized)) -> Result<()> {
+        let (conversation, kind) = self.resolve_conversation(&conversation.conversation_jid()).await?;
         let key = conversation.to_string();
         let latest = self
             .inner
@@ -1015,7 +1290,10 @@ impl XmppAccount {
             .await?;
         self.inner.emit(XmppEvent::ConversationsChanged);
         let Some((_, ref_id, _)) = latest else { return Ok(()) };
-        let mut message = self.base_message(conversation, kind);
+        if !self.markers_wanted(&conversation, kind) {
+            return Ok(());
+        }
+        let mut message = self.base_message(&conversation, kind);
         message.payloads.push(Displayed { id: Id(ref_id) }.into());
         message.payloads.push(StoreHint.into());
         // Markers are best effort: losing one only delays the read state.
@@ -1026,13 +1304,16 @@ impl XmppAccount {
     }
 
     /// Typing notifications (XEP-0085). Not stored, not retried.
-    pub fn send_chat_state(&self, conversation: &BareJid, state: ChatState) {
-        let kind = if self.inner.rt().rooms.contains_key(conversation) {
-            ConversationKind::Group
-        } else {
-            ConversationKind::Chat
+    pub fn send_chat_state(&self, conversation: &(impl ConversationJid + ?Sized), state: ChatState) {
+        let conversation = conversation.conversation_jid();
+        let room = self.inner.rt().rooms.contains_key(&conversation.to_bare());
+        let kind = match (room, conversation.resource()) {
+            (true, None) => ConversationKind::Group,
+            (true, Some(_)) => ConversationKind::Private,
+            (false, _) => ConversationKind::Chat,
         };
-        let mut message = Message::new(Some(Jid::from(conversation.clone())));
+        let to = if kind == ConversationKind::Chat { Jid::from(conversation.to_bare()) } else { conversation };
+        let mut message = Message::new(Some(to));
         message.type_ = if kind == ConversationKind::Group { MessageType::Groupchat } else { MessageType::Chat };
         let wire = match state {
             ChatState::Active => WireChatState::Active,
@@ -1043,31 +1324,11 @@ impl XmppAccount {
         };
         message.payloads.push(wire.into());
         message.payloads.push(NoStoreHint.into());
+        if kind == ConversationKind::Private {
+            message.payloads.push(MucUser::new().into());
+        }
         if self.inner.link.state().is_connected() {
             self.inner.link.send_now(message);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn percent_decoding_handles_bad_escapes() {
-        assert_eq!(percent_decode("a%20b.jpg"), "a b.jpg");
-        assert_eq!(percent_decode("100%"), "100%");
-        assert_eq!(percent_decode("%zz"), "%zz");
-    }
-
-    #[test]
-    fn attachments_need_https() {
-        let mut message = Message::new(None);
-        message.payloads.push(Oob { url: "http://evil.example/x.jpg".into(), desc: None }.into());
-        assert!(attachment_of(&message, false).is_none());
-        let mut message = Message::new(None);
-        message.payloads.push(Oob { url: "https://up.example/a/..%2F..%2Fphoto.jpg".into(), desc: None }.into());
-        let attachment = attachment_of(&message, false).expect("https passes");
-        assert_eq!(attachment.name.as_deref(), Some("photo.jpg"));
     }
 }

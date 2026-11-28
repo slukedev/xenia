@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 
 use jid::{BareJid, FullJid, ResourcePart};
@@ -13,7 +13,6 @@ use crate::{
     connection::{Inbound, Link},
     error::{Result, XmppError},
     models::{Availability, ConnectionState, Occupant, ServerInfo, XmppEvent},
-    omemo::EncryptionProvider,
     store::{self, Store},
 };
 
@@ -23,6 +22,9 @@ pub(crate) struct ResourcePresence {
     pub availability: Availability,
     pub status: Option<String>,
     pub priority: i8,
+    /// Its entity capabilities (XEP-0115): `node`, and the verification string with its
+    /// algorithm.
+    pub caps: Option<crate::caps::CapsRef>,
 }
 
 /// What we know about a room while we're in it (or joining).
@@ -36,6 +38,11 @@ pub(crate) struct RoomState {
     /// Waits for the outcome of a join: our own presence (with whether the room was just
     /// created) or the error.
     pub joining: Option<oneshot::Sender<Result<bool>>>,
+    /// Members-only and showing real addresses: OMEMO works here.
+    pub private: bool,
+    /// Members, admins and owners by real address (for OMEMO, so members who are away can read
+    /// what was said from the archive).
+    pub members: HashSet<BareJid>,
 }
 
 /// Session state that lives only in memory.
@@ -58,7 +65,7 @@ pub(crate) struct Inner {
     pub events: broadcast::Sender<XmppEvent>,
     pub runtime: Mutex<Runtime>,
     pub http: reqwest::Client,
-    pub encryption: RwLock<Option<Arc<dyn EncryptionProvider>>>,
+    pub omemo: xenia_omemo::Omemo,
     pub resource: String,
 }
 
@@ -80,10 +87,22 @@ impl Inner {
         self.config.allow_plaintext_loopback
     }
 
-    pub fn encryption(&self) -> Option<Arc<dyn EncryptionProvider>> {
-        self.encryption.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    /// A room's saved password, from the secret store.
+    pub fn room_password(&self, room: &BareJid) -> Option<String> {
+        self.config.secrets.load(&self.config.room_password_key(room))
+    }
+
+    pub fn save_room_password(&self, room: &BareJid, password: &str) {
+        if !self.config.secrets.save(&self.config.room_password_key(room), password) {
+            tracing::warn!("the secret store refused a room password");
+        }
     }
 }
+
+/// The OMEMO store's file name in the account folder.
+const OMEMO_STORE: &str = "omemo.sqlite3";
+/// How often OMEMO housekeeping runs (signed prekey rotation, prekey refills).
+const OMEMO_MAINTENANCE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// One XMPP account: open it from its config, connect, and drive everything with async calls.
 /// Events arrive on [`XmppAccount::subscribe`]; reads come from the local database.
@@ -113,6 +132,9 @@ impl XmppAccount {
         }
         std::fs::create_dir_all(&config.data_dir).map_err(|e| XmppError::Storage { message: e.to_string() })?;
         let store = Store::open(&config.data_dir.join("xmpp.sqlite3")).await?;
+        let omemo = xenia_omemo::Omemo::open(config.data_dir.join(OMEMO_STORE), config.jid.clone())
+            .await
+            .map_err(|e| XmppError::Storage { message: e.to_string() })?;
         // The resource stays the same across launches, so the server can recognise this device
         // (and offline messages and carbons follow it).
         let tag = crate::limits::clean_line(&config.resource_tag, 32).unwrap_or_else(|| "xenia".into());
@@ -138,12 +160,13 @@ impl XmppAccount {
             events,
             runtime: Mutex::new(Runtime::default()),
             http,
-            encryption: RwLock::new(None),
+            omemo,
             resource,
         });
         tokio::spawn(run_handler(Arc::downgrade(&inner), inbound_rx));
         tokio::spawn(forward_connection_state(Arc::downgrade(&inner), inner.link.watch_state()));
         tokio::spawn(check_rooms_periodically(Arc::downgrade(&inner)));
+        tokio::spawn(maintain_omemo_periodically(Arc::downgrade(&inner)));
         Ok(Self { inner })
     }
 
@@ -257,11 +280,6 @@ impl XmppAccount {
         self.inner.link.iq_get(None, ping).await.map(|_| ())
     }
 
-    /// Installs the end-to-end encryption provider (OMEMO), see [`crate::omemo`].
-    pub fn set_encryption_provider(&self, provider: Option<Arc<dyn EncryptionProvider>>) {
-        *self.inner.encryption.write().unwrap_or_else(std::sync::PoisonError::into_inner) = provider;
-    }
-
     /// Cuts the TCP connection without a goodbye, like a lost network. For tests of resumption.
     #[doc(hidden)]
     pub fn simulate_connection_loss(&self) {
@@ -275,11 +293,21 @@ impl XmppAccount {
         self.inner.link.send(stanza).await.map(|_| ())
     }
 
-    /// Signs out: disconnects, forgets the password and deletes the account's local data.
+    /// Signs out: disconnects, forgets the password and room passwords, and deletes the
+    /// account's local data, the OMEMO keys included.
     pub async fn sign_out(self) -> Result<()> {
         self.disconnect().await;
-        self.inner.config.secrets.delete(&self.inner.config.password_key());
-        let dir = self.inner.config.data_dir.clone();
+        let config = &self.inner.config;
+        config.secrets.delete(&config.password_key());
+        if let Ok(rooms) = self.inner.store.call(store::room_jids).await {
+            for room in rooms.iter().filter_map(|r| BareJid::new(r).ok()) {
+                config.secrets.delete(&config.room_password_key(&room));
+            }
+        }
+        if let Err(error) = self.inner.omemo.clone().close().await {
+            tracing::debug!(%error, "OMEMO store already closed");
+        }
+        let dir = config.data_dir.clone();
         drop(self);
         tokio::fs::remove_dir_all(&dir)
             .await
@@ -320,6 +348,21 @@ async fn check_rooms_periodically(inner: Weak<Inner>) {
         let Some(inner) = inner.upgrade() else { return };
         if inner.link.state().is_connected() {
             crate::muc::self_ping_all(&inner).await;
+        }
+    }
+}
+
+/// OMEMO housekeeping about daily (the connect after a long pause also runs it).
+async fn maintain_omemo_periodically(inner: Weak<Inner>) {
+    let mut interval = tokio::time::interval(OMEMO_MAINTENANCE);
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        let Some(inner) = inner.upgrade() else { return };
+        if inner.link.state().is_connected()
+            && let Err(error) = crate::omemo::maintain(&inner).await
+        {
+            tracing::info!(%error, "OMEMO housekeeping failed");
         }
     }
 }
