@@ -39,6 +39,29 @@ struct CopyTests {
         #expect(Copy.error(CancellationError()) == "Something went wrong. Try again in a moment.")
     }
 
+    @Test("Every error the core can give has its own sentence, saying what to do")
+    func everyError() {
+        let named: [XeniaError] = [
+            .InvalidCredentials, .UserDeactivated, .RateLimited, .ServerUnreachable, .NotAServer, .CertificateInvalid,
+            .InsecureServer, .PasswordLoginUnsupported, .NotSignedIn, .UnknownAccount, .Unsupported, .NotFound,
+            .Forbidden(message: "M_FORBIDDEN"), .PasswordRequired, .TooLarge, .ProfileChangeDisabled(message: "x"),
+            .PhotoNotAccepted(message: "x"), .RegistrationClosed, .UsernameTaken, .InvalidUsername, .WeakPassword,
+            .InviteInvalid, .UndecidedDevices(identities: []), .EncryptionFailed, .SlidingSyncUnsupported,
+            .InvalidRecoveryKey,
+        ]
+        let fallback = Copy.error(XeniaError.Generic(message: "x"))
+        var seen: Set<String> = []
+        for error in named {
+            let words = Copy.error(error)
+            #expect(words != fallback, "\(error) reads as the catch-all")
+            #expect(words.hasSuffix("."), "\(error) isn't a sentence")
+            #expect(!words.contains("—"), "\(error) has an em dash")
+            #expect(seen.insert(words).inserted, "\(error) reads like another error")
+        }
+        // Nothing is sent in the clear when encryption fails, and the words don't suggest it was.
+        #expect(Copy.error(XeniaError.EncryptionFailed).contains("wasn’t sent"))
+    }
+
     @Test("A refused profile photo says it was the server")
     func profilePhotoErrors() {
         let disabled = XeniaError.ProfileChangeDisabled(message: "M_FORBIDDEN: Changing avatar is disabled on this server")

@@ -189,6 +189,12 @@ enum Copy {
             return String(localized: "This server isn’t taking new accounts. Try another server or ask for an invitation.")
         case .UsernameTaken:
             return String(localized: "That name is taken. Try another one.")
+        case .InvalidUsername:
+            return String(localized: "This server doesn’t allow that username. Try one with only letters and numbers.")
+        case .UndecidedDevices:
+            return String(localized: "New devices joined this conversation. Accept or verify them, then send again.")
+        case .EncryptionFailed:
+            return String(localized: "Xenia couldn’t encrypt this message, so it wasn’t sent. Try again once they’ve opened their app.")
         case .WeakPassword:
             return String(localized: "Choose a longer password with a mix of letters, numbers and symbols.")
         case .InviteInvalid:
