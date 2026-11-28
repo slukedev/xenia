@@ -41,7 +41,7 @@ let page = account.messages(&bob, None, 50).await?;
   (name, type, size, description) is read before downloading. `download_to()` streams to a
   path the app chooses, https only, with a size cap and progress, decrypting `aesgcm://` on the
   way; the file appears only complete and authenticated.
-- **Group chats.** Join, create (instant or configured, with a password), leave, occupant ids,
+- **Group chats.** `find_room_service` finds the server's MUC service. Join, create (instant or configured, with a password), leave, occupant ids,
   room archives, self-ping, direct and mediated invitations, subjects, moderation, bookmarks.
   Private messages to an occupant are their own conversation (`ConversationKind::Private`,
   keyed by `room@service/nick`), marked so the server doesn't copy them to our other devices,
@@ -54,7 +54,11 @@ let page = account.messages(&bob, None, 50).await?;
   `SendState::Failed`; `retry_message()` sends it again with the same ids.
 - **Onboarding.** In-band registration with data forms and invite tokens, roster invites,
   parsing of `xmpp:` and https invite links from QR codes, our own contact link.
-- **Push.** `enable_push` / `disable_push` for an app server.
+- **Push.** `enable_push` / `disable_push` for an app server, and registering with one:
+  `find_push_app_server` looks among the server's components for a `pubsub/push` identity
+  offering `register-push-apns` (Quark's on `push.<domain>`), `register_apns` sends the
+  XEP-0050 command (token, device id, topic, environment and the app's own `account` label)
+  and returns the node and secret to enable, `unregister_apns` forgets the device.
 - **Storage.** A per-account SQLite file (WAL) on its own thread with numbered migrations:
   roster, conversations with their encryption choice, messages with their states and sending
   device, archive cursors, bookmarks, device lists, the caps cache, the outbox. The OMEMO keys
@@ -154,3 +158,13 @@ QUARK_BIN=/path/to/quark/target/release/quark cargo test -p xenia-xmpp
 
 `QUARK_BIN` defaults to `/home/user/quark/target/release/quark`; when there's no binary there,
 the integration tests print a note and pass without running.
+
+Other crates' tests use the same servers through the `testkit` feature
+(`xenia_xmpp::testkit::TestServer`, with sign-up modes and Quark's push app server, and
+`PushGateway`, a stand-in for Xenia's gateway that keeps the wake-ups it gets). xenia-core
+enables it as a dev-dependency only.
+
+The workspace patches `xmpp-parsers` (`third_party/xmpp-parsers`): a stream management
+`<failed/>` without `h`, which Quark sends when a session can't be resumed, didn't parse, and
+tokio-xmpp kept retrying the resumption. `tests/engine.rs` checks a session taken over by
+another process starts afresh once.

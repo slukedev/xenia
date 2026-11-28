@@ -1,7 +1,7 @@
 # Architecture
 
 Xenia is several messaging networks in one app: one Rust engine with a native app per platform.
-Matrix works today; XMPP is next.
+Matrix and XMPP work today; more networks plug in the same way.
 
 ```
 ┌───────────────────────────────┐   ┌───────────────────────────────┐
@@ -20,7 +20,7 @@ Matrix works today; XMPP is next.
 ├──────────────────────────────────────────────────────────────────┤
 │  NetworkAccount (one per account)                                │
 │   networks::matrix ─ matrix-sdk + matrix-sdk-ui                  │
-│   networks::xmpp ─ next, over xenia-xmpp and xenia-omemo         │
+│   networks::xmpp ─ xenia-xmpp (tokio-xmpp) and xenia-omemo       │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -56,7 +56,7 @@ network, and is the only door the app needs.
   lifecycle, its conversation list, every action, timelines (`TimelineEngine`), search
   (`SearchEngine`) and push. The account layer never sees what's underneath. The Matrix engine
   is `MatrixAccount` (`client.rs` and the modules around it) behind `networks::matrix`. The XMPP
-  adapter (`networks::xmpp`) is next; that file describes how its features map.
+  adapter is `networks::xmpp` over `crates/xenia-xmpp` (see "XMPP" below).
 - **Capabilities.** Networks differ, so each account says what it can do
   (`AccountInfo.capabilities`, an `AccountCapabilities`), and the app shows only that. What a
   network can't do fails with `XeniaError::Unsupported`. What only Matrix has (verification, key
@@ -65,9 +65,42 @@ network, and is the only door the app needs.
   details are on `TimelineController`, behind their flags.
 - **Encryption.** `EncryptionState` (`Encrypted { protocol }`, `NotEncrypted`, `Unavailable`,
   `Unknown`) is on every `ConversationSummary` and `TimelineUpdate`, the same for every network:
-  Matrix maps its room encryption (Megolm), XMPP will map OMEMO. Per-conversation switches and
+  Matrix maps its room encryption (Megolm), XMPP its OMEMO state (`On` is `Encrypted { Omemo }`,
+  `Off` is `NotEncrypted`, `Unavailable` stays `Unavailable`). Per-conversation switches and
   device trust (`set_conversation_encryption`, `encryption_identities`, `set_identity_trust`) are
-  there for networks that have them.
+  there for networks that have them. A send that new devices hold up fails with
+  `XeniaError::UndecidedDevices { identities }`, each with its fingerprint and
+  `IdentityTrust::NeedsDecision`, for a "New device" sheet with Accept.
+
+### XMPP
+
+`networks::xmpp` maps xenia-xmpp's records onto the same view records Matrix gives:
+
+- **Lists** (`lists.rs`): the engine's conversations (chats, groups, private messages in a
+  group), contact requests and group invitations, one `ConversationSummary` each with `id` the
+  address, rebuilt when the engine reports a change and coalesced (~24 ms) like Matrix's. A
+  request from someone I asked to be a contact is accepted on its own. Unread counts come from
+  read markers. Pins, their order, notification modes and drafts live on the device
+  (`state.rs`, `state.json` in the account's folder); archive is the engine's.
+- **Timelines** (`timeline.rs`): local history first, the server's archive (MAM) when it runs
+  out. Rows are built and laid out on the core's runtime with the shared rules
+  (`timeline/layout.rs`), coalesced (~12 ms). Corrections, retractions, reactions, replies,
+  receipts and markers update rows in place; text is XEP-0393 styling (`text::parse_styling`);
+  files are `MediaInfo` whose source is a handle naming the message (`xmpp-file:<id>`), never
+  the file's address, since an encrypted file's key is in it.
+- **Search** walks the history this device has.
+- **Accounts**: `AccountCredentials::Xmpp` signs in, `XmppSignUp` registers on a server
+  (in-band, with an optional invitation token), `XmppInviteLink` signs up from a scanned link.
+  `parse_onboarding_link` says what a scanned code is; `Messenger::sign_up_with_link`,
+  `redeem_contact_link` and `contact_link` act on them. Registration failures are
+  `RegistrationClosed`, `UsernameTaken`, `InvalidUsername`, `WeakPassword` and `InviteInvalid`.
+- **Capabilities** are said truthfully per account: push only when the server has a push app
+  server, attachments only with an upload service; no marked-unread, message pins, reports,
+  permalinks or people search.
+- **The session lock.** Only one process runs an account's XMPP session: two would each
+  advance the OMEMO ratchets and archive cursors behind the other's back. Whoever runs it holds
+  `session.lock` (an exclusive file lock) in the account's folder. The app takes it when it
+  connects and lets go while paused; an extension waits two seconds at most.
 
 ### Organizing
 
@@ -150,9 +183,13 @@ Generated into `apple/XeniaCore/Generated`; the Rust doc comments are the refere
   `set_identity_trust`, `load_avatar`, `load_thumbnail`, `load_media`, `save_media`,
   `link_preview`.
 - `search_messages(query, SearchScope::Accounts { accounts, kind } | Conversation, filters)`.
+- XMPP: `sign_up_with_link(link, username, password, appearance)`,
+  `redeem_contact_link(account, link)`, `contact_link(account)`, and the free function
+  `parse_onboarding_link(text)`.
 - Extensions: `saved_accounts(secrets)`, `push_account(secrets, payload_account_id)`,
-  `open_push_decoder(config, secrets, extension, account_id)`, `open_share_session(config,
-  secrets)`; `network_capabilities(network)` for the Add Account screen.
+  `open_push_decoder(config, secrets, extension, account_id)` (`describe` for Matrix pushes,
+  `fetch_new_messages` for XMPP ones), `open_share_session(config, secrets)`;
+  `network_capabilities(network)` for the Add Account screen.
 
 ## Why the whole list, not diffs
 
@@ -195,6 +232,25 @@ conversations read since they arrived leave Notification Center (`Notifier.clear
 throttles background pushes and skips them for an app swiped away, so the same sweep also runs on
 the first room list after Xenia comes to the front.
 
+XMPP accounts push through the server's push app server (Quark's on `push.<domain>`, found
+through disco#items: a `pubsub/push` component offering `register-push-apns`). After every
+connect, and so on every launch, the account registers this device there with the XEP-0050
+command (the APNs token in hex, a device id that's the account's ID, the bundle ID as topic,
+`sandbox` for Xcode builds and `production` otherwise, and the account's ID as its opaque
+`account` label, never the address) and enables XEP-0357 on its own server with the node and
+secret the app server answered. The app server signs wake-ups for the same gateway's
+`/api/xmpp`, which forwards the label as `account_id`, exactly as a Matrix push names its
+account. Removing the account sends `unregister-push-apns`. A server without an app server has
+no push for that account (`capabilities.push` is false), and it's looked up once per server,
+not on every launch.
+
+An XMPP push names no message. The extension's `fetch_new_messages` takes the account's session
+lock (giving up at once with `gave_up` when the app holds it: the app announces the message
+itself), connects, lets the engine catch up on the archive from its cursor (bounded) and
+decrypt OMEMO, waits a few seconds at most, disconnects, and words what arrived with the same
+`IncomingMessage` records. The extension uses the app's resource, so its session replaces the
+app's paused one; the app starts afresh when it resumes and catches up from the archive.
+
 The homeserver pushes every group message its rules allow; the device narrows that with
 `effective_mode` (public rooms and, with the Rooms setting off, all groups notify only for
 mentions unless a room has its own mode). Without Apple's filtering entitlement the extension
@@ -228,6 +284,11 @@ alone, and removing the account removes it. A share that fails partway can be tr
 up where it stopped, or handed to the app the same way. The sheet says success only once the
 server has everything, or once the outbox holds what's left.
 
+XMPP accounts are in the sheet too: their conversations come from the engine's database, and
+sending takes the account's session lock and connects for as long as the share takes. Files
+upload from disk as they're read (encrypted with AES-GCM when the conversation is), so XMPP
+shares never go to the outbox.
+
 ## Storage and secrets
 
 The registry of accounts (`accounts/registry.rs`: ID, network, the person's name, color, symbol
@@ -243,6 +304,11 @@ passphrase. The passphrase and the session tokens live in the secret store under
 own key (`xenia.session.v1.<account id>`). Files saved for Quick Look and sharing live in
 `<cache>/files/<account id>`. Removing an account deletes its folder, its files, its secret and
 its outbox entries, and nothing of any other account's.
+
+An XMPP account's session secret is a small record naming its address; the password is in the
+secret store under xenia-xmpp's own key. Its folder (`<data>/xmpp/<account id>`) holds the
+engine's database, the OMEMO keys beside it, `state.json` and `session.lock`; downloaded files
+are cached in `<cache>/xmpp/<account id>/media`.
 
 An account is saved as being added (`pending`) before its sign-in starts, and as added once it's
 done; one still being added at launch is dropped, unless its sign-in got as far as saving its
@@ -282,7 +348,14 @@ builds use thin LTO.
 - Swift Testing (`apple/Tests/`): the app's words (`Copy`, `SettingsCopy`, `TimeFormat`), the
   session gate at sign-in, mention suggestions, poll votes, attachments, BlurHash, iCloud settings
   sync and the iPhone timeline layout.
-- `node --test` in `services/push-gateway`: payloads, APNs environments, provider tokens and
-  which failures drop a pusher.
+- `cargo test -p xenia-core` also runs the XMPP adapter against real Quark servers
+  (`networks/xmpp/tests.rs`, through `xenia_xmpp::testkit`; skipped without a Quark binary at
+  `QUARK_BIN`): two XMPP accounts on one Messenger and their lists, OMEMO chats and timeline
+  rows through corrections, reactions, replies and retractions, sign-up openly and by
+  invitation, contact codes, undecided devices, push app server registration with a stand-in
+  gateway, and the extension fetching while the app holds the session or doesn't.
+- `cargo test -p xenia-xmpp`: the engine against Quark (see its README).
+- `node --test` in `services/push-gateway`: payloads, APNs environments, provider tokens,
+  which failures drop a pusher, and the XMPP relay's signatures and account labels.
 - CI (`.github/workflows/ci.yml`) runs rustfmt, clippy and the core's tests on Linux, the push
   gateway's tests, and a build of the Mac app.

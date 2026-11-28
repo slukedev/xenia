@@ -1,13 +1,13 @@
 //! Xenia's shared engine.
 //!
 //! Everything a Xenia app needs that isn't drawing pixels lives here: every account on the device
-//! whatever its network (Matrix today, XMPP next), each network's engine, the lists across them
+//! whatever its network (Matrix and XMPP), each network's engine, the lists across them
 //! and the rules for which conversation goes where, timelines already grouped into runs of
 //! bubbles, rich text parsed into blocks, mentions, search, threads, encryption and the decision
 //! of when something deserves a notification. The app holds one `Messenger`.
 //!
 //! Each platform's app (SwiftUI today; Jetpack Compose, WinUI or GTK later) renders what this
-//! crate hands it and calls back into it. The apps never see the Matrix SDK. Three rules keep the
+//! crate hands it and calls back into it. The apps never see a network's SDK. Three rules keep the
 //! boundary clean:
 //!
 //! 1. **Data out, decisions in here.** Records crossing the boundary are view-ready: a room's
