@@ -39,6 +39,7 @@ use crate::{
     config::{ServerAddress, SrvRecord, SrvResolver, Transport},
     error::XmppError,
     limits::is_loopback_host,
+    nesting::DepthLimit,
     tls::{TlsConfigs, classify_handshake_error},
 };
 
@@ -499,16 +500,22 @@ impl SecureConnector {
         match target.transport {
             Transport::DirectTls => {
                 let (tls, binding) = handshake(self.tls.direct.clone(), tcp, domain).await?;
-                let stream: BoxedStream = Box::new(Injector::new(BufStream::new(tls), self.nonzas.clone()));
+                let stream: BoxedStream =
+                    Box::new(Injector::new(DepthLimit::new(BufStream::new(tls)), self.nonzas.clone()));
                 let pending = xmlstream::initiate_stream(stream, ns::JABBER_CLIENT, header(), timeouts)
                     .await
                     .map_err(XmppError::unreachable)?;
                 Ok((pending, binding, true))
             }
             Transport::StartTls => {
-                let pending = xmlstream::initiate_stream(BufStream::new(tcp), ns::JABBER_CLIENT, header(), timeouts)
-                    .await
-                    .map_err(XmppError::unreachable)?;
+                let pending = xmlstream::initiate_stream(
+                    DepthLimit::new(BufStream::new(tcp)),
+                    ns::JABBER_CLIENT,
+                    header(),
+                    timeouts,
+                )
+                .await
+                .map_err(XmppError::unreachable)?;
                 let (features, mut stream) = pending
                     .recv_features::<xmlstream::FallibleStreamElement>()
                     .await
@@ -531,9 +538,10 @@ impl SecureConnector {
                         }
                     }
                 }
-                let tcp = stream.into_inner().into_inner();
+                let tcp = stream.into_inner().into_inner().into_inner();
                 let (tls, binding) = handshake(self.tls.starttls.clone(), tcp, domain).await?;
-                let stream: BoxedStream = Box::new(Injector::new(BufStream::new(tls), self.nonzas.clone()));
+                let stream: BoxedStream =
+                    Box::new(Injector::new(DepthLimit::new(BufStream::new(tls)), self.nonzas.clone()));
                 let pending = xmlstream::initiate_stream(stream, ns::JABBER_CLIENT, header(), timeouts)
                     .await
                     .map_err(XmppError::unreachable)?;
@@ -545,7 +553,8 @@ impl SecureConnector {
                         message: "plaintext is only allowed to loopback in tests".into(),
                     });
                 }
-                let stream: BoxedStream = Box::new(Injector::new(BufStream::new(tcp), self.nonzas.clone()));
+                let stream: BoxedStream =
+                    Box::new(Injector::new(DepthLimit::new(BufStream::new(tcp)), self.nonzas.clone()));
                 let pending = xmlstream::initiate_stream(stream, ns::JABBER_CLIENT, header(), timeouts)
                     .await
                     .map_err(XmppError::unreachable)?;

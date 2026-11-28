@@ -25,6 +25,7 @@ mod mam;
 mod marks;
 pub mod models;
 mod muc;
+mod nesting;
 pub mod omemo;
 pub mod payloads;
 mod pep;
