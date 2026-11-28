@@ -18,6 +18,8 @@ struct ConversationInfoView: View {
     @State private var trust: PersonTrust?
     @State private var isBlocked = false
     @State private var confirmingBlock = false
+    @State private var renaming = false
+    @State private var newName = ""
     @State private var error: String?
 
     var body: some View {
@@ -60,6 +62,20 @@ struct ConversationInfoView: View {
                 Section("Topic") {
                     Text(topic).textSelection(.enabled)
                 }
+            }
+
+            if can?.groupSettings == true, !room.isInvite, !room.isDm || room.renamesOnlyForMe {
+                Section {
+                    Button {
+                        newName = room.name
+                        renaming = true
+                    } label: {
+                        Label(Copy.renameEllipsis, systemImage: "pencil")
+                    }
+                } footer: {
+                    if room.renamesOnlyForMe { Text(Copy.renamesOnlyForYou) }
+                }
+                .infoRowButtons()
             }
 
             if can?.notificationModes == true {
@@ -194,6 +210,13 @@ struct ConversationInfoView: View {
                 if let matrix = model.matrix(ref.accountId) { Task { trust = await matrix.personTrust(userId: userID) } }
             }
         }
+        .alert(Copy.renameTitle, isPresented: $renaming) {
+            TextField(Copy.renamePlaceholder, text: $newName)
+            Button("Cancel", role: .cancel) {}
+            Button(Copy.rename) { rename(to: newName) }
+        } message: {
+            if room.renamesOnlyForMe { Text(Copy.renamesOnlyForYou) }
+        }
         .errorAlert("Something Went Wrong", message: $error)
         .sheet(isPresented: $addingPeople, onDismiss: reloadMembers) {
             NewConversationView(mode: .invite(ref), account: ref.accountId)
@@ -211,6 +234,18 @@ struct ConversationInfoView: View {
                 }
                 withAnimation(Theme.Motion.row) { isBlocked = blocked }
                 model.blockedCounts[ref.accountId] = nil
+            } catch {
+                self.error = Copy.error(error)
+            }
+        }
+    }
+
+    private func rename(to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != model.conversation(ref)?.name else { return }
+        Task {
+            do {
+                try await model.messenger.setConversationName(conversation: ref, name: trimmed)
             } catch {
                 self.error = Copy.error(error)
             }
