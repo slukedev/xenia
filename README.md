@@ -53,8 +53,8 @@ Windows and Linux can follow on the same core (see [docs/PLATFORMS.md](docs/PLAT
   and each account, which opens into its chats and rooms (⌘1 to ⌘9).
 - **XMPP**, through Xenia's own engine: stream management with resumption, carbons, message
   archives (MAM), group chats (MUC) with bookmarks, HTTP upload, reactions, replies, corrections,
-  retraction and moderation, delivery receipts and read markers, typing, avatars, blocking and
-  message styling. Sign in with an address and password (the server is found from the
+  retraction and moderation, delivery receipts and read markers, what you've read synced to your
+  other devices (with receipts off too), typing, avatars, blocking and message styling. Sign in with an address and password (the server is found from the
   address), or create an account on a server that allows it, by hand or from an invitation
   link or QR code. Scan Code on iPhone, or Use Invitation on the Mac, also reads contact codes,
   and each account has its own contact code to share. `xmpp:` links open in Xenia. The full
@@ -350,8 +350,6 @@ test.
 - OMEMO: only version 0.3, not OMEMO 2 (`urn:xmpp:omemo:2`).
 - Forwarding stays within the message's account: a message can't be forwarded to a conversation
   in another account.
-- XMPP read state: with Send Read Receipts off, Xenia sends no read markers, so what you've read
-  isn't synced to your other XMPP devices either.
 - XMPP group names: only a group's owners can rename it for everyone (XEP-0045). Anyone else's
   rename changes only the name they see, and Details says so.
 - Vendored libsignal: its post-quantum code (Kyber and SPQR) pulls in `libcrux-sha3`, which
