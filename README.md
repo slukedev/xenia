@@ -4,9 +4,9 @@
 
 <h1 align="center">Xenia</h1>
 
-<p align="center"><strong>Matrix made beautiful.</strong></p>
+<p align="center"><strong>All your chats in one app.</strong></p>
 
-<p align="center">A <a href="https://matrix.org">Matrix</a> messenger for iPhone and Mac, with one Rust engine underneath.</p>
+<p align="center">A <a href="https://matrix.org">Matrix</a> and <a href="https://xmpp.org">XMPP</a> messenger for iPhone and Mac, with one Rust engine underneath.</p>
 
 <p align="center">TestFlight here: <a href="https://testflight.apple.com/join/2mnCHzFs">https://testflight.apple.com/join/2mnCHzFs</a></p>
 
@@ -24,20 +24,50 @@
   <img src="docs/images/iphone-settings.png" width="200" alt="Settings on iPhone">
 </p>
 
-The engine, **xenia-core**, is Rust. It signs in, syncs, keeps the conversation list, turns
-timelines into ready-to-draw rows, parses rich text, searches an encrypted local index and decides
-what deserves a notification. Each platform draws it with its own toolkit: today that's SwiftUI
-on iPhone and Mac, and Android, Windows and Linux can follow on the same core (see
-[docs/PLATFORMS.md](docs/PLATFORMS.md)).
+Add your Matrix and XMPP accounts, as many as you have, and read them as one list or one
+account at a time. More networks can follow on the same design. Xenia works with any modern XMPP
+server, and especially well with [Quark](https://github.com/slukedev/quark), a Rust XMPP server.
+
+The engine, **xenia-core**, is Rust. It holds every account on the device, signs in and syncs,
+merges the conversation lists, turns timelines into ready-to-draw rows, parses rich text,
+searches and decides what deserves a notification. Matrix comes from the Matrix Rust SDK, XMPP
+from Xenia's own engine (`xenia-xmpp`, on tokio-xmpp) with OMEMO from `xenia-omemo`. Each
+platform draws it with its own toolkit: today that's SwiftUI on iPhone and Mac, and Android,
+Windows and Linux can follow on the same core (see [docs/PLATFORMS.md](docs/PLATFORMS.md)).
 
 ## Features
 
-- **Chats and Rooms.** Direct conversations in Chats; groups and public rooms in Rooms. Tabs with
-  unread badges on iPhone, a sidebar on the Mac (⌘1, ⌘2), or one list for everything (Settings >
-  Show Chats and Rooms Together). Each list has its own filter (All, Unread, Pinned) and find
-  field, and invitations wait at the top with Accept and Decline in the row.
-- **Conversations like Messages.** Bubbles that give as you scroll on iPhone, tails on the last of a run,
-  time headers after a pause, big emoji, rich text, mention pills, replies (swipe right on
+### Accounts and networks
+
+- **Several accounts at once**, Matrix and XMPP. Settings > Accounts adds, arranges and removes
+  them, and gives each a name, color and symbol and, if you like, a category such as Work or
+  Personal. With more than one account, each row carries a small badge in its account's color,
+  and the message field names the account you're writing from.
+- **Together or By Account** (Settings > Organize). Together is one list across every account,
+  with your categories as full-width buttons at the top, as in Mail: the chosen one is filled
+  with its color and named, the others show their symbol. By Account gives each account its own
+  page: on iPhone the accounts are labeled tabs at the bottom, with unread badges and a Search
+  button, and you swipe between them. On the Mac the sidebar lists All Messages, your categories
+  and each account, which opens into its chats and rooms (⌘1 to ⌘9).
+- **XMPP**, through Xenia's own engine: stream management with resumption, carbons, message
+  archives (MAM), group chats (MUC) with bookmarks, HTTP upload, reactions, replies, corrections,
+  retraction and moderation, delivery receipts and read markers, typing, avatars, blocking and
+  message styling. Sign in with an address and password; the server is found from the address.
+  The full list of XEPs is in [crates/xenia-xmpp](crates/xenia-xmpp/README.md).
+- **Quark.** Xenia's XMPP tests run against Quark, and Quark's push app server (on
+  `push.<domain>`) relays wake-ups to Xenia's gateway, so Xenia can notify you while it's
+  closed.
+
+### Conversations
+
+- **Filters and find.** The filter menu picks All, Unread or Pinned, and Chats, Rooms or both;
+  the filter in effect shows as chips under the title, each removable on its own. Mark All as
+  Read is in the same menu. Each list has a find field, and invitations wait at the top with
+  Accept and Decline in the row.
+- **Archive** a conversation from its row; it waits under Archived above the list, and its
+  unread count stops calling for attention.
+- **Conversations like Messages.** Bubbles that give as you scroll on iPhone, tails on the last of
+  a run, time headers after a pause, big emoji, rich text, mention pills, replies (swipe right on
   iPhone), Tapback-style reactions (double-click or double-tap a message), edits (↑ on the Mac),
   deletes, pins, typing dots, a New Messages line, jump to latest, Delivered and Read.
 - **Photos, videos and files** open in Quick Look from the bubble, with every other attachment in
@@ -46,40 +76,68 @@ on iPhone and Mac, and Android, Windows and Linux can follow on the same core (s
   the Mac they drag out to Finder or Mail. Send by pasting or dropping a photo or file on the
   message field (or on a conversation in the Mac sidebar), or with the camera on iPhone.
 - **Pins.** Pinned conversations sit above the list as big photos, as in Messages. Drag one to
-  reorder them; the order is saved with your account, so every device (and other Matrix apps)
-  shows the same one. On the Mac, Control-Tab moves through the list.
-- **Threads** open over the conversation, the way Messages opens inline replies, and close back to
-  the same place. Every conversation lists its threads (⇧⌘T on the Mac).
-- **Your mentions** in a group or room are a click away (⇧⌘M on the Mac): every message that mentions
-  you, newest first, from the server and, for encrypted rooms, from this device.
-- **Polls**, started from "+": tap a choice to vote, see who chose what, and end the poll if you
-  asked. Results can stay hidden until it ends, and a poll can allow several answers.
-- **Forward, Copy Link and Report** in every message's menu, and text in a bubble can be selected.
-- **Matrix links open in Xenia.** A link to a person opens your chat with them, a room link opens
-  or offers to join the room, and a message link jumps to the message. `matrix:` links from other
-  apps open Xenia too.
-- **Search Everything** (⌘K) finds conversations, people and public rooms on your server, words
-  in messages and the app's own actions, all from the keyboard: the server's search for
-  unencrypted rooms and a local encrypted index for end-to-end encrypted ones, merged.
-- **Search in Conversation** (⌘F) searches one chat back to its very first message, including
-  encrypted history this device never downloaded, with filters for who sent it, mentions of you,
-  photos, videos, files, links, audio, polls and dates. Typed filters work too: `from:maya`,
-  `has:link`, `@me`, `before:2024-05-01`. On the Mac the results sit beside the conversation and
-  the arrow keys step through them.
-- **Mentions** are suggested as you type "@" (Tab takes one on the Mac), sent as pills with
-  `m.mentions`, highlighted when they're about you, and Time Sensitive when they notify.
-- **Notifications** that reply and mark as read from the banner, badge the icon, follow your
-  settings and keywords, and clear once a conversation is read anywhere. They arrive while Xenia
-  is closed: the server pushes IDs only, and a Notification Service Extension decrypts the message
-  on the device. On iPhone, pulling one down shows the conversation and lets you reply there.
+  reorder them. On Matrix the order is saved with your account, so every device (and other
+  Matrix apps) shows the same one; on XMPP it's kept on the device. On the Mac, Control-Tab
+  moves through the list.
+- **Search Everything** (⌘K) finds conversations, people, words in messages and the app's own
+  actions in every account, all from the keyboard. On Matrix it also finds public rooms on your
+  server, and merges the server's search for unencrypted rooms with a local encrypted index for
+  end-to-end encrypted ones.
+- **Search in Conversation** (⌘F) searches one chat. On Matrix it goes back to the very first
+  message, including encrypted history this device never downloaded, with filters for who sent
+  it, mentions of you, photos, videos, files, links, audio, polls and dates. Typed filters work
+  too: `from:maya`, `has:link`, `@me`, `before:2024-05-01`. On XMPP it searches the history this
+  device has. On the Mac the results sit beside the conversation and the arrow keys step through
+  them.
+- **Mentions** are suggested as you type "@" (Tab takes one on the Mac), highlighted when they're
+  about you (in XMPP groups, your nickname), and Time Sensitive when they notify. On Matrix
+  they're sent as pills with `m.mentions`.
+- **Forward** from every message's menu, and text in a bubble can be selected. Matrix messages
+  also have Copy Link and Report.
+- **Matrix extras.** Threads open over the conversation, the way Messages opens inline replies,
+  and every conversation lists its threads (⇧⌘T on the Mac). Your mentions in a room are a click
+  away (⇧⌘M): every message that mentions you, newest first, from the server and, for encrypted
+  rooms, from this device. Polls start from "+": tap a choice to vote, see who chose what, and
+  end the poll if you asked; results can stay hidden until it ends, and a poll can allow several
+  answers. Matrix links open in Xenia: a person's opens your chat with them, a room's opens or
+  offers to join the room, a message's jumps to the message, and `matrix:` links from other apps
+  open Xenia too.
+
+### Encryption
+
+- **Matrix:** end-to-end encryption, cross-signing and key backup through the
+  [Matrix Rust SDK](https://github.com/matrix-org/matrix-rust-sdk). Verify by comparing emoji
+  with another of your devices or another person. Settings > Devices lists every session and
+  verifies, renames or signs out each one.
+- **XMPP:** OMEMO 0.3, the version Conversations, Monal, Dino and Gajim speak. A one-to-one chat
+  is encrypted by default once the contact has published devices, and members-only groups that
+  show real addresses encrypt for every member. A message that can't be encrypted in an encrypted
+  conversation isn't sent in the clear. It's built on Signal's libsignal v0.74.1, vendored with small
+  patches, and tested against Gajim's OMEMO implementation. Files in encrypted chats are
+  encrypted with AES-256-GCM as they upload and shared as `aesgcm://` links.
+- **Encrypted or not.** An open lock on the name at the top says a conversation isn't end-to-end
+  encrypted, and its details say which protocol protects it (Megolm or OMEMO) and, with several
+  accounts, which account it's sent from.
+
+### Notifications
+
+- **Notifications** that reply and mark as read from the banner, badge the icon with the unread
+  count of every account, and follow your settings. On Matrix they also follow your keywords and
+  clear once a conversation is read on another device.
+- **Push while Xenia is closed**, with no message text in the push: a Matrix server pushes IDs
+  only, and an XMPP push server only says that something arrived. For Matrix, a Notification
+  Service Extension fetches the message and decrypts it on the device, and on iPhone, pulling a
+  notification down shows the conversation and lets you reply there.
+
+### iPhone and Mac extras
+
 - **Share** (iPhone): Xenia is in the share sheet. Send text, links, photos, videos and files to
-  a conversation, with a message, and the conversations you write to most are suggested in the
-  sheet's top row. Anything too large to upload from the share sheet is sent the next time you
-  open Xenia.
-- **Verification** by comparing emoji with another of your devices or another person. Settings >
-  Devices lists every session and verifies, renames or signs out each one.
-- **iCloud** keeps settings the same on every device, and with Sign In on Your Other Devices, a new
-  Mac or iPhone signs itself in and unlocks with the recovery key from iCloud Keychain.
+  a conversation in any account, with a message, and the conversations you write to most are
+  suggested in the sheet's top row. Anything too large to upload from the share sheet is sent
+  the next time you open Xenia.
+- **iCloud** keeps settings the same on every device. With Sign In on Your Other Devices, a new
+  Mac or iPhone signs in to your Matrix accounts by itself and unlocks with the recovery key from
+  iCloud Keychain.
 - **Lock** (iPhone): Require Face ID when you come back, immediately or after a delay, and Hide in
   App Switcher.
 - **Shortcuts, Siri and Spotlight**: Send Message, Open Conversation, Search in Xenia, unread
@@ -87,13 +145,13 @@ on iPhone and Mac, and Android, Windows and Linux can follow on the same core (s
   message to Maya on Xenia" works with Siri. Spotlight finds conversations by name, address and
   photo (never their messages), and conversations you write to show up in Siri suggestions.
 - **Handoff**: the conversation open on your iPhone continues on your Mac, and back.
-- End-to-end encryption, cross-signing and key backup through the
-  [Matrix Rust SDK](https://github.com/matrix-org/matrix-rust-sdk).
 
 ## Getting started
 
 You need a Mac with Apple silicon, Xcode 27, Rust (through rustup), XcodeGen and Node.
 [CONTRIBUTING.md](CONTRIBUTING.md) lists exact versions and setup.
+
+### Matrix
 
 Everything runs against a local test server:
 
@@ -113,10 +171,79 @@ output lives in `target/`, which can be a symlink to a roomier disk.
 To sign with your own Apple developer team, copy `apple/Local.xcconfig.example` to
 `apple/Local.xcconfig`, set your team and a bundle ID it owns, and run `xcodegen` again.
 
+### XMPP
+
+For XMPP, run a local Quark. Build it from a checkout beside this one:
+
+```bash
+git clone https://github.com/slukedev/quark ../quark
+(cd ../quark && cargo build --release --locked --bin quark)
+```
+
+Xenia checks an XMPP server's certificate as it would any other, so give Quark one your Mac
+trusts. [mkcert](https://github.com/FiloSottile/mkcert) (`brew install mkcert`) makes one for
+`localhost`; for the iOS simulator, add mkcert's root to it as well:
+
+```bash
+mkdir -p target/quark-dev/certs
+mkcert -install
+mkcert -cert-file target/quark-dev/certs/localhost.crt -key-file target/quark-dev/certs/localhost.key localhost
+xcrun simctl keychain booted add-root-cert "$(mkcert -CAROOT)/rootCA.pem"   # with a simulator running
+```
+
+Then write a small config and start Quark from this repository's root (the paths in it are
+relative to where Quark starts):
+
+```bash
+cat > target/quark-dev/quark.toml <<'EOF'
+[server]
+data_dir = "target/quark-dev/data"
+
+[[host]]
+domain = "localhost"
+admins = ["luke@localhost"]
+[host.settings]
+sign_up = "open"
+
+[listen]
+c2s = ["127.0.0.1:5222"]
+c2s_tls = ["127.0.0.1:5223"]
+s2s = []
+s2s_tls = []
+http = ["127.0.0.1:5280"]
+https = ["127.0.0.1:5443"]
+
+[tls]
+cert_dir = "target/quark-dev/certs"
+
+[http]
+public_url = "https://localhost:5443"
+
+[turn]
+enabled = false
+EOF
+../quark/target/release/quark --config target/quark-dev/quark.toml
+```
+
+In another terminal, make accounts with `quark ctl`, which takes one JSON request on stdin:
+
+```bash
+for user in luke maya; do
+  printf '{"cmd":"account.create","args":{"host":"localhost","user":"%s","password":"a long password"}}' "$user" \
+    | ../quark/target/release/quark --config target/quark-dev/quark.toml ctl
+done
+```
+
+In Xenia, choose XMPP on the welcome screen (or Settings > Accounts > Add Account) and sign in
+as `luke@localhost` with that password.
+`invite.create` (`{"host":"localhost","role":"member","days":1}`) makes an invite link, and
+Quark's [docs/config.md](https://github.com/slukedev/quark/blob/main/docs/config.md) covers the
+rest of its settings, including its push app server.
+
 ### Test data
 
-The scripts in `scripts/dev/` act as the other people on the test server, so you can watch live
-updates and notifications arrive:
+The scripts in `scripts/dev/` act as the other people on the Matrix test server, so you can
+watch live updates and notifications arrive:
 
 ```bash
 node scripts/dev/say.mjs maya @luke "Hi"                     # a message from Maya
@@ -132,7 +259,8 @@ several answers.
 For push on the simulator, also run `node scripts/dev/push-gateway.mjs`: the server sends it
 pushes and it hands them to the simulator, with the same payloads the real gateway sends Apple.
 `simctl` skips notification extensions, so the notification shows generic text there;
-`-XeniaPushSelfTest "!room:server $event"` runs the extension's decoding inside the app instead.
+`-XeniaPushSelfTest "<account id> !room:server $event"` runs the extension's decoding inside
+the app instead.
 
 ### Launch arguments
 
@@ -140,51 +268,65 @@ Debug builds only:
 
 | Argument | Effect |
 | --- | --- |
-| `-XeniaDevSignIn user:password` | Signs in to the default server by itself |
-| `-XeniaResetSession YES` | Starts signed out |
+| `-XeniaDevSignIn user:password` | With no accounts, signs in to the default Matrix server by itself |
+| `-XeniaResetSession YES` | Starts with no accounts |
 | `-XeniaQuietNotifications YES` | No permission prompt, banners or badge |
-| `-XeniaSimulateNewDevice YES` | Forgets this device's session and signs in from iCloud Keychain, as a new device would |
+| `-XeniaSimulateNewDevice YES` | Forgets this device's accounts and signs in from iCloud Keychain, as a new device would |
 | `-XeniaNoCloud YES` | Never signs in from iCloud Keychain |
-| `-XeniaPushSelfTest "!room $event"` | Decodes a push as the notification extension does, then shows it |
+| `-XeniaPushSelfTest "<account id> !room $event"` | Decodes a Matrix push as the notification extension does, then shows it |
 | `-XeniaOpenRoom "Coffee Chat"` | Opens that conversation (by name or ID) once the list loads |
 | `XENIA_LOG=debug` (environment) | The core's log level |
 
 ## Architecture
 
-The core hands each app records that are ready to draw, the apps supply the words, and platform
-services such as the Keychain come in through traits. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-covers the boundary, how data flows, push, storage and the build.
-[docs/PLATFORMS.md](docs/PLATFORMS.md) covers bringing Xenia to Android, Windows and Linux.
+The app holds one `Messenger`, which owns every account of every network and works out the
+lists across them. The core hands each app records that are ready to draw, the apps supply the
+words, and platform services such as the Keychain come in through traits.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) covers the boundary, accounts and networks, how
+data flows, push, storage and the build. [docs/PLATFORMS.md](docs/PLATFORMS.md) covers bringing
+Xenia to Android, Windows and Linux.
 
 ## Tests
 
 ```bash
-cargo test -p xenia-core                                             # the core's rules: rich text, mentions, lists,
-                                                                     # notifications, timeline layout
+cargo test --workspace                                               # the core's rules, the account layer, the XMPP
+                                                                     # engine and OMEMO
+QUARK_BIN=../quark/target/release/quark cargo test --workspace       # also the tests against real Quark servers
+XENIA_OMEMO_INTEROP_PYTHON=/tmp/omemo-venv/bin/python \
+  cargo test -p xenia-omemo --test interop                           # OMEMO against Gajim's (needs oldmemo[xml])
 xcodebuild test -project apple/Xenia.xcodeproj -scheme "Xenia macOS" # Swift Testing: copy, time formats, sign-in,
-                                                                     # polls (or "Xenia iOS" in the simulator)
-cargo run -p xenia-core --example smoke -- photo.jpg                 # headless: signs in to the local server, sends
+                                                                     # lists, polls (or "Xenia iOS" in the simulator)
+cargo run -p xenia-core --example smoke -- photo.jpg                 # headless: signs in to the local Synapse, sends
                                                                      # a file, prints what the app hears
 (cd services/push-gateway && npm test)                               # the push gateway
 ```
+
+The Quark tests start a server of their own per test on free loopback ports, so they don't need
+the one from Getting started. Without a Quark binary they print a note and pass without running.
+[crates/xenia-omemo](crates/xenia-omemo/README.md) shows how to set up the Python for the Gajim
+test.
 
 ## Project layout
 
 | Path | What's there |
 | --- | --- |
-| `crates/xenia-core/` | The engine. `client.rs` (session, sync, actions), `rooms/` (the live list and its rules), `timeline/` (rows and their layout), `text/` (rich text, mentions, search snippets), `content.rs` (what an event says), `notifications.rs`, `search.rs`, `threads.rs`, `mentions.rs`, `media.rs`, `encryption.rs`. |
+| `crates/xenia-core/` | The engine. `messenger/` (every account and every action), `accounts/` (the registry, and the move from one session to accounts), `network.rs` (what a network implements), `networks/` (`matrix.rs`, and `xmpp/`, the adapter over xenia-xmpp), `client.rs` (the Matrix account: session, sync, actions), `lists.rs` and `organize.rs` (the lists across accounts, Together and By Account), `rooms/`, `timeline/` (rows and their layout), `text/` (rich text, mentions, search snippets), `content.rs`, `notifications.rs`, `push.rs`, `share.rs`, `search.rs`, `threads.rs`, `mentions.rs`, `media.rs`, `encryption.rs`. |
+| `crates/xenia-xmpp/` | The XMPP engine: one account's connection, contacts, chats, group chats, files, push registration and local history, on tokio-xmpp. |
+| `crates/xenia-omemo/` | OMEMO 0.3 for the XMPP engine, over the vendored libsignal. |
 | `crates/uniffi-bindgen/` | Generates the Swift (and later Kotlin) bindings. |
+| `third_party/libsignal/` | Signal's libsignal v0.74.1, vendored with the patches OMEMO 0.3 needs (see its README). |
+| `third_party/xmpp-parsers/` | xmpp-parsers 0.23.0, vendored with one stream management fix until a release has it. |
 | `apple/project.yml` | The Xcode project, generated by XcodeGen. |
 | `apple/XeniaCore/` | The generated Swift bindings, built as a framework. |
-| `apple/Shared/` | SwiftUI for both platforms: `App/` (model, navigation, notifications), `Lists/`, `Conversation/`, `Threads/`, `Mentions/`, `Search/`, `Compose/`, `Info/`, `Settings/`, `SignIn/`, `Design/` (tokens), `Copy/` (every sentence). |
-| `apple/iOS/`, `apple/macOS/` | Each platform's shell: iPhone tabs; the Mac split view, menu bar commands and Settings window. |
+| `apple/Shared/` | SwiftUI for both platforms: `App/` (model, navigation, notifications), `Lists/`, `Conversation/`, `Threads/`, `Mentions/`, `Search/`, `Compose/`, `Info/`, `Settings/` (including Accounts and Organize), `SignIn/`, `Design/` (tokens), `Copy/` (every sentence). |
+| `apple/iOS/`, `apple/macOS/` | Each platform's shell: the iPhone list and its account pages; the Mac split view, menu bar commands and Settings window. |
 | `apple/NotificationService/`, `apple/NotificationConversation/` | The notification extensions: decrypting pushes, and the conversation you see when you pull a notification down. |
 | `apple/ShareExtension/` | The share extension (iPhone): sending what other apps share to a conversation. |
 | `apple/Tests/` | Swift Testing tests. |
 | `apple/Privacy/` | The privacy manifest the app and its extensions ship (required-reason APIs; no tracking, nothing collected). |
 | `scripts/apple/` | The Rust build step Xcode runs, and the script that exports the icon's PNGs. |
 | `scripts/dev/` | The local homeserver and test data. |
-| `services/push-gateway/` | Xenia's push gateway (Vercel): homeserver pushes to Apple. |
+| `services/push-gateway/` | Xenia's push gateway (Vercel): homeserver pushes and XMPP push server wake-ups to Apple. |
 | `docs/` | Architecture, other platforms, and the notification filtering request. |
 
 ## Known limits
@@ -192,6 +334,18 @@ cargo run -p xenia-core --example smoke -- photo.jpg                 # headless:
 - **Push gateway:** Xenia's builds push through Xenia's gateway (`services/push-gateway`, on
   Vercel), which holds the APNs key. A fork that ships under its own bundle ID needs its own
   gateway and key; see [its README](services/push-gateway/README.md).
+- **XMPP push** needs the account's server to offer a push app server that relays to Xenia's
+  gateway, as Quark's does once the gateway has its relay secret (see
+  [the gateway's README](services/push-gateway/README.md#xmpp)). An account on a server without
+  one gets no pushes, so Xenia notifies for it only while it runs.
+  XMPP pushes say only "New Message" for now: the core can fetch and decrypt what arrived
+  (`fetch_new_messages`), but the notification extension doesn't call it yet.
+- **XMPP sign-up:** the engine can create accounts (in-band registration, invite links and QR
+  codes), but the app's Create Account and Scan Code aren't switched on yet. Sign in with an
+  account you already have.
+- **OMEMO:** only version 0.3 for now, not OMEMO 2 (`urn:xmpp:omemo:2`). The app doesn't list
+  a contact's OMEMO devices or their fingerprints yet, so new devices are trusted as they appear
+  (Blind Trust Before Verification).
 - **Silencing pushes:** without Apple's notification filtering entitlement, a pushed message the
   device's settings keep quiet still lands in Notification Center, silently. See
   [docs/notification-filtering-request.md](docs/notification-filtering-request.md).
@@ -203,11 +357,11 @@ cargo run -p xenia-core --example smoke -- photo.jpg                 # headless:
   Assistant. While Xenia runs, even with its windows closed, notifications show the full message.
 - **Sharing on the Mac:** Xenia isn't in the Mac's share menu yet; the share extension is
   iPhone only.
-- **Web sign-in:** servers that only allow signing in through their website (OIDC-only) aren't
-  supported yet. Xenia says so on the sign-in screen before you try.
+- **Web sign-in:** Matrix servers that only allow signing in through their website (OIDC-only)
+  aren't supported yet. Xenia says so on the sign-in screen before you try.
 - **Search history:** Search Everything's message index fills as this device receives and
-  decrypts messages; Search in Conversation reads further back by walking the conversation's
-  history, which takes longer in very long encrypted conversations.
+  decrypts messages; on Matrix, Search in Conversation reads further back by walking the
+  conversation's history, which takes longer in very long encrypted conversations.
 - **Mac debug builds** are signed to run locally, so they keep the session in a file in the app's
   container instead of the Keychain, and settings sync and iCloud sign-in work in release builds
   only.
@@ -220,6 +374,9 @@ code style and pull requests. Please report security problems privately, as
 
 ## License
 
-Xenia is released under the [GNU General Public License v3.0](LICENSE).
+Xenia is released under the [GNU General Public License v3.0](LICENSE). The vendored libsignal in
+`third_party/libsignal` is under the GNU AGPL v3. Section 13 of the GPL v3 allows combining the
+two, and each part keeps its own license; [its README](third_party/libsignal/README.md) explains
+how the AGPL's terms are met. `third_party/xmpp-parsers` is under the Mozilla Public License 2.0.
 
-Xenia is an independent project made by me. AI (Opus 5.5) was used to assist me in the development of this app. It isn't made by, affiliated with or endorsed by The Matrix Foundation.
+Xenia is an independent project made by me. AI (Opus 5.5) was used to assist me in the development of this app. It isn't made by, affiliated with or endorsed by The Matrix Foundation or the XMPP Standards Foundation.

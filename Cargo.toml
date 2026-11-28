@@ -9,8 +9,8 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.96"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/reallukedev/xenia"
-homepage = "https://github.com/reallukedev/xenia"
+repository = "https://github.com/slukedev/xenia"
+homepage = "https://github.com/slukedev/xenia"
 
 [patch.crates-io]
 # tokio-xmpp's stanza types, with one fix: `h` on a stream management `<failed/>` is optional
