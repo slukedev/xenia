@@ -14,9 +14,9 @@ use std::sync::{
 use matrix_sdk::{
     Client, RoomState, SessionChange,
     notification_settings::RoomNotificationMode,
-    room::RoomMember,
+    room::{Receipts, RoomMember},
     ruma::{
-        OwnedUserId, RoomId, RoomOrAliasId, UserId,
+        OwnedEventId, OwnedUserId, RoomId, RoomOrAliasId, UserId,
         api::client::{
             receipt::create_receipt::v3::ReceiptType,
             room::{Visibility, create_room::v3::Request as CreateRoomRequest, create_room::v3::RoomPreset},
@@ -25,7 +25,6 @@ use matrix_sdk::{
         events::room::encryption::RoomEncryptionEventContent,
         events::{
             InitialStateEvent,
-            receipt::ReceiptThread,
             tag::{TagInfo, TagName},
         },
         serde::Raw,
@@ -115,6 +114,17 @@ impl Core {
     /// The receipt to send when marking something read: public, or private to my own devices.
     pub(crate) fn read_receipt(&self) -> ReceiptType {
         if self.public_receipts.load(Ordering::Relaxed) { ReceiptType::Read } else { ReceiptType::ReadPrivate }
+    }
+}
+
+/// What marking a conversation read up to `latest` sends, in one request: the read receipt
+/// (`receipt`, public or private) and the fully-read marker, so my other devices and the next
+/// visit agree on what's read whether or not the people in it are told.
+pub(crate) fn read_up_to(receipt: ReceiptType, latest: OwnedEventId) -> Receipts {
+    let receipts = Receipts::new().fully_read_marker(latest.clone());
+    match receipt {
+        ReceiptType::Read => receipts.public_read_receipt(latest),
+        _ => receipts.private_read_receipt(latest),
     }
 }
 
@@ -996,7 +1006,7 @@ impl MatrixAccount {
                 room.set_unread_flag(false).await?;
             }
             if let Some(event_id) = latest_event_id(&room).await {
-                room.send_single_receipt(core.read_receipt(), ReceiptThread::Unthreaded, event_id).await?;
+                room.send_multiple_receipts(read_up_to(core.read_receipt(), event_id)).await?;
             }
             hub.refresh(&room_id);
             Ok(())
@@ -1397,6 +1407,19 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn reading_with_receipts_off_still_tells_my_own_devices() {
+        let latest = OwnedEventId::try_from("$latest:localhost").expect("event id");
+        let private = read_up_to(ReceiptType::ReadPrivate, latest.clone());
+        assert_eq!(private.private_read_receipt.as_ref(), Some(&latest));
+        assert_eq!(private.fully_read.as_ref(), Some(&latest));
+        assert_eq!(private.public_read_receipt, None, "nobody else learns it");
+        let public = read_up_to(ReceiptType::Read, latest.clone());
+        assert_eq!(public.public_read_receipt.as_ref(), Some(&latest));
+        assert_eq!(public.fully_read.as_ref(), Some(&latest));
+        assert_eq!(public.private_read_receipt, None);
+    }
 
     #[derive(Default)]
     struct Secrets(Mutex<HashMap<String, String>>);

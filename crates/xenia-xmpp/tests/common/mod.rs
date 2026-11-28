@@ -385,6 +385,41 @@ impl Client {
         .await
     }
 
+    /// Waits until nothing in `conversation` is unread, as when another device read it.
+    pub async fn wait_until_read(&self, conversation: &BareJid, what: &str) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let conversation = self.account.conversation(conversation).await.expect("reads");
+            if conversation.is_some_and(|c| c.unread_count == 0) {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The server's read position (XEP-0490) for `conversation`, as a stanza-id and its `by`.
+    pub async fn read_position(&self, conversation: &BareJid) -> Option<(String, String)> {
+        let items = self
+            .account
+            .pep_items(None, "urn:xmpp:mds:displayed:0", Some(conversation.as_str()))
+            .await
+            .unwrap_or_default();
+        items.iter().find(|(id, _)| id.as_deref() == Some(conversation.as_str())).and_then(|(_, displayed)| {
+            let sid = displayed.get_child("stanza-id", "urn:xmpp:sid:0")?;
+            Some((sid.attr("id")?.to_owned(), sid.attr("by")?.to_owned()))
+        })
+    }
+
+    /// Waits until the server has `stanza_id` as the read position of `conversation`.
+    pub async fn wait_for_read_position(&self, conversation: &BareJid, stanza_id: &str) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while self.read_position(conversation).await.is_none_or(|(id, _)| id != stanza_id) {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for the read position {stanza_id}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     pub async fn wait_connected(&mut self) {
         if self.account.connection_state() == ConnectionState::Connected {
             return;

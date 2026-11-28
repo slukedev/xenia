@@ -19,7 +19,6 @@ use std::{
 
 use futures_util::StreamExt;
 use matrix_sdk::room::edit::EditedContent;
-use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::{
     Room,
     attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo},
@@ -1059,14 +1058,7 @@ impl crate::network::TimelineEngine for MatrixTimeline {
             }
             let receipt = shared.core.read_receipt();
             let result = if shared.focus == TimelineFocus::Live {
-                // The receipt and the fully-read marker (so other devices and the next visit
-                // agree) go in one request.
-                let receipts = matrix_sdk::room::Receipts::new().fully_read_marker(latest.clone());
-                let receipts = match receipt {
-                    ReceiptType::Read => receipts.public_read_receipt(latest),
-                    _ => receipts.private_read_receipt(latest),
-                };
-                shared.timeline.send_multiple_receipts(receipts).await
+                shared.timeline.send_multiple_receipts(crate::client::read_up_to(receipt, latest)).await
             } else {
                 // A thread's newest reply says nothing about the rest of the conversation.
                 shared.timeline.send_single_receipt(receipt, latest).await.map(|_| ())

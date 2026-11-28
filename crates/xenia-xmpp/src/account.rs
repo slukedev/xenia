@@ -59,6 +59,8 @@ pub(crate) struct Runtime {
     pub own_availability: Option<(Availability, Option<String>)>,
     /// Outbox entries whose stanza is with the stream now.
     pub in_flight: HashSet<i64>,
+    /// Read positions are about to be sent (`displayed::send_soon`).
+    pub displayed_sending: bool,
 }
 
 pub(crate) struct Inner {

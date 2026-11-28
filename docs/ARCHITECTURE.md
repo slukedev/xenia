@@ -83,7 +83,8 @@ network, and is the only door the app needs.
   group), contact requests and group invitations, one `ConversationSummary` each with `id` the
   address, rebuilt when the engine reports a change and coalesced (~24 ms) like Matrix's. A
   request from someone I asked to be a contact is accepted on its own. Unread counts come from
-  read markers. Pins, their order and marked-unread follow the account to its other devices
+  how far each conversation is read, here or on another device of the account (XEP-0490; see
+  "Receipts"). Pins, their order and marked-unread follow the account to its other devices
   through a private PEP node (`urn:xenia:pins:0`, whitelist access, one item per conversation;
   see xenia-xmpp's `marks.rs`), saved first and sent when connected. Notification modes and
   drafts stay on the device on purpose (`state.rs`, `state.json` in the account's folder): a
@@ -127,8 +128,16 @@ network, and is the only door the app needs.
   1280 px on the long side) cached beside the download; other photo formats (HEIC) come whole
   up to 20 MB, as before; anything else isn't decoded at all.
 - **Receipts**: with "Send read receipts" off (`set_send_read_receipts`), neither delivery
-  receipts (XEP-0184) nor read markers (XEP-0333) go out; conversations are still marked read
-  here. The setting is saved in each account's `state.json`, so the extensions follow it too.
+  receipts (XEP-0184) nor read markers (XEP-0333) go out. Read state still follows the account
+  to its other devices either way, since only they learn it: XMPP publishes how far each
+  conversation is read to a private PEP node (XEP-0490, `urn:xmpp:mds:displayed:0`, see
+  xenia-xmpp's `displayed.rs`), and Matrix sends a private read receipt (`m.read.private`)
+  with the fully-read marker instead of a public one (`client::read_up_to`). The setting is
+  saved in each account's `state.json`, so the extensions follow it too. A conversation read on
+  another device clears its unread count here, which takes its notifications away as the list
+  updates (`nowRead`). The notification extension fetches the other devices' read positions
+  before the archive and leaves out what they already read, and the app doesn't announce a
+  message that arrives already read.
 - **Accounts**: `AccountCredentials::Xmpp` signs in, `XmppSignUp` registers on a server
   (in-band, with an optional invitation token), `XmppInviteLink` signs up from a scanned link.
   `parse_onboarding_link` says what a scanned code is; `Messenger::sign_up_with_link`,

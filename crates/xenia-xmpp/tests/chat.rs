@@ -225,6 +225,68 @@ async fn receipts_and_markers_stay_home_when_turned_off() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn with_receipts_off_what_one_device_reads_is_read_on_the_others() {
+    let server = quark_or_skip!();
+    let (mut phone, mut bob) = pair(&server).await;
+    let mut laptop = server.connect_device("alice", "alice-laptop").await;
+    phone.account.set_send_receipts(false);
+    laptop.account.set_send_receipts(false);
+    let (alice, bob_jid) = (phone.jid(), bob.jid());
+    let mut sent = Vec::new();
+    for body in ["one", "two"] {
+        sent.push(bob.account.send_message(&alice, body, SendOptions::default()).await.expect("sends"));
+        phone.wait_for_body(&bob_jid, body).await;
+        laptop.wait_for_body(&bob_jid, body).await;
+    }
+    let before = laptop.account.conversation(&bob_jid).await.expect("ok").expect("exists");
+    assert_eq!(before.unread_count, 2);
+
+    // Read on the phone: the laptop follows as it happens.
+    phone.account.mark_read(&bob_jid).await.expect("reads");
+    laptop.wait_until_read(&bob_jid, "read on the phone").await;
+    let (_, by) = laptop.read_position(&bob_jid).await.expect("a read position");
+    assert_eq!(by, alice.to_string(), "a stanza-id from my own archive");
+
+    // Read on the laptop while the phone is away: what the phone catches up on arrives read.
+    let phone_dir = server.dir.path().join("clients").join("alice");
+    phone.account.disconnect().await;
+    drop(phone);
+    sent.push(bob.account.send_message(&alice, "three", SendOptions::default()).await.expect("sends"));
+    let three = laptop.wait_for_body(&bob_jid, "three").await;
+    laptop.account.mark_read(&bob_jid).await.expect("reads");
+    laptop.wait_for_read_position(&bob_jid, three.stanza_id.as_deref().expect("a stanza-id")).await;
+    let mut phone = server.connect_in("alice", &phone_dir).await;
+    phone.account.set_send_receipts(false);
+    let caught_up = phone.account.conversation(&bob_jid).await.expect("ok").expect("exists");
+    assert_eq!(caught_up.unread_count, 0, "{caught_up:?}");
+    assert!(bodies(&phone, &bob_jid).await.contains(&"three".to_owned()));
+
+    // Read on the phone while it's offline: sent after its next connect.
+    sent.push(bob.account.send_message(&alice, "four", SendOptions::default()).await.expect("sends"));
+    phone.wait_for_body(&bob_jid, "four").await;
+    laptop.wait_for_body(&bob_jid, "four").await;
+    phone.account.disconnect().await;
+    phone.account.mark_read(&bob_jid).await.expect("reads offline");
+    assert_eq!(phone.account.conversation(&bob_jid).await.expect("ok").expect("exists").unread_count, 0);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(laptop.account.conversation(&bob_jid).await.expect("ok").expect("exists").unread_count, 1);
+    drop(phone);
+    let _phone = server.connect_in("alice", &phone_dir).await;
+    laptop.wait_until_read(&bob_jid, "read offline on the phone").await;
+
+    // Bob learned none of it. Receipts on again on the laptop, the next message is confirmed:
+    // anything for the earlier ones would have come before it.
+    laptop.account.set_send_receipts(true);
+    let loud = bob.account.send_message(&alice, "five", SendOptions::default()).await.expect("sends");
+    laptop.wait_for_body(&bob_jid, "five").await;
+    bob.wait_for_update("delivery receipt", loud.id, |m| m.delivered).await;
+    for quiet in &sent {
+        let stored = bob.account.message(quiet.id).await.expect("ok").expect("stored");
+        assert!(!stored.delivered && !stored.displayed, "{stored:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_archive_is_searched_by_words_on_the_server() {
     let server = quark_or_skip!();
     let (alice, mut bob) = pair(&server).await;

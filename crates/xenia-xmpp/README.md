@@ -36,7 +36,18 @@ let page = account.messages(&bob, None, 50).await?;
 - **Chats.** Carbons, archive catch-up after every connect and older pages on demand, stanza-id
   deduplication, receipts, read markers, typing, corrections, retractions, reactions, replies
   with fallbacks. `set_send_receipts(false)` keeps delivery receipts and read markers home;
-  `mark_read` still marks read here.
+  `mark_read` still marks read here and on our other devices (see Read positions).
+- **Read positions.** How far each conversation is read follows the account to its other
+  devices (XEP-0490, Message Displayed Synchronization), whatever `set_send_receipts` says:
+  it's no one else's business. A private PEP node, `urn:xmpp:mds:displayed:0`, set up like the
+  marks node below, holds one item per conversation named by its address, with the stanza-id
+  of the last message read as the archive holding the conversation gave it (our server's for
+  chats, the room's for group chats). `mark_read` saves the position first and sends it a
+  moment later when connected (a quick run of reads makes one publish per conversation), or
+  after the next connect. Other devices' positions arrive as they happen (`+notify`) and all at
+  once after a connect, before the archives catch up: everything up to the message they name
+  is read, and a position naming a message not fetched yet applies when it arrives. A position
+  read further here and not sent yet stays. `Conversation::last_read_ms` says how far that is.
 - **Search.** `search_archive` asks our own archive by words when the server offers it
   (XEP-0431, `can_search_archive`), newest first, without storing the results (one far back
   would leave a gap in the history). Group chat, encrypted, correction and retraction messages
@@ -156,6 +167,7 @@ builds whatever `XENIA_LOG` says. Debug builds keep them for development.
 | 0444 Message Reactions | | 0446 File Metadata Element | |
 | 0447 Stateless File Sharing | url-data sources | 0454 OMEMO Media Sharing | `aesgcm://` |
 | 0461 Message Replies | | 0431 Full Text Search in MAM | own archive |
+| 0490 Message Displayed Synchronization | receipts off too | | |
 
 ## Tests
 
@@ -166,15 +178,17 @@ cargo test -p xenia-xmpp
 Unit tests cover the pure rules (deduplication, authorship checks, sanitizers, migrations, link
 parsing, SASL choice, SRV order and fallback, the nonza injector, streamed AES-GCM against
 aes-gcm, file metadata, caps verification, device list parsing, marks and invitations in the
-database, mark parsing, archive search queries and which results count). The integration tests in
+database, mark and read position parsing, read positions in the database, archive search
+queries and which results count). The integration tests in
 `tests/` start a real Quark server per test on free loopback ports, with a certificate from a
 throwaway CA that the accounts trust through the injectable verifier, so TLS is checked for
 real. `tests/omemo.rs` covers encryption end to end (second devices and carbons, archives,
 trust, broken sessions, files, private rooms); `tests/engine.rs` private messages, room
 passwords, the outbox, SRV discovery, peer features, conversation marks across devices and
-removing the avatar; `tests/chat.rs` also receipts turned off and searching the archive by
-words; `tests/groups.rs` also invitations across a restart (one arriving from the archive)
-and renaming as owner; `tests/logging.rs` what the logs may hold. Build Quark first:
+removing the avatar; `tests/chat.rs` also receipts turned off, read positions across devices
+(live, after reconnecting, and read offline) and searching the archive by words;
+`tests/groups.rs` also invitations across a restart (one arriving from the archive), renaming
+as owner and a room's read position; `tests/logging.rs` what the logs may hold. Build Quark first:
 
 ```sh
 (cd /path/to/quark && cargo build --release --locked --bin quark)

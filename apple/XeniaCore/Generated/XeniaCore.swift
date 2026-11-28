@@ -1865,9 +1865,10 @@ public protocol MessengerProtocol: AnyObject, Sendable {
     func setOrganizeSettings(settings: OrganizeSettings) async throws  -> OrganizeSettings
     
     /**
-     * Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
-     * privately where the network can (Matrix), so only my own devices know; XMPP sends
-     * neither delivery receipts nor read markers then, and marks it read on this device.
+     * Whether reading a conversation tells the people in it. Off, Xenia still marks it read for
+     * my own devices only: Matrix sends a private read receipt and the fully-read marker; XMPP
+     * sends neither delivery receipts nor read markers, and keeps the read position in the
+     * account's private storage (XEP-0490), as it does with receipts on.
      */
     func setSendReadReceipts(enabled: Bool) 
     
@@ -3302,9 +3303,10 @@ open func setOrganizeSettings(settings: OrganizeSettings)async throws  -> Organi
 }
     
     /**
-     * Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
-     * privately where the network can (Matrix), so only my own devices know; XMPP sends
-     * neither delivery receipts nor read markers then, and marks it read on this device.
+     * Whether reading a conversation tells the people in it. Off, Xenia still marks it read for
+     * my own devices only: Matrix sends a private read receipt and the fully-read marker; XMPP
+     * sends neither delivery receipts nor read markers, and keeps the read position in the
+     * account's private storage (XEP-0490), as it does with receipts on.
      */
 open func setSendReadReceipts(enabled: Bool)  {try! rustCall() {
         uniffiCallStatus in
@@ -19355,7 +19357,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_messenger_set_organize_settings() != 43952) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_messenger_set_send_read_receipts() != 35832) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_send_read_receipts() != 51448) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_messenger_set_show_membership_changes() != 7490) {
