@@ -25,9 +25,10 @@ impl Messenger {
         *self.settings.notification_context.locked() = context;
     }
 
-    /// Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
-    /// privately where the network can (Matrix), so only my own devices know; XMPP sends
-    /// neither delivery receipts nor read markers then, and marks it read on this device.
+    /// Whether reading a conversation tells the people in it. Off, Xenia still marks it read for
+    /// my own devices only: Matrix sends a private read receipt and the fully-read marker; XMPP
+    /// sends neither delivery receipts nor read markers, and keeps the read position in the
+    /// account's private storage (XEP-0490), as it does with receipts on.
     pub fn set_send_read_receipts(&self, enabled: bool) {
         self.settings.public_receipts.store(enabled, Ordering::Relaxed);
         let engines = self.all_engines();

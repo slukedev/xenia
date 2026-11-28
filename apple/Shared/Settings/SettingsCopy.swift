@@ -272,7 +272,7 @@ enum SettingsCopy {
 
     static func readReceiptsFooter(_ on: Bool) -> String {
         on ? String(localized: "People see when you’ve read their messages.")
-           : String(localized: "People don’t see when you’ve read their messages.")
+           : String(localized: "People don’t see when you’ve read their messages. Your own devices still stay in sync.")
     }
 
     // MARK: Page status lines
