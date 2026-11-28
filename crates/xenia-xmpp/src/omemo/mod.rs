@@ -207,6 +207,14 @@ impl XmppAccount {
         Ok(out)
     }
 
+    /// How far I trust each device of an account I've exchanged keys with, by device id. Reads
+    /// only this device's trust store, so it's cheap enough to call whenever trust changes
+    /// ([`XmppEvent::DevicesChanged`]); devices never used aren't in it.
+    pub async fn known_device_trust(&self, jid: &BareJid) -> Result<std::collections::HashMap<u32, DeviceTrust>> {
+        let known = self.inner.omemo.devices(jid).await.map_err(engine_error)?;
+        Ok(known.into_iter().map(|device| (device.device_id, DeviceTrust::from(device.trust))).collect())
+    }
+
     /// Makes sure the engine knows a device's identity (from its bundle) before a trust change.
     async fn learn_device(&self, jid: &BareJid, device_id: u32) -> Result<()> {
         let known = self.inner.omemo.devices(jid).await.map_err(engine_error)?;

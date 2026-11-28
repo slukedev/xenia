@@ -29,7 +29,10 @@ use crate::{
     platform::{ClientConfig, SecretStore},
     push::PushRegistration,
     text::compose_message,
-    timeline::{MessageContent, Reader, TimelineFocus, TimelineListener, TimelineMessage, TimelineRow, TimelineUpdate},
+    timeline::{
+        MessageContent, Reader, SenderTrust, TimelineFocus, TimelineListener, TimelineMessage, TimelineRow,
+        TimelineUpdate,
+    },
     verification::VerificationPeer,
 };
 
@@ -374,6 +377,21 @@ async fn two_xmpp_accounts_share_one_list_and_talk_with_omemo() {
     let identities = app.messenger.encryption_identities(chat(&alice, "bob")).await.expect("devices");
     assert!(identities.iter().any(|i| i.owner == address("bob") && !i.is_mine && i.is_active));
     assert!(identities.iter().any(|i| i.is_mine));
+
+    // Rows say how far the sending device is trusted, and follow later decisions about it.
+    assert_eq!(hello.sender_trust, SenderTrust::Trusted, "blind trust before verification");
+    assert_eq!(mine.sender_trust, SenderTrust::NotApplicable, "sent from this device");
+    assert_eq!(reply.sender_trust, SenderTrust::Trusted);
+    let phone = identities.iter().find(|i| i.owner == address("bob")).expect("bob's device");
+    for (decided, shown) in
+        [(IdentityTrust::Distrusted, SenderTrust::Untrusted), (IdentityTrust::Verified, SenderTrust::Verified)]
+    {
+        app.messenger
+            .set_identity_trust(alice.id.clone(), phone.owner.clone(), phone.device_id.clone(), decided)
+            .await
+            .expect("decides");
+        alice_rows.message_until("the new trust", |m| m.id == reply.id && m.sender_trust == shown).await;
+    }
     drop((alice_view, bob_view));
 }
 

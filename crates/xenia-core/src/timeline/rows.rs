@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use matrix_sdk::deserialized_responses::{DeviceLinkProblem, VerificationLevel, VerificationState};
 use matrix_sdk::ruma::{
     OwnedUserId,
     events::{
@@ -17,8 +18,8 @@ use matrix_sdk_ui::timeline::{
 };
 
 use super::{
-    MediaInfo, MessageContent, NoteLine, PollAnswer, Reaction, Reader, ReplyPreview, ReplyState, RunPosition, TextKind,
-    ThreadSummary, TimelineMessage, layout::Raw,
+    MediaInfo, MessageContent, NoteLine, PollAnswer, Reaction, Reader, ReplyPreview, ReplyState, RunPosition,
+    SenderTrust, TextKind, ThreadSummary, TimelineMessage, layout::Raw,
 };
 use crate::{
     content::{Actor, Summary, html_of, mentions_me, summarize, summarize_msg_like},
@@ -159,6 +160,11 @@ fn event_row(id: String, event: &EventTimelineItem, cx: &Context<'_>) -> Option<
         is_edited,
         mentions_me,
         send_state,
+        sender_trust: if content.is_unable_to_decrypt() {
+            SenderTrust::NotApplicable
+        } else {
+            sender_trust(event.encryption_info().map(|info| &info.verification_state))
+        },
         reactions,
         reply: msg.in_reply_to.as_ref().map(|r| reply_preview(r, cx)),
         thread: thread_summary(msg, event.event_id().map(|e| e.as_str()), cx),
@@ -169,6 +175,23 @@ fn event_row(id: String, event: &EventTimelineItem, cx: &Context<'_>) -> Option<
         seen: None,
         is_highlighted: false,
     })))
+}
+
+/// How far the device that sent an event is trusted, from what the SDK recorded when decrypting
+/// it. Unencrypted events and local echoes have no encryption info.
+pub(crate) fn sender_trust(state: Option<&VerificationState>) -> SenderTrust {
+    match state {
+        None => SenderTrust::NotApplicable,
+        Some(VerificationState::Verified) => SenderTrust::Verified,
+        Some(VerificationState::Unverified(level)) => match level {
+            VerificationLevel::UnverifiedIdentity | VerificationLevel::None(DeviceLinkProblem::InsecureSource) => {
+                SenderTrust::Trusted
+            }
+            VerificationLevel::UnsignedDevice => SenderTrust::Unverified,
+            VerificationLevel::VerificationViolation | VerificationLevel::MismatchedSender => SenderTrust::Untrusted,
+            VerificationLevel::None(DeviceLinkProblem::MissingDevice) => SenderTrust::Unknown,
+        },
+    }
 }
 
 fn event_plays_as_gif(raw: &RawJson<AnySyncTimelineEvent>) -> bool {
@@ -497,6 +520,19 @@ mod tests {
             json!({ "msgtype": "m.video", "body": "", "url": "mxc://x/y", "fi.mau.gif": true })
         )));
         assert!(!event_plays_as_gif(&event(json!({ "msgtype": "m.video", "body": "", "url": "mxc://x/y" }))));
+    }
+
+    #[test]
+    fn matrix_trust_warns_where_element_does() {
+        let unverified = |level| sender_trust(Some(&VerificationState::Unverified(level)));
+        assert_eq!(sender_trust(None), SenderTrust::NotApplicable);
+        assert_eq!(sender_trust(Some(&VerificationState::Verified)), SenderTrust::Verified);
+        assert_eq!(unverified(VerificationLevel::UnverifiedIdentity), SenderTrust::Trusted);
+        assert_eq!(unverified(VerificationLevel::None(DeviceLinkProblem::InsecureSource)), SenderTrust::Trusted);
+        assert_eq!(unverified(VerificationLevel::UnsignedDevice), SenderTrust::Unverified);
+        assert_eq!(unverified(VerificationLevel::VerificationViolation), SenderTrust::Untrusted);
+        assert_eq!(unverified(VerificationLevel::MismatchedSender), SenderTrust::Untrusted);
+        assert_eq!(unverified(VerificationLevel::None(DeviceLinkProblem::MissingDevice)), SenderTrust::Unknown);
     }
 
     fn poll(votes: &[(&str, &[&str])], is_ended: bool, is_own: bool) -> (Vec<PollAnswer>, u32, bool) {

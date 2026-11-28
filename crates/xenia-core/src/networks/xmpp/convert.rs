@@ -20,7 +20,8 @@ use crate::{
     rooms::rules::{UnreadFacts, is_unread, scope_of, unread_kind},
     text::{first_name, is_jumbo_emoji, parse_styling, plain_text},
     timeline::{
-        MediaInfo, MessageContent, Reaction, Reader, ReplyPreview, ReplyState, RunPosition, TextKind, TimelineMessage,
+        MediaInfo, MessageContent, Reaction, Reader, ReplyPreview, ReplyState, RunPosition, SenderTrust, TextKind,
+        TimelineMessage,
     },
 };
 
@@ -347,7 +348,13 @@ pub(crate) struct RowContext<'a> {
     pub avatars: &'a HashMap<String, String>,
     /// The messages loaded, to quote replies from.
     pub loaded: &'a HashMap<xenia_xmpp::MessageId, Message>,
+    /// The trust store's current word on the devices messages came from, by owner and device.
+    /// A device missing here keeps the trust it had when its message arrived.
+    pub device_trust: &'a DeviceTrustMap,
 }
+
+/// Each account's devices I've exchanged keys with, and how far I trust each.
+pub(crate) type DeviceTrustMap = HashMap<BareJid, HashMap<u32, DeviceTrust>>;
 
 impl RowContext<'_> {
     fn name(&self, sender_id: &str, message: Option<&Message>) -> String {
@@ -365,6 +372,27 @@ impl RowContext<'_> {
 
     fn reader(&self, id: &str) -> Reader {
         Reader { user_id: id.to_owned(), name: self.name(id, None), avatar_url: self.avatars.get(id).cloned() }
+    }
+}
+
+/// Whose OMEMO device a message came from: mine for what I sent (from another device), else the
+/// sender's real address, when known.
+pub(crate) fn device_owner(message: &Message, me: &BareJid) -> Option<BareJid> {
+    if message.is_outgoing { Some(me.clone()) } else { message.sender.jid.clone() }
+}
+
+/// How far I trust the device a message came from: as the trust store says now, or as it said
+/// when the message arrived.
+pub(crate) fn sender_trust(message: &Message, me: &BareJid, current: &DeviceTrustMap) -> SenderTrust {
+    let Some(encryption) = message.encryption.filter(|e| !e.failed) else { return SenderTrust::NotApplicable };
+    let Some(device) = encryption.sender_device else { return SenderTrust::NotApplicable };
+    let now = device_owner(message, me).and_then(|owner| current.get(&owner)?.get(&device).copied());
+    match now.or(encryption.sender_trust) {
+        Some(DeviceTrust::Verified) => SenderTrust::Verified,
+        Some(DeviceTrust::BlindlyTrusted) => SenderTrust::Trusted,
+        Some(DeviceTrust::Undecided) => SenderTrust::Unverified,
+        Some(DeviceTrust::Distrusted) => SenderTrust::Untrusted,
+        None => SenderTrust::Unknown,
     }
 }
 
@@ -433,6 +461,11 @@ pub(crate) fn timeline_message(message: &Message, cx: &RowContext<'_>) -> Timeli
         is_edited: message.is_edited && !retracted,
         mentions_me: mentions_me(message, cx.my_nick),
         send_state: state,
+        sender_trust: if retracted {
+            SenderTrust::NotApplicable
+        } else {
+            sender_trust(message, cx.me, cx.device_trust)
+        },
         reactions,
         reply,
         thread: None,
@@ -790,6 +823,7 @@ mod tests {
             names: &names,
             avatars: &empty,
             loaded: &loaded,
+            device_trust: &DeviceTrustMap::new(),
         };
         timeline_message(message, &cx)
     }
@@ -827,6 +861,48 @@ mod tests {
         broken.encryption = Some(MessageEncryption { sender_device: Some(1), sender_trust: None, failed: true });
         assert_eq!(rows(&broken).content, MessageContent::Encrypted);
         assert_eq!(body_of(&broken), Body::Encrypted);
+    }
+
+    #[test]
+    fn the_sending_device_trust_follows_the_trust_store() {
+        let me = me();
+        let none = DeviceTrustMap::new();
+        let from = |device: Option<u32>, trust: Option<DeviceTrust>| {
+            let mut m = message(1, "hi", false);
+            m.encryption = Some(MessageEncryption { sender_device: device, sender_trust: trust, failed: false });
+            m
+        };
+        let plain = message(1, "hi", false);
+        assert_eq!(sender_trust(&Message { encrypted: false, ..plain }, &me, &none), SenderTrust::NotApplicable);
+        // Sent from this device, or not decrypted: nothing to say.
+        assert_eq!(sender_trust(&from(None, None), &me, &none), SenderTrust::NotApplicable);
+        let mut broken = from(Some(7), None);
+        broken.encryption.as_mut().expect("details").failed = true;
+        assert_eq!(sender_trust(&broken, &me, &none), SenderTrust::NotApplicable);
+
+        // What it was when it arrived, while the store has nothing newer.
+        let cases = [
+            (DeviceTrust::BlindlyTrusted, SenderTrust::Trusted),
+            (DeviceTrust::Verified, SenderTrust::Verified),
+            (DeviceTrust::Undecided, SenderTrust::Unverified),
+            (DeviceTrust::Distrusted, SenderTrust::Untrusted),
+        ];
+        for (arrived, shown) in cases {
+            assert_eq!(sender_trust(&from(Some(7), Some(arrived)), &me, &none), shown);
+        }
+        assert_eq!(sender_trust(&from(Some(7), None), &me, &none), SenderTrust::Unknown);
+
+        // Deciding later changes old messages too, by the sender's device.
+        let decided = DeviceTrustMap::from([(bob(), HashMap::from([(7, DeviceTrust::Distrusted)]))]);
+        assert_eq!(sender_trust(&from(Some(7), Some(DeviceTrust::Undecided)), &me, &decided), SenderTrust::Untrusted);
+        assert_eq!(sender_trust(&from(Some(8), Some(DeviceTrust::Undecided)), &me, &decided), SenderTrust::Unverified);
+        // My own messages from another device of mine are looked up under my address.
+        let mut mine = from(Some(7), Some(DeviceTrust::BlindlyTrusted));
+        mine.is_outgoing = true;
+        assert_eq!(sender_trust(&mine, &me, &decided), SenderTrust::Trusted);
+        let mine_decided = DeviceTrustMap::from([(me.clone(), HashMap::from([(7, DeviceTrust::Verified)]))]);
+        assert_eq!(sender_trust(&mine, &me, &mine_decided), SenderTrust::Verified);
+        assert_eq!(rows(&from(Some(7), Some(DeviceTrust::Undecided))).sender_trust, SenderTrust::Unverified);
     }
 
     #[test]
@@ -874,6 +950,7 @@ mod tests {
             names: &names,
             avatars: &empty,
             loaded: &loaded,
+            device_trust: &DeviceTrustMap::new(),
         };
         let row = timeline_message(&answer, &cx);
         let reply = row.reply.expect("a reply");
