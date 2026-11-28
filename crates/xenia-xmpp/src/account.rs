@@ -64,6 +64,9 @@ pub(crate) struct Runtime {
     /// The OMEMO versions whose bundle is about to be published again
     /// (`omemo::republish_bundle_soon`).
     pub bundles_pending: HashSet<xenia_omemo::Version>,
+    /// When device lists were last read again to vouch for a room sender's new device
+    /// (`omemo::listed_by_its_account`).
+    pub device_lists_checked: HashMap<BareJid, std::time::Instant>,
 }
 
 pub(crate) struct Inner {

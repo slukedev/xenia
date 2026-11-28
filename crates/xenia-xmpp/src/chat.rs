@@ -352,6 +352,12 @@ async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context) -> B
         let to = if group || cx.author.outgoing { cx.conversation.to_bare() } else { inner.me().clone() };
         let addressing = omemo::Addressing { to, group };
         let (decoded, enveloped) = match &cx.sender_account {
+            Some(sender)
+                if group && !cx.author.outgoing && !omemo::listed_by_its_account(inner, sender, message).await =>
+            {
+                tracing::info!("refusing a room message from a device its account doesn't list");
+                (Decoded::Failed, false)
+            }
             Some(sender) => omemo::decrypt(inner, sender, message, &addressing).await,
             None => (Decoded::Failed, false),
         };

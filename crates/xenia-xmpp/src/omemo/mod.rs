@@ -45,7 +45,9 @@ use std::sync::Arc;
 use jid::{BareJid, Jid};
 
 pub(crate) use devices::{list_version, maintain, on_device_list_event, publish_own};
-pub(crate) use messages::{Addressing, Decoded, Reach, decrypt, eme_hint, encrypt, is_encrypted};
+pub(crate) use messages::{
+    Addressing, Decoded, Reach, decrypt, eme_hint, encrypt, is_encrypted, listed_by_its_account,
+};
 pub use xenia_omemo::{DEVICE_LIST_NODE, Fingerprint, Version as OmemoVersion};
 
 use crate::{

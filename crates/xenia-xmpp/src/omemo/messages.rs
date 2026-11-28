@@ -92,6 +92,54 @@ pub(crate) async fn decrypt(
     (decode(inner, sender, message, to).await, enveloped)
 }
 
+/// How often a room sender's device list is read again for a device it doesn't list yet.
+const RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How many accounts' last re-reads are remembered.
+const MAX_RECHECKS: usize = 256;
+
+/// In a room, a message's account comes from the room's word (occupant presence or ids), not
+/// from the sender's own server. A device we know no identity for yet is only taken as that
+/// account's when the account's own device list names it: read from the cache, and again
+/// from the server (at most every half minute per account) when the cache doesn't.
+pub(crate) async fn listed_by_its_account(inner: &Arc<Inner>, sender: &BareJid, message: &Message) -> bool {
+    let sids: Vec<u32> = message
+        .payloads
+        .iter()
+        .filter_map(|p| {
+            if p.is("encrypted", v2::NS) {
+                v2::Encrypted::try_from(p.clone()).ok().map(|e| e.sid)
+            } else if p.is("encrypted", NS_OMEMO) {
+                parse_encrypted(p.clone(), inner.omemo.config()).ok().map(|e| e.header.sid)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let Ok(known) = inner.omemo.devices(sender).await else { return false };
+    let new: Vec<u32> = sids.into_iter().filter(|sid| !known.iter().any(|d| d.device_id == *sid)).collect();
+    if new.is_empty() {
+        return true;
+    }
+    let listed = |devices: &Devices| new.iter().all(|sid| devices.contains(*sid));
+    if device_list(inner, sender, false).await.is_ok_and(|devices| listed(&devices)) {
+        return true;
+    }
+    let now = std::time::Instant::now();
+    {
+        let mut rt = inner.rt();
+        if rt.device_lists_checked.get(sender).is_some_and(|last| now.duration_since(*last) < RECHECK_INTERVAL) {
+            return false;
+        }
+        if rt.device_lists_checked.len() >= MAX_RECHECKS {
+            rt.device_lists_checked.retain(|_, last| now.duration_since(*last) < RECHECK_INTERVAL);
+        }
+        if rt.device_lists_checked.len() < MAX_RECHECKS {
+            rt.device_lists_checked.insert(sender.clone(), now);
+        }
+    }
+    device_list(inner, sender, true).await.is_ok_and(|devices| listed(&devices))
+}
+
 async fn decode(inner: &Arc<Inner>, sender: &BareJid, message: &Message, to: &Addressing) -> Decoded {
     let own_id = inner.omemo.device_id();
     let current = message

@@ -656,3 +656,82 @@ async fn replies_reactions_and_retractions_reach_devices_of_both_versions() {
     bob.wait_for_update("the retraction", at_bob.id, |m| m.retraction.is_some()).await;
     bob_old.wait_for_update("the retraction", at_bob_old.id, |m| m.retraction.is_some()).await;
 }
+
+/// Publishes `devices` as `who`'s device list in both versions, as a raw PEP publish.
+async fn publish_device_lists(who: &Client, devices: &[u32]) {
+    let v03: String = devices.iter().map(|id| format!("<device id='{id}'/>")).collect();
+    let lists = [
+        (
+            "eu.siacs.conversations.axolotl.devicelist",
+            format!("<list xmlns='eu.siacs.conversations.axolotl'>{v03}</list>"),
+        ),
+        ("urn:xmpp:omemo:2:devices", format!("<devices xmlns='urn:xmpp:omemo:2'>{v03}</devices>")),
+    ];
+    for (n, (node, list)) in lists.iter().enumerate() {
+        let iq = format!(
+            "<iq xmlns='jabber:client' type='set' id='list-{n}'><pubsub xmlns='http://jabber.org/protocol/pubsub'>\
+             <publish node='{node}'><item id='current'>{list}</item></publish></pubsub></iq>"
+        );
+        who.account.send_raw_for_tests(iq.parse().expect("iq")).await.expect("publishes");
+    }
+}
+
+// In rooms a message's account is the room's word for it. A first key exchange from a device
+// the account itself doesn't list used to be taken as that account's identity all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_room_member_s_new_device_counts_only_if_their_account_lists_it() {
+    let server = quark_or_skip!();
+    for user in ["alice", "carol"] {
+        server.create_user(user).await;
+    }
+    let mut alice = server.connect("alice").await;
+    let mut carol = server.connect("carol").await;
+    let carol_dir = tempfile::tempdir().expect("tempdir");
+    let mut carol_new = server.connect_in("carol", carol_dir.path()).await;
+    let team = room("vouched");
+    alice.account.create_room(&team, "alice", RoomOptions::default()).await.expect("creates");
+    alice.account.invite_to_room(&team, &carol.jid(), None, true).await.expect("invites");
+    let room_jid = team.clone();
+    carol
+        .wait_for("the invitation", |e| {
+            matches!(e, XmppEvent::RoomInvite { room, .. } if *room == room_jid).then_some(())
+        })
+        .await;
+    carol.account.join_room(&team, "carol", None).await.expect("joins");
+    carol_new.account.join_room(&team, "carol-too", None).await.expect("joins");
+    for client in [&mut alice, &mut carol_new] {
+        let account = client.account.clone();
+        let room = team.clone();
+        client
+            .wait_for("everyone in the room", |e| {
+                matches!(e, XmppEvent::OccupantsChanged { room: r } if *r == room)
+                    .then(|| account.occupants(&room))
+                    .filter(|o| o.len() == 3 && o.iter().all(|o| o.jid.is_some()))
+            })
+            .await;
+    }
+    let stanza =
+        carol_new.account.compose_for_tests(&team, "from a device nobody vouched for", None).await.expect("composes");
+    let new_id = carol_new.account.own_device_id();
+    drop(carol_new);
+    // Carol's account lists only her first device now; the message goes out under her nick.
+    publish_device_lists(&carol, &[carol.account.own_device_id()]).await;
+    carol.account.send_raw_for_tests(stanza).await.expect("sends");
+    let refused =
+        alice.wait_for_message("the refused message", &team, |m| m.encryption.is_some_and(|e| e.failed)).await;
+    assert!(refused.body.is_none());
+    assert!(
+        alice
+            .account
+            .omemo_devices(&carol.jid())
+            .await
+            .expect("devices")
+            .iter()
+            .all(|d| d.device_id != new_id || d.trust.is_none()),
+        "no identity was learned for it"
+    );
+
+    // Her listed device is fine.
+    carol.account.send_message(&team, "from my own device", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut alice, &team, "from my own device").await;
+}
