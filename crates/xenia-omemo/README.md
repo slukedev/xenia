@@ -52,4 +52,5 @@ python3 -m venv /tmp/omemo-venv && /tmp/omemo-venv/bin/pip install 'oldmemo[xml]
 XENIA_OMEMO_INTEROP_PYTHON=/tmp/omemo-venv/bin/python cargo test -p xenia-omemo --test interop
 ```
 
-Without the variable the interop test returns early and says so on stderr.
+Without the variable the interop test returns early (run with `--nocapture` to see it
+say so).
