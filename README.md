@@ -12,19 +12,31 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-conversation-dark.png">
-    <img src="docs/images/mac-conversation.png" width="820" alt="Xenia on the Mac: the conversation list beside an open conversation">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/mac-multi-account-dark.png">
+    <img src="docs/images/mac-multi-account.png" width="820" alt="Xenia on the Mac: every account in one list, with categories and accounts in the sidebar">
   </picture>
 </p>
 
 <p align="center">
-  <img src="docs/images/iphone-chats.png" width="200" alt="Rooms on iPhone">
-  <img src="docs/images/iphone-conversation.png" width="200" alt="A conversation on iPhone">
-  <img src="docs/images/iphone-thread.png" width="200" alt="A thread open over its conversation">
-  <img src="docs/images/iphone-settings.png" width="200" alt="Settings on iPhone">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-together-dark.png">
+    <img src="docs/images/iphone-together.png" width="200" alt="Every account in one list on iPhone, with category buttons at the top">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-by-account-dark.png">
+    <img src="docs/images/iphone-by-account.png" width="200" alt="One page per account, with a tab for each account at the bottom">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-conversation-encrypted-dark.png">
+    <img src="docs/images/iphone-conversation-encrypted.png" width="200" alt="An encrypted conversation that names the account the message will be sent from">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/iphone-devices-dark.png">
+    <img src="docs/images/iphone-devices.png" width="200" alt="A contact's devices with their fingerprints and trust">
+  </picture>
 </p>
 
-<p align="center">These screenshots predate the multi-account redesign: they show Xenia with a single Matrix account.</p>
+<p align="center">Mockups of the multi-account design, made without a Mac. Screenshots of the app will replace them.</p>
 
 Add your Matrix and XMPP accounts, as many as you have, and read them as one list or one
 account at a time. More networks can follow on the same design. Xenia works with any modern XMPP
