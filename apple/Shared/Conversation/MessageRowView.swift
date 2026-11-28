@@ -34,6 +34,9 @@ struct MessageRowView: View {
                     if message.sendState == .failed {
                         FailedButton(message: message)
                     }
+                    if message.isOwn, let concern = EncryptionCopy.senderDevice(message.senderTrust) {
+                        SenderDeviceMark(label: concern)
+                    }
                     BubbleWithTapbacks(message: message, tapback: tapback, readBy: readBy)
                         .overlay(alignment: .leading) {
                             if message.isOwn, message.sendState == .sending {
@@ -51,6 +54,9 @@ struct MessageRowView: View {
                         // Held, it lifts with its Tapbacks and menu; double-tapped, with Tapbacks only.
                         .liftable(message)
                         #endif
+                    if !message.isOwn, let concern = EncryptionCopy.senderDevice(message.senderTrust) {
+                        SenderDeviceMark(label: concern)
+                    }
                 }
                 if let thread = message.thread, !context.isThread, let root = message.eventId {
                     ThreadSummaryButton(summary: thread) { context.openThread(root) }
@@ -248,6 +254,21 @@ private struct SlowSendSpinner: View {
             }
             .accessibilityLabel(Text("Sending"))
             .accessibilityHidden(!isSlow)
+    }
+}
+
+/// Beside a message from a device that isn't trusted (unverified, refused or unknown): a small
+/// gray shield on the bubble's outer side, saying what it means to VoiceOver and the pointer.
+private struct SenderDeviceMark: View {
+    let label: String
+
+    var body: some View {
+        Image(systemName: "exclamationmark.shield")
+            .font(.footnote)
+            .imageScale(.small)
+            .foregroundStyle(.secondary)
+            .help(label)
+            .accessibilityLabel(Text(label))
     }
 }
 

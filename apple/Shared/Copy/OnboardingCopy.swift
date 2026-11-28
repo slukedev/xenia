@@ -9,6 +9,19 @@ enum OnboardingCopy {
     static let usernamePrompt = String(localized: "name")
     static let serverPrompt = String(localized: "example.org")
 
+    // MARK: Checking the server
+
+    static let invalidCertificate = String(localized: "This server’s certificate isn’t valid.")
+    static let insecureServer = String(localized: "This server doesn’t offer a secure connection.")
+
+    static func notAnXMPPServer(_ domain: String) -> String {
+        String(localized: "\(domain) doesn’t have an XMPP server.", comment: "Under the server while signing in to XMPP")
+    }
+
+    static func unreachableServer(_ domain: String) -> String {
+        String(localized: "Can’t reach \(domain) right now.", comment: "Under the server while signing in to XMPP; signing in can still be tried")
+    }
+
     // MARK: Codes and links
 
     #if os(macOS)

@@ -1,9 +1,13 @@
-//! Making accounts and contacts from invites against a real Quark server.
+//! Making accounts and contacts from invites, and checking a server before signing in, against
+//! a real Quark server.
 
 mod common;
 
 use common::{Options, PASSWORD, TestServer};
-use xenia_xmpp::{Subscription, XmppAccount, XmppError, XmppUri, parse_uri};
+use xenia_xmpp::{
+    BareJid, ServerAddress, ServerCheck, ServerFeatures, Subscription, Transport, TrustPolicy, XmppAccount, XmppError,
+    XmppUri, parse_uri,
+};
 
 async fn register(
     server: &TestServer,
@@ -99,4 +103,56 @@ async fn an_invite_page_leads_to_its_link() {
     let XmppUri::Register { username, preauth: Some(token), .. } = uri else { panic!("unexpected {uri:?}") };
     assert_eq!(username.as_deref(), Some("frank"));
     register(&server, "frank", PASSWORD, Some(&token)).await.expect("registers");
+}
+
+/// A server check against `server`, adjusted first.
+async fn check(server: &TestServer, adjust: impl FnOnce(&mut xenia_xmpp::AccountConfig)) -> ServerCheck {
+    let mut config = server.config("nobody", &server.dir.path().join("clients").join("check"));
+    adjust(&mut config);
+    XmppAccount::check_server(&config).await
+}
+
+/// Listens on loopback and answers every connection with `reply`, as a web server or anything
+/// else that isn't XMPP would.
+async fn impostor(reply: &'static [u8]) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, reply).await;
+        }
+    });
+    port
+}
+
+fn at(port: u16, transport: Transport) -> Option<ServerAddress> {
+    Some(ServerAddress { host: "127.0.0.1".into(), port, transport })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_check_tells_a_server_from_anything_else_without_signing_in() {
+    let server = quark_or_skip!();
+    let ready = ServerCheck::Ready(ServerFeatures { can_register: true });
+    assert_eq!(check(&server, |_| {}).await, ready, "STARTTLS");
+    let direct = server.c2s_tls;
+    assert_eq!(check(&server, |c| c.server = at(direct, Transport::DirectTls)).await, ready, "direct TLS");
+
+    // The same verifier as signing in: a CA the device doesn't trust is refused.
+    let untrusted = check(&server, |c| c.trust = TrustPolicy::Platform).await;
+    assert!(matches!(untrusted, ServerCheck::CertificateInvalid { .. }), "{untrusted:?}");
+
+    // A domain the server doesn't host answers, but not for that domain.
+    let elsewhere = check(&server, |c| c.jid = BareJid::new("someone@elsewhere.test").expect("jid")).await;
+    assert_eq!(elsewhere, ServerCheck::NotXmpp);
+
+    let web = impostor(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await;
+    assert_eq!(check(&server, |c| c.server = at(web, Transport::StartTls)).await, ServerCheck::NotXmpp);
+    assert_eq!(check(&server, |c| c.server = at(web, Transport::DirectTls)).await, ServerCheck::NotXmpp);
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("binds").local_addr().expect("addr").port();
+    let unreachable = check(&server, |c| c.server = at(closed, Transport::StartTls)).await;
+    assert!(matches!(unreachable, ServerCheck::Unreachable { .. }), "{unreachable:?}");
+
+    // The address being checked never reaches the server, only its domain.
+    assert!(!server.log().contains("nobody"), "the address reached the server");
 }

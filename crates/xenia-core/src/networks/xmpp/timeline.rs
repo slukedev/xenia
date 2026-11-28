@@ -68,6 +68,10 @@ struct State {
     names: HashMap<String, String>,
     avatars: HashMap<String, String>,
     typing: Vec<String>,
+    /// The trust store's word on the devices loaded messages came from, by owner.
+    device_trust: convert::DeviceTrustMap,
+    /// Owners whose devices' trust is being read, or has been.
+    trust_read: HashSet<BareJid>,
 }
 
 struct Shared {
@@ -262,6 +266,27 @@ impl Shared {
         });
     }
 
+    /// Reads how far each owner's devices are trusted now, then redraws if that changed what a
+    /// row shows.
+    fn read_trust(self: &Arc<Self>, owners: Vec<BareJid>) {
+        self.state.locked().trust_read.extend(owners.iter().cloned());
+        let shared = Arc::clone(self);
+        crate::runtime::spawn(async move {
+            let mut changed = false;
+            for owner in owners {
+                let Ok(trust) = shared.account.known_device_trust(&owner).await else { continue };
+                let mut state = shared.state.locked();
+                if state.device_trust.get(&owner) != Some(&trust) {
+                    state.device_trust.insert(owner, trust);
+                    changed = true;
+                }
+            }
+            if changed {
+                shared.dirty.notify_one();
+            }
+        });
+    }
+
     fn listen(self: &Arc<Self>, mut events: tokio::sync::broadcast::Receiver<XmppEvent>) -> TaskGuard {
         let shared = Arc::downgrade(self);
         TaskGuard::spawn(async move {
@@ -319,7 +344,12 @@ impl Shared {
                 };
                 self.listener.on_typing(people);
             }
-            XmppEvent::DevicesChanged { .. } => self.refresh_encryption(),
+            XmppEvent::DevicesChanged { jid } => {
+                self.refresh_encryption();
+                if self.state.locked().trust_read.contains(&jid) {
+                    self.read_trust(vec![jid]);
+                }
+            }
             XmppEvent::RoomJoined { room } if room == self.jid.to_bare() => {
                 self.refresh_encryption();
                 self.learn_names().await;
@@ -367,7 +397,7 @@ impl Shared {
 
     fn publish_now(self: &Arc<Self>) {
         let me = self.account.jid().clone();
-        let (update, missing) = {
+        let (update, missing, unread_trust) = {
             let state = self.state.locked();
             let mut loaded: HashMap<MessageId, Message> = state.quoted.clone();
             for (id, message) in &state.messages {
@@ -385,12 +415,14 @@ impl Shared {
                 names: &state.names,
                 avatars: &state.avatars,
                 loaded: &loaded,
+                device_trust: &state.device_trust,
             };
             let mut raw = Vec::with_capacity(state.messages.len() + 2);
             if state.at_start {
                 raw.push(Raw::Start { id: START_ID.into() });
             }
             let mut missing = Vec::new();
+            let mut unread_trust = HashSet::new();
             let mut read_up_to: HashMap<String, String> = HashMap::new();
             let other = self.jid.to_bare().to_string();
             for message in state.messages.values() {
@@ -403,6 +435,12 @@ impl Shared {
                     && !state.requested.contains(&target)
                 {
                     missing.push(target);
+                }
+                if message.encryption.is_some_and(|e| e.sender_device.is_some())
+                    && let Some(owner) = convert::device_owner(message, &me)
+                    && !state.trust_read.contains(&owner)
+                {
+                    unread_trust.insert(owner);
                 }
                 if self.kind == ConversationKind::Chat && (!message.is_outgoing || message.displayed) {
                     read_up_to.insert(other.clone(), convert::row_id(message.id));
@@ -440,10 +478,13 @@ impl Shared {
                 focused_row_id,
                 encryption: state.encryption.unwrap_or(EncryptionState::Unknown),
             };
-            (update, missing)
+            (update, missing, unread_trust)
         };
         if !missing.is_empty() {
             self.fetch_quoted(missing);
+        }
+        if !unread_trust.is_empty() {
+            self.read_trust(unread_trust.into_iter().collect());
         }
         self.listener.on_update(update);
     }

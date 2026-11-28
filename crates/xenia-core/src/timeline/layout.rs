@@ -244,7 +244,7 @@ mod tests {
     use crate::{
         content::Note,
         models::{SendState, UnreadKind},
-        timeline::{MessageContent, ReplyPreview, ReplyState, ThreadSummary},
+        timeline::{MessageContent, ReplyPreview, ReplyState, SenderTrust, ThreadSummary},
     };
 
     const MIN: i64 = 60_000;
@@ -262,6 +262,7 @@ mod tests {
             is_edited: false,
             mentions_me: false,
             send_state: SendState::Sent,
+            sender_trust: SenderTrust::NotApplicable,
             reactions: vec![],
             reply: None,
             thread: None,

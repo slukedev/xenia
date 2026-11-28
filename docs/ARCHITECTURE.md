@@ -101,6 +101,19 @@ network, and is the only door the app needs.
   receipts and markers update rows in place; text is XEP-0393 styling (`text::parse_styling`);
   files are `MediaInfo` whose source is a handle naming the message (`xmpp-file:<id>`), never
   the file's address, since an encrypted file's key is in it.
+- **Device trust on rows**: `TimelineMessage.sender_trust` says how far I trust the device a
+  message came from, worked out when the row is built, never in the app. XMPP reads it from
+  the OMEMO trust store (Blind Trust Before Verification: blind trust is `Trusted`, an
+  undecided device `Unverified`, a refused one `Untrusted`, a device never seen `Unknown`).
+  Each timeline keeps the trust of the devices its messages came from, read locally per owner
+  (`XmppAccount::known_device_trust`) and read again when the engine reports
+  `DevicesChanged`, so verifying or refusing a device restyles its old messages; until it's
+  read, a row shows the trust recorded when the message arrived. Matrix maps the SDK's
+  `VerificationState` from the item's encryption info as Element's default shields do: a
+  signed device of an unverified identity, or keys restored from backup, is `Trusted`; an
+  unsigned device `Unverified`; a changed identity or a mismatched sender `Untrusted`; a
+  missing device `Unknown`. The app marks `Unverified`, `Untrusted` and `Unknown` with a small
+  gray shield beside the bubble.
 - **Search** walks the history this device has, every conversation. When the server can search
   its archive by words (XEP-0431, `urn:xmpp:fulltext:0`; Quark can), it's asked too, but only
   about one-to-one conversations that aren't encrypted (it can't read encrypted ones and would
@@ -121,6 +134,16 @@ network, and is the only door the app needs.
   `parse_onboarding_link` says what a scanned code is; `Messenger::sign_up_with_link`,
   `redeem_contact_link` and `contact_link` act on them. Registration failures are
   `RegistrationClosed`, `UsernameTaken`, `InvalidUsername`, `WeakPassword` and `InviteInvalid`.
+- **The server check**: `Messenger::check_xmpp_server(address)` looks at the domain of what's
+  typed before the password step, for the sign-in field's mark. It finds and opens the server
+  exactly as signing in would (the platform's SRV lookups or hickory, direct TLS or STARTTLS,
+  the same certificate verifier and SASL choice), reads the stream features and closes the
+  stream; no address, password or stanza is sent. Each step waits 5 seconds at most, the whole
+  check 10. It answers `XmppServerCheck`: `Ready { can_sign_up }` (in-band registration
+  offered), `NotAServer` (something answered, not as an XMPP server for the domain),
+  `CertificateInvalid`, `Insecure`, `Unreachable` or `InvalidAddress`. The app debounces typing
+  (400 ms, keyed by the domain, so a new domain cancels the old check) and lets only
+  `Unreachable` through to Sign In.
 - **Capabilities** are said truthfully per account: push only when the server has a push app
   server, attachments only with an upload service; no message pins, reports, permalinks or
   people search.
@@ -195,7 +218,7 @@ Generated into `apple/XeniaCore/Generated`; the Rust doc comments are the refere
 - `Messenger(config, secrets, listener)`, then `start()`: reads the registry (migrating the
   session from before accounts), restores every account. `accounts()`, `add_account(credentials,
   appearance)`, `sign_in_again(account, credentials)`, `remove_account`, `update_account`,
-  `reorder_accounts`, `check_matrix_server`, `matrix(account)`.
+  `reorder_accounts`, `check_matrix_server`, `check_xmpp_server`, `matrix(account)`.
 - Device: `pause`, `resume`, `network_changed`, `set_notification_context` (with the open
   `ConversationRef`), `set_send_read_receipts`, `set_show_membership_changes`,
   `register_push`, `unregister_push`, `storage_usage`, `clear_media_cache`,
@@ -397,7 +420,8 @@ builds use thin LTO.
 - `cargo test -p xenia-core` also runs the XMPP adapter against real Quark servers
   (`networks/xmpp/tests.rs`, through `xenia_xmpp::testkit`; skipped without a Quark binary at
   `QUARK_BIN`): two XMPP accounts on one Messenger and their lists, OMEMO chats and timeline
-  rows through corrections, reactions, replies and retractions, sign-up openly and by
+  rows through corrections, reactions, replies and retractions, each row's sender trust
+  following later decisions about the device, the server check, sign-up openly and by
   invitation, contact codes, undecided devices, push app server registration with a stand-in
   gateway, the extension fetching while the app holds the session or doesn't, shares and
   replies the extension hands to a running app (sent encrypted, the outbox emptied), the

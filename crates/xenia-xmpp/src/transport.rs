@@ -471,9 +471,25 @@ impl SecureConnector {
         jid: &Jid,
         timeouts: StreamTimeouts,
     ) -> Result<(PendingFeaturesRecv<BoxedStream>, ChannelBinding, bool), XmppError> {
-        let domain = jid.domain().as_str();
+        let tcp = self.reach(target).await?;
+        self.open_on(tcp, target, jid, timeouts).await
+    }
+
+    /// The TCP connection to a target.
+    async fn reach(&self, target: &Target) -> Result<TcpStream, XmppError> {
         let timeout = if target.probe { self.connect_timeout.min(PROBE_TIMEOUT) } else { self.connect_timeout };
-        let tcp = tcp_connect(&target.host, target.port, timeout).await.map_err(XmppError::unreachable)?;
+        tcp_connect(&target.host, target.port, timeout).await.map_err(XmppError::unreachable)
+    }
+
+    /// Secures a connection to a target and opens the XMPP stream on it.
+    async fn open_on(
+        &self,
+        tcp: TcpStream,
+        target: &Target,
+        jid: &Jid,
+        timeouts: StreamTimeouts,
+    ) -> Result<(PendingFeaturesRecv<BoxedStream>, ChannelBinding, bool), XmppError> {
+        let domain = jid.domain().as_str();
         let tcp = Killable::new(tcp, self.kill.clone());
         let header = || StreamHeader {
             to: Some(Cow::Borrowed(domain)),
@@ -559,6 +575,66 @@ impl SecureConnector {
             }
         }
         Err(last)
+    }
+}
+
+/// What a server answered when asked for its stream features, before any credentials.
+#[derive(Debug)]
+pub(crate) enum Probe {
+    /// A secure XMPP stream opened: its features, and whether a SASL mechanism we'd use is
+    /// offered.
+    Features { features: tokio_xmpp::parsers::stream_features::StreamFeatures, can_authenticate: bool },
+    /// Something answered on every address that did, but not as an XMPP server.
+    NotXmpp,
+    /// No address answered.
+    Unreachable(XmppError),
+    /// The certificate or the connection's security failed, as signing in would.
+    Refused(XmppError),
+}
+
+impl SecureConnector {
+    /// Opens a stream to the domain as signing in would (the same targets, TLS and checks), reads
+    /// its features and closes it. Nothing about the account is sent.
+    pub(crate) async fn probe(&self, domain: &Jid, timeouts: StreamTimeouts) -> Probe {
+        let mut answered = false;
+        let mut last = XmppError::unreachable("no server address");
+        for target in targets(domain.domain().as_str(), self.server.as_ref(), self.resolver.as_ref()).await {
+            let tcp = match self.reach(&target).await {
+                Ok(tcp) => tcp,
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
+            let opened = match self.open_on(tcp, &target, domain, timeouts).await {
+                Ok(opened) => opened,
+                Err(error @ (XmppError::CertificateInvalid { .. } | XmppError::InsecureServer { .. })) => {
+                    return Probe::Refused(error);
+                }
+                Err(error) => {
+                    tracing::debug!(host = %target.host, port = target.port, %error, "not an XMPP stream");
+                    answered = true;
+                    continue;
+                }
+            };
+            let (pending, binding, encrypted) = opened;
+            match pending.recv_features::<xmlstream::FallibleStreamElement>().await {
+                Ok((features, mut stream)) => {
+                    let allow_plain = self.allow_plaintext_loopback && !encrypted;
+                    let can_authenticate =
+                        choose_mechanism(&features.sasl_mechanisms, &binding, encrypted, allow_plain).is_some();
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), SinkExt::<&XmppStreamElement>::close(&mut stream))
+                            .await;
+                    return Probe::Features { features, can_authenticate };
+                }
+                Err(error) => {
+                    tracing::debug!(host = %target.host, port = target.port, %error, "no stream features");
+                    answered = true;
+                }
+            }
+        }
+        if answered { Probe::NotXmpp } else { Probe::Unreachable(last) }
     }
 }
 

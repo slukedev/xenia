@@ -22,14 +22,17 @@ use crate::{
     error::XeniaError,
     ids::{AccountId, ConversationRef, Network},
     lists::ListState,
-    messenger::{AccountCredentials, Messenger, MessengerListener, engines_reaching},
+    messenger::{AccountCredentials, Messenger, MessengerListener},
     models::{ConversationSummary, EncryptionProtocol, EncryptionState, RoomPreview},
     network::IdentityTrust,
     notifications::IncomingMessage,
     platform::{ClientConfig, SecretStore},
     push::PushRegistration,
     text::compose_message,
-    timeline::{MessageContent, Reader, TimelineFocus, TimelineListener, TimelineMessage, TimelineRow, TimelineUpdate},
+    timeline::{
+        MessageContent, Reader, SenderTrust, TimelineFocus, TimelineListener, TimelineMessage, TimelineRow,
+        TimelineUpdate,
+    },
     verification::VerificationPeer,
 };
 
@@ -101,11 +104,11 @@ impl App {
         let secrets = Secrets::with(&[]);
         let heard = Arc::new(Heard::default());
         let reach = reach(server);
-        let messenger = Messenger::with_factory(
+        let messenger = Messenger::reaching(
             config.clone(),
             Arc::clone(&secrets) as Arc<dyn SecretStore>,
             Arc::clone(&heard) as Arc<dyn MessengerListener>,
-            engines_reaching(reach.clone()),
+            reach.clone(),
         );
         messenger.clone().start().await;
         Self { _dir: dir, config, secrets, reach, heard, messenger }
@@ -148,11 +151,11 @@ impl App {
     /// The same device after a relaunch: a new Messenger on the same folders and secrets.
     async fn relaunch(self) -> Self {
         self.messenger.pause().await;
-        let messenger = Messenger::with_factory(
+        let messenger = Messenger::reaching(
             self.config.clone(),
             Arc::clone(&self.secrets) as Arc<dyn SecretStore>,
             Arc::clone(&self.heard) as Arc<dyn MessengerListener>,
-            engines_reaching(self.reach.clone()),
+            self.reach.clone(),
         );
         messenger.clone().start().await;
         Self { messenger, ..self }
@@ -374,7 +377,49 @@ async fn two_xmpp_accounts_share_one_list_and_talk_with_omemo() {
     let identities = app.messenger.encryption_identities(chat(&alice, "bob")).await.expect("devices");
     assert!(identities.iter().any(|i| i.owner == address("bob") && !i.is_mine && i.is_active));
     assert!(identities.iter().any(|i| i.is_mine));
+
+    // Rows say how far the sending device is trusted, and follow later decisions about it.
+    assert_eq!(hello.sender_trust, SenderTrust::Trusted, "blind trust before verification");
+    assert_eq!(mine.sender_trust, SenderTrust::NotApplicable, "sent from this device");
+    assert_eq!(reply.sender_trust, SenderTrust::Trusted);
+    let phone = identities.iter().find(|i| i.owner == address("bob")).expect("bob's device");
+    for (decided, shown) in
+        [(IdentityTrust::Distrusted, SenderTrust::Untrusted), (IdentityTrust::Verified, SenderTrust::Verified)]
+    {
+        app.messenger
+            .set_identity_trust(alice.id.clone(), phone.owner.clone(), phone.device_id.clone(), decided)
+            .await
+            .expect("decides");
+        alice_rows.message_until("the new trust", |m| m.id == reply.id && m.sender_trust == shown).await;
+    }
     drop((alice_view, bob_view));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sign_in_field_checks_the_server_before_the_password() {
+    use super::onboarding::{XmppServerCheck, check_server};
+    let server = quark_or_skip!(Options::default());
+    let app = App::start(&server).await;
+    let ready = XmppServerCheck::Ready { can_sign_up: true };
+    assert_eq!(app.messenger.check_xmpp_server(address("someone")).await, ready);
+    assert_eq!(app.messenger.check_xmpp_server(format!("xmpp:{DOMAIN}")).await, ready, "a bare domain");
+    assert_eq!(app.messenger.check_xmpp_server("someone@".into()).await, XmppServerCheck::InvalidAddress);
+    assert!(app.messenger.accounts().is_empty(), "nothing was signed in to");
+
+    // Signing in's own verifier: the test CA isn't one the platform trusts.
+    let untrusted = Reach { trust: None, ..reach(&server) };
+    assert_eq!(check_server(&app.config, &untrusted, &address("someone")).await, XmppServerCheck::CertificateInvalid);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("binds").local_addr().expect("addr").port();
+    let nowhere = Reach {
+        server: Some(xenia_xmpp::ServerAddress {
+            host: "127.0.0.1".into(),
+            port: closed,
+            transport: xenia_xmpp::Transport::StartTls,
+        }),
+        ..reach(&server)
+    };
+    assert_eq!(check_server(&app.config, &nowhere, &address("someone")).await, XmppServerCheck::Unreachable);
+    assert_eq!(check_server(&app.config, &reach(&server), "x@elsewhere.test").await, XmppServerCheck::NotAServer);
 }
 
 #[tokio::test(flavor = "multi_thread")]

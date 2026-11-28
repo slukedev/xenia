@@ -1518,6 +1518,15 @@ public protocol MessengerProtocol: AnyObject, Sendable {
     func checkMatrixServer(address: String) async throws  -> ServerInfo
     
     /**
+     * Checks where a typed XMPP address points, for the sign-in field: that its domain hosts a
+     * reachable XMPP server with a valid certificate (found and checked as signing in would)
+     * and whether it offers making accounts. Never signs in or sends the address, only reads
+     * the server's stream features; answers within about ten seconds. Debounce typing in the
+     * app: each call opens a connection.
+     */
+    func checkXmppServer(address: String) async  -> XmppServerCheck
+    
+    /**
      * My contact link for an account, to show as a QR code: an invitation others can scan to
      * add me without my approval when the server makes them, else my address.
      */
@@ -1997,6 +2006,30 @@ open func checkMatrixServer(address: String)async throws  -> ServerInfo  {
             freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeServerInfo_lift,
             errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Checks where a typed XMPP address points, for the sign-in field: that its domain hosts a
+     * reachable XMPP server with a valid certificate (found and checked as signing in would)
+     * and whether it offers making accounts. Never signs in or sends the address, only reads
+     * the server's stream features; answers within about ten seconds. Debounce typing in the
+     * app: each call opens a connection.
+     */
+open func checkXmppServer(address: String)async  -> XmppServerCheck  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_check_xmpp_server(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(address)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeXmppServerCheck_lift,
+            errorHandler: nil
+            
         )
 }
     
@@ -12107,6 +12140,10 @@ public struct TimelineMessage: Equatable, Hashable {
      */
     public let mentionsMe: Bool
     public let sendState: SendState
+    /**
+     * The sending device's trust, for a quiet mark on messages from devices that aren't trusted.
+     */
+    public let senderTrust: SenderTrust
     public let reactions: [Reaction]
     public let reply: ReplyPreview?
     /**
@@ -12151,7 +12188,10 @@ public struct TimelineMessage: Equatable, Hashable {
          */id: String, eventId: String?, senderId: String, senderName: String, senderAvatarUrl: String?, isOwn: Bool, timestampMs: Int64, content: MessageContent, isEdited: Bool, 
         /**
          * Mentions me (by ID, pill or @room): the bubble is highlighted.
-         */mentionsMe: Bool, sendState: SendState, reactions: [Reaction], reply: ReplyPreview?, 
+         */mentionsMe: Bool, sendState: SendState, 
+        /**
+         * The sending device's trust, for a quiet mark on messages from devices that aren't trusted.
+         */senderTrust: SenderTrust, reactions: [Reaction], reply: ReplyPreview?, 
         /**
          * This message starts a thread.
          */thread: ThreadSummary?, 
@@ -12184,6 +12224,7 @@ public struct TimelineMessage: Equatable, Hashable {
         self.isEdited = isEdited
         self.mentionsMe = mentionsMe
         self.sendState = sendState
+        self.senderTrust = senderTrust
         self.reactions = reactions
         self.reply = reply
         self.thread = thread
@@ -12227,6 +12268,7 @@ public struct FfiConverterTypeTimelineMessage: FfiConverterRustBuffer {
                 isEdited: FfiConverterBool.read(from: &buf), 
                 mentionsMe: FfiConverterBool.read(from: &buf), 
                 sendState: FfiConverterTypeSendState.read(from: &buf), 
+                senderTrust: FfiConverterTypeSenderTrust.read(from: &buf), 
                 reactions: FfiConverterSequenceTypeReaction.read(from: &buf), 
                 reply: FfiConverterOptionTypeReplyPreview.read(from: &buf), 
                 thread: FfiConverterOptionTypeThreadSummary.read(from: &buf), 
@@ -12256,6 +12298,7 @@ public struct FfiConverterTypeTimelineMessage: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isEdited, into: &buf)
         FfiConverterBool.write(value.mentionsMe, into: &buf)
         FfiConverterTypeSendState.write(value.sendState, into: &buf)
+        FfiConverterTypeSenderTrust.write(value.senderTrust, into: &buf)
         FfiConverterSequenceTypeReaction.write(value.reactions, into: &buf)
         FfiConverterOptionTypeReplyPreview.write(value.reply, into: &buf)
         FfiConverterOptionTypeThreadSummary.write(value.thread, into: &buf)
@@ -15385,6 +15428,128 @@ public func FfiConverterTypeSendState_lift(_ buf: RustBuffer) throws -> SendStat
 
 
 /**
+ * How far I trust the device a message came from, worked out in the core when the row is built.
+ * The app marks messages from `Unverified`, `Untrusted` and `Unknown` devices.
+ */
+
+public enum SenderTrust: Equatable, Hashable {
+    
+    /**
+     * Nothing to say: not end-to-end encrypted, sent from this device, still sending, or not
+     * decrypted (the bubble already says so).
+     */
+    case notApplicable
+    /**
+     * I verified the sending device (or, on Matrix, its owner's identity and the device is
+     * signed by it).
+     */
+    case verified
+    /**
+     * Trusted without verifying, which needs no warning: OMEMO's blind trust before
+     * verification, or on Matrix a signed device of an identity I haven't verified (or keys
+     * restored from backup, which Element doesn't warn about either).
+     */
+    case trusted
+    /**
+     * A device nobody vouched for: an OMEMO device waiting for my decision, or a Matrix device
+     * its owner never signed.
+     */
+    case unverified
+    /**
+     * A device I refused, or a sender whose identity changed after I verified it (or whose
+     * device belongs to someone else).
+     */
+    case untrusted
+    /**
+     * Encrypted, but the sending device can't be identified (deleted, or never seen).
+     */
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SenderTrust: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSenderTrust: FfiConverterRustBuffer {
+    typealias SwiftType = SenderTrust
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SenderTrust {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .notApplicable
+        
+        case 2: return .verified
+        
+        case 3: return .trusted
+        
+        case 4: return .unverified
+        
+        case 5: return .untrusted
+        
+        case 6: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SenderTrust, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .notApplicable:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .verified:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .trusted:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .unverified:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .untrusted:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSenderTrust_lift(_ buf: RustBuffer) throws -> SenderTrust {
+    return try FfiConverterTypeSenderTrust.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSenderTrust_lower(_ value: SenderTrust) -> RustBuffer {
+    return FfiConverterTypeSenderTrust.lower(value)
+}
+
+
+
+/**
  * How a share ended.
  */
 
@@ -16582,6 +16747,126 @@ public func FfiConverterTypeXeniaError_lift(_ buf: RustBuffer) throws -> XeniaEr
 @Sendable public func FfiConverterTypeXeniaError_lower(_ value: XeniaError) -> RustBuffer {
     return FfiConverterTypeXeniaError.lower(value)
 }
+
+
+/**
+ * What `Messenger::check_xmpp_server` found where an address points, for the sign-in field's
+ * mark before the password step.
+ */
+
+public enum XmppServerCheck: Equatable, Hashable {
+    
+    /**
+     * An XMPP server that signing in would accept, with a valid certificate. `can_sign_up`: it
+     * offers making accounts (perhaps only with an invitation).
+     */
+    case ready(canSignUp: Bool
+    )
+    /**
+     * The text has no domain to look at yet.
+     */
+    case invalidAddress
+    /**
+     * Something answered, but not as an XMPP server for this domain.
+     */
+    case notAServer
+    /**
+     * The server's certificate isn't valid for the domain (expired, self-signed, another name).
+     */
+    case certificateInvalid
+    /**
+     * The server doesn't offer a secure sign-in (TLS, a mechanism Xenia trusts).
+     */
+    case insecure
+    /**
+     * Nothing answered: no such domain, nothing listening, or no network.
+     */
+    case unreachable
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension XmppServerCheck: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeXmppServerCheck: FfiConverterRustBuffer {
+    typealias SwiftType = XmppServerCheck
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> XmppServerCheck {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .ready(canSignUp: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 2: return .invalidAddress
+        
+        case 3: return .notAServer
+        
+        case 4: return .certificateInvalid
+        
+        case 5: return .insecure
+        
+        case 6: return .unreachable
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: XmppServerCheck, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .ready(canSignUp):
+            writeInt(&buf, Int32(1))
+            FfiConverterBool.write(canSignUp, into: &buf)
+            
+        
+        case .invalidAddress:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .notAServer:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .certificateInvalid:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .insecure:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .unreachable:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeXmppServerCheck_lift(_ buf: RustBuffer) throws -> XmppServerCheck {
+    return try FfiConverterTypeXmppServerCheck.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeXmppServerCheck_lower(_ value: XmppServerCheck) -> RustBuffer {
+    return FfiConverterTypeXmppServerCheck.lower(value)
+}
+
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
@@ -18861,6 +19146,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_messenger_check_matrix_server() != 21508) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messenger_check_xmpp_server() != 1850) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_messenger_contact_link() != 35269) {

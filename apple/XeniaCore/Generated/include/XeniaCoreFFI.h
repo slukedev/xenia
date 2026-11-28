@@ -544,6 +544,11 @@ uint64_t uniffi_xenia_core_fn_method_messenger_add_account(uint64_t ptr, RustBuf
 uint64_t uniffi_xenia_core_fn_method_messenger_check_matrix_server(uint64_t ptr, RustBuffer address
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_CHECK_XMPP_SERVER
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_CHECK_XMPP_SERVER
+uint64_t uniffi_xenia_core_fn_method_messenger_check_xmpp_server(uint64_t ptr, RustBuffer address
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_CONTACT_LINK
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_CONTACT_LINK
 uint64_t uniffi_xenia_core_fn_method_messenger_contact_link(uint64_t ptr, RustBuffer account_id
@@ -2008,6 +2013,12 @@ uint16_t uniffi_xenia_core_checksum_method_messenger_add_account(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_CHECK_MATRIX_SERVER
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_CHECK_MATRIX_SERVER
 uint16_t uniffi_xenia_core_checksum_method_messenger_check_matrix_server(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_CHECK_XMPP_SERVER
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_CHECK_XMPP_SERVER
+uint16_t uniffi_xenia_core_checksum_method_messenger_check_xmpp_server(void
     
 );
 #endif

@@ -251,6 +251,30 @@ pub struct Seen {
     pub others: u32,
 }
 
+/// How far I trust the device a message came from, worked out in the core when the row is built.
+/// The app marks messages from `Unverified`, `Untrusted` and `Unknown` devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum SenderTrust {
+    /// Nothing to say: not end-to-end encrypted, sent from this device, still sending, or not
+    /// decrypted (the bubble already says so).
+    NotApplicable,
+    /// I verified the sending device (or, on Matrix, its owner's identity and the device is
+    /// signed by it).
+    Verified,
+    /// Trusted without verifying, which needs no warning: OMEMO's blind trust before
+    /// verification, or on Matrix a signed device of an identity I haven't verified (or keys
+    /// restored from backup, which Element doesn't warn about either).
+    Trusted,
+    /// A device nobody vouched for: an OMEMO device waiting for my decision, or a Matrix device
+    /// its owner never signed.
+    Unverified,
+    /// A device I refused, or a sender whose identity changed after I verified it (or whose
+    /// device belongs to someone else).
+    Untrusted,
+    /// Encrypted, but the sending device can't be identified (deleted, or never seen).
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TimelineMessage {
     /// Stable across the local echo and the server's copy: use it as the row's identity.
@@ -266,6 +290,8 @@ pub struct TimelineMessage {
     /// Mentions me (by ID, pill or @room): the bubble is highlighted.
     pub mentions_me: bool,
     pub send_state: SendState,
+    /// The sending device's trust, for a quiet mark on messages from devices that aren't trusted.
+    pub sender_trust: SenderTrust,
     pub reactions: Vec<Reaction>,
     pub reply: Option<ReplyPreview>,
     /// This message starts a thread.

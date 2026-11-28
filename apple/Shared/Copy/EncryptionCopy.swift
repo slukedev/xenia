@@ -43,6 +43,19 @@ enum EncryptionCopy {
         }
     }
 
+    // MARK: The device a message came from
+
+    /// What the mark beside a message says, for VoiceOver and the pointer; `nil` when the
+    /// sending device needs no mark.
+    static func senderDevice(_ trust: SenderTrust) -> String? {
+        switch trust {
+        case .unverified: String(localized: "Sent from an unverified device")
+        case .untrusted: String(localized: "Sent from an untrusted device")
+        case .unknown: String(localized: "Sent from an unknown device")
+        case .notApplicable, .verified, .trusted: nil
+        }
+    }
+
     // MARK: How someone's devices stand
 
     enum Summary: Equatable {

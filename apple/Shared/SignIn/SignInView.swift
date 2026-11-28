@@ -270,15 +270,30 @@ struct XMPPSignInForm: View {
                 }
             }
             if let server = form.server {
-                FieldCard {
-                    FieldRow(label: AccountsCopy.server) {
-                        Text(server)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: Theme.Spacing.s) {
+                    FieldCard {
+                        FieldRow(label: AccountsCopy.server) {
+                            HStack(spacing: Theme.Spacing.s) {
+                                Text(server)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                ServerStatusGlyph(check: form.serverCheck)
+                            }
+                        }
+                    }
+                    if case .problem(let message, _) = form.serverCheck {
+                        Text(message)
+                            .foregroundStyle(.red)
+                            .font(.footnote)
+                            .padding(.horizontal, Theme.Spacing.l)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .transition(.opacity)
                     }
                 }
+                // The check answers a moment after typing stops: its mark and words fade in.
+                .animation(Theme.Motion.contentFade, value: form.serverCheck)
                 .padding(.top, Theme.Spacing.xl)
                 .transition(.opacity)
             }
@@ -294,6 +309,10 @@ struct XMPPSignInForm: View {
         }
         .animation(Theme.Motion.contentFade, value: form.server)
         .sensoryFeedback(.success, trigger: signedIn)
+        // Keyed by the domain: editing it cancels the check of the one before.
+        .task(id: form.server) {
+            await form.checkServer(with: model.messenger)
+        }
         .defaultFocus($focus, form.isAccountFixed ? .password : .address)
         .navigationDestination(item: $creating) { prefill in
             CreateAccountForm(form: CreateAccountModel(prefill: prefill), done: done)

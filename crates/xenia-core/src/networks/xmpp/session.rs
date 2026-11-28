@@ -147,6 +147,12 @@ pub(crate) fn account_config(
     out.user_agent =
         UserAgent { software: "Xenia".into(), version: env!("CARGO_PKG_VERSION").into(), device: device.into() };
     out.resource_tag = "xenia".into();
+    apply_reach(&mut out, config, reach);
+    out
+}
+
+/// How the engine finds and trusts servers: the platform's SRV lookups, and what tests change.
+pub(crate) fn apply_reach(out: &mut AccountConfig, config: &ClientConfig, reach: &Reach) {
     if let Some(trust) = &reach.trust {
         out.trust = trust.clone();
     }
@@ -158,7 +164,6 @@ pub(crate) fn account_config(
     out.srv_resolver = reach.srv_resolver.clone().or_else(|| {
         config.srv_resolver.as_ref().map(|platform| Arc::new(PlatformSrv(Arc::clone(platform))) as Arc<dyn SrvResolver>)
     });
-    out
 }
 
 /// The exclusive right to run an account's XMPP session, held until dropped.
