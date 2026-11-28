@@ -29,6 +29,10 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             self.fallback = fallback
         }
         let info = request.content.userInfo
+        if info["network"] as? String == "xmpp" {
+            handleXMPP(request, fallback: fallback)
+            return
+        }
         guard let roomID = info["room_id"] as? String, let eventID = info["event_id"] as? String else {
             finish(with: fallback)
             return
@@ -77,6 +81,63 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 }
             case .fallback:
                 if let fallback = lock.withLock({ self.fallback }) { finish(with: fallback) }
+            }
+        }
+        lock.withLock { self.work = work }
+    }
+
+    /// An XMPP push names only its account: the extension connects, catches up and shows what
+    /// arrived, each message its own notification, worded as the app words them. If the app
+    /// holds the account (it shows the messages itself) or nothing new came, the push lands
+    /// quietly as "New Message" under the account's name, for the app to take away.
+    private func handleXMPP(_ request: UNNotificationRequest, fallback: UNMutableNotificationContent) {
+        let label = pushAccount(secrets: AppEnvironment.secretStore(), payloadAccountId: request.content.userInfo["account_id"] as? String)
+        let titled = Self.copy(fallback) { content in
+            guard let label else { return }
+            content.title = label.title.isEmpty ? label.address ?? content.title : label.title
+            content.threadIdentifier = label.id
+        }
+        lock.withLock { self.fallback = titled }
+        let work = Task { [self] in
+            guard let label, label.network == .xmpp else {
+                finish(quietly: Self.placeholder(titled))
+                return
+            }
+            let outcome = await Decoders.shared.fetch(account: label.id)
+            Self.log.notice("XMPP push handled: \(outcome.name, privacy: .public)")
+            switch outcome {
+            case .messages(let messages, let media):
+                let preferences = NotificationContent.Preferences.current
+                let worded = messages.map { pushed in
+                    let content = NotificationContent.make(pushed.message, preferences: preferences)
+                    if pushed.isQuiet {
+                        content.interruptionLevel = .passive
+                        content.sound = nil
+                    }
+                    return (pushed, content)
+                }
+                guard let last = worded.last else {
+                    finish(quietly: Self.placeholder(titled))
+                    return
+                }
+                let (newest, newestContent) = last
+                // The newest is this push's own notification; the ones before it are added
+                // beside it, oldest first.
+                lock.withLock { self.fallback = newestContent }
+                for (pushed, content) in worded.dropLast() {
+                    let finished = await NotificationExtras.finish(content, message: pushed.message, preferences: preferences, media: media)
+                    let added = UNNotificationRequest(identifier: UUID().uuidString, content: finished, trigger: nil)
+                    try? await UNUserNotificationCenter.current().add(added)
+                }
+                if newest.isQuiet {
+                    finish(quietly: newestContent)
+                } else {
+                    finish(with: await NotificationExtras.finish(newestContent, message: newest.message, preferences: preferences, media: media))
+                }
+            case .gaveUp, .nothing, .signedOut:
+                finish(quietly: Self.placeholder(titled))
+            case .fallback:
+                finish(with: titled)
             }
         }
         lock.withLock { self.work = work }
@@ -214,6 +275,29 @@ private enum Outcome: @unchecked Sendable {
     }
 }
 
+/// What to do with an XMPP push, which names no message.
+private enum XMPPOutcome: Sendable {
+    /// What arrived, oldest first.
+    case messages([PushedMessage], NotificationMedia)
+    /// The app holds the account's session: it shows the messages itself.
+    case gaveUp
+    /// Nothing that should notify.
+    case nothing
+    case signedOut
+    /// Couldn't connect or catch up in time.
+    case fallback
+
+    var name: String {
+        switch self {
+        case .messages(let messages, _): "\(messages.count) shown"
+        case .gaveUp: "app holds the session"
+        case .nothing: "nothing new"
+        case .signedOut: "signed out"
+        case .fallback: "failed"
+        }
+    }
+}
+
 /// One session per account per extension process, reused by the pushes it handles and opened
 /// again when the account's saved session changes (signed in again). Opening is shared: a push
 /// that arrives while the first is still opening an account's stores waits for that, rather than
@@ -254,6 +338,34 @@ private actor Decoders {
         let opened = try await task.value
         decoders[account] = opened.map { Opened(decoder: $0, session: session) }
         return opened
+    }
+
+    /// What an XMPP account received since it last caught up.
+    func fetch(account: AccountId) async -> XMPPOutcome {
+        let secrets = AppEnvironment.secretStore()
+        guard let session = Self.session(of: account, secrets: secrets) else {
+            decoders[account] = nil
+            return .signedOut
+        }
+        do {
+            guard let decoder = try await decoder(for: account, session: session, secrets: secrets) else { return .signedOut }
+            let roomsNotifyForAll = NotificationContent.Preferences.current.roomsNotifyForAll
+            let fetched = try await decoder.fetchNewMessages(roomsNotifyForAll: roomsNotifyForAll)
+            if fetched.gaveUp { return .gaveUp }
+            guard !fetched.messages.isEmpty else { return .nothing }
+            return .messages(fetched.messages, NotificationMedia(
+                avatar: { url, size in try? await decoder.loadAvatar(mxcUrl: url, sizePx: size) },
+                picture: { source in
+                    let side = NotificationExtras.picturePixels
+                    return try? await decoder.loadThumbnail(source: source, widthPx: side, heightPx: side)
+                }
+            ))
+        } catch {
+            let kind = String(describing: error).prefix { $0 != "(" }
+            Logger(subsystem: "dev.xenia.matrix", category: "push")
+                .error("Couldn't fetch an XMPP push: \(kind, privacy: .public) \(String(describing: error), privacy: .private)")
+            return .fallback
+        }
     }
 
     func describe(account: AccountId, roomID: String, eventID: String) async -> Outcome {
