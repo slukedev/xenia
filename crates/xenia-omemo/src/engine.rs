@@ -632,7 +632,8 @@ impl Engine {
                 {
                     return Err(OmemoError::IdentityChanged { jid: device.jid.clone(), device_id: device.device_id });
                 }
-                let mut prekeys = PreKeys::new(&self.store, Some(&remote));
+                let base_key = message.base_key().serialize();
+                let mut prekeys = PreKeys::new(&self.store, Some((&remote, &base_key)));
                 let key_material = message_decrypt_prekey(
                     &message,
                     &remote,

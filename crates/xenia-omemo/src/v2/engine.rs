@@ -267,7 +267,7 @@ impl Engine {
         if !self.learn_identity_v2(device, identity)? {
             return Err(OmemoError::IdentityChanged { jid: device.jid.clone(), device_id: device.device_id });
         }
-        self.store.mark_prekey_used_by_exchange(pk_id, jid, device.device_id, &ephemeral, unix_now())?;
+        self.store.mark_prekey_used(pk_id, Version::V2, jid, device.device_id, &ephemeral, unix_now())?;
         Ok((session, key_material))
     }
 }

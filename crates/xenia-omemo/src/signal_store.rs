@@ -132,17 +132,20 @@ impl IdentityKeyStore for Identities<'_> {
     }
 }
 
-/// One-time prekeys. libsignal "removes" a prekey as soon as a prekey message has
-/// been decrypted with it; it is only marked here, and deleted once the sender's
-/// session is confirmed, because the sender may repeat the prekey message until then.
+/// One-time prekeys. When libsignal "removes" a prekey after decrypting a prekey message with
+/// it, the private key is wiped and only the sender and the message's base key are kept. A
+/// sender repeating that message until it hears back is served by the session it built, so
+/// the key is not needed again; the same message replayed after that session is gone is
+/// recognised as a duplicate, and another exchange on the used prekey cannot decrypt.
 pub(crate) struct PreKeys<'a> {
     pub store: &'a Store,
-    pub sender: Option<&'a ProtocolAddress>,
+    /// The sender and the base key of the prekey message being decrypted.
+    pub sender: Option<(&'a ProtocolAddress, &'a [u8])>,
     pub consumed: Cell<bool>,
 }
 
 impl<'a> PreKeys<'a> {
-    pub fn new(store: &'a Store, sender: Option<&'a ProtocolAddress>) -> Self {
+    pub fn new(store: &'a Store, sender: Option<(&'a ProtocolAddress, &'a [u8])>) -> Self {
         Self { store, sender, consumed: Cell::new(false) }
     }
 }
@@ -150,11 +153,21 @@ impl<'a> PreKeys<'a> {
 #[async_trait(?Send)]
 impl PreKeyStore for PreKeys<'_> {
     async fn get_pre_key(&self, prekey_id: PreKeyId) -> SignalResult<PreKeyRecord> {
-        self.store
-            .prekey(prekey_id.into(), Version::V03)
-            .map_err(storage)?
-            .ok_or(SignalProtocolError::InvalidPreKeyId)
-            .and_then(|bytes| PreKeyRecord::deserialize(&bytes))
+        let id = prekey_id.into();
+        if let Some(bytes) = self.store.prekey(id, Version::V03).map_err(storage)? {
+            return PreKeyRecord::deserialize(&bytes);
+        }
+        let used = self.store.prekey_use(id, Version::V03).map_err(storage)?;
+        match (used, self.sender) {
+            (Some(used), Some((sender, base_key)))
+                if used.jid == sender.name()
+                    && used.device_id == device(sender)
+                    && used.ephemeral_key.as_deref() == Some(base_key) =>
+            {
+                Err(storage(OmemoError::Duplicate))
+            }
+            _ => Err(SignalProtocolError::InvalidPreKeyId),
+        }
     }
 
     async fn save_pre_key(&mut self, prekey_id: PreKeyId, record: &PreKeyRecord) -> SignalResult<()> {
@@ -162,11 +175,13 @@ impl PreKeyStore for PreKeys<'_> {
     }
 
     async fn remove_pre_key(&mut self, prekey_id: PreKeyId) -> SignalResult<()> {
-        let sender = self.sender.ok_or(SignalProtocolError::InvalidState(
+        let (sender, base_key) = self.sender.ok_or(SignalProtocolError::InvalidState(
             "remove_pre_key",
             "prekey consumed outside a decryption".to_owned(),
         ))?;
-        self.store.mark_prekey_used(prekey_id.into(), sender.name(), device(sender), unix_now()).map_err(storage)?;
+        self.store
+            .mark_prekey_used(prekey_id.into(), Version::V03, sender.name(), device(sender), base_key, unix_now())
+            .map_err(storage)?;
         self.consumed.set(true);
         Ok(())
     }

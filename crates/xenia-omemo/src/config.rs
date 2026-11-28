@@ -15,8 +15,9 @@ pub struct OmemoConfig {
     /// How long a replaced signed prekey still accepts prekey messages. Matches
     /// libsignal, which stops sending prekey messages for a session after 30 days.
     pub signed_prekey_grace: Duration,
-    /// How long a used one-time prekey is kept if the sender's session is never
-    /// confirmed by a follow-up message. Same reasoning as `signed_prekey_grace`.
+    /// How long the record that a one-time prekey was used (by whom, with which ephemeral
+    /// key: never the key itself, which is wiped on use) is kept if the sender's session is
+    /// never confirmed by a follow-up message, so a replayed key exchange is recognised.
     pub used_prekey_grace: Duration,
     /// The largest payload accepted or produced, in bytes.
     pub max_payload_bytes: usize,

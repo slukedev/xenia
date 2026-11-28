@@ -279,11 +279,12 @@ impl Store {
         Ok(())
     }
 
+    /// An unused prekey's record. A used one keeps only who used it ([`Store::prekey_use`]).
     pub fn prekey(&self, id: u32, version: Version) -> Result<Option<Vec<u8>>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT record FROM prekeys WHERE id = ?1 AND version = ?2",
+                "SELECT record FROM prekeys WHERE id = ?1 AND version = ?2 AND used_at IS NULL",
                 params![id, version.to_db()],
                 |row| row.get(0),
             )
@@ -309,32 +310,25 @@ impl Store {
             .transpose()
     }
 
-    /// Marks an OMEMO 2 prekey as used by an exchange, like [`Store::mark_prekey_used`].
-    pub fn mark_prekey_used_by_exchange(
+    /// Marks a prekey as consumed by a sender's key exchange, identified by its ephemeral
+    /// (OMEMO 0.3: base) key, and wipes the private key at once: forward secrecy for the
+    /// exchange depends on it. What stays tells a replay of the same exchange from a new one.
+    /// The marker is deleted once that sender's session is confirmed, or after the grace
+    /// period.
+    pub fn mark_prekey_used(
         &self,
         id: u32,
+        version: Version,
         jid: &str,
         device_id: u32,
         ephemeral_key: &[u8],
         now: i64,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE prekeys SET used_at = COALESCE(used_at, ?2), used_by_jid = ?3,
+            "UPDATE prekeys SET record = x'', used_at = COALESCE(used_at, ?2), used_by_jid = ?3,
                                 used_by_device = ?4, used_ek = ?5
              WHERE id = ?1 AND version = ?6",
-            params![id, now, jid, device_id, ephemeral_key, Version::V2.to_db()],
-        )?;
-        Ok(())
-    }
-
-    /// Marks a prekey as consumed by a sender. It is deleted once that sender's
-    /// session is confirmed, or after the grace period.
-    pub fn mark_prekey_used(&self, id: u32, jid: &str, device_id: u32, now: i64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE prekeys SET used_at = COALESCE(used_at, ?2), used_by_jid = ?3,
-                                used_by_device = ?4
-             WHERE id = ?1",
-            params![id, now, jid, device_id],
+            params![id, now, jid, device_id, ephemeral_key, version.to_db()],
         )?;
         Ok(())
     }
@@ -604,13 +598,18 @@ mod tests {
     }
 
     #[test]
-    fn used_prekeys_leave_the_unused_set_but_stay_readable() {
+    fn a_used_prekey_is_wiped_and_only_its_use_kept() {
         let store = store_with_account();
         store.insert_prekey(1, b"one", Version::V03).expect("inserts");
         store.insert_prekey(2, b"two", Version::V03).expect("inserts");
-        store.mark_prekey_used(1, "bob@example.org", 9, 100).expect("marks");
+        store.mark_prekey_used(1, Version::V03, "bob@example.org", 9, b"base", 100).expect("marks");
         assert_eq!(store.unused_prekeys(Version::V03).expect("lists"), vec![b"two".to_vec()]);
-        assert_eq!(store.prekey(1, Version::V03).expect("reads"), Some(b"one".to_vec()));
+        assert_eq!(store.prekey(1, Version::V03).expect("reads"), None);
+        let record: Vec<u8> =
+            store.conn.query_row("SELECT record FROM prekeys WHERE id = 1", [], |row| row.get(0)).expect("row");
+        assert!(record.is_empty(), "the private key is gone from the database");
+        let used = store.prekey_use(1, Version::V03).expect("reads").expect("used");
+        assert_eq!((used.device_id, used.ephemeral_key), (9, Some(b"base".to_vec())));
         assert_eq!(store.delete_prekeys_used_by("bob@example.org", 8, Version::V03).expect("deletes"), 0);
         assert_eq!(store.delete_prekeys_used_by("bob@example.org", 9, Version::V03).expect("deletes"), 1);
         assert_eq!(store.prekey(1, Version::V03).expect("reads"), None);
@@ -623,7 +622,7 @@ mod tests {
         store.insert_prekey(2, b"new", Version::V2).expect("inserts");
         assert_eq!(store.prekey(1, Version::V2).expect("reads"), None, "an OMEMO 2 exchange can't use a 0.3 prekey");
         assert_eq!(store.unused_prekeys(Version::V2).expect("lists"), vec![b"new".to_vec()]);
-        store.mark_prekey_used_by_exchange(2, "bob@example.org", 9, b"ek", 100).expect("marks");
+        store.mark_prekey_used(2, Version::V2, "bob@example.org", 9, b"ek", 100).expect("marks");
         let used = store.prekey_use(2, Version::V2).expect("reads").expect("used");
         assert_eq!(
             (used.jid.as_str(), used.device_id, used.ephemeral_key),

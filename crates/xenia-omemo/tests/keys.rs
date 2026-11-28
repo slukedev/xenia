@@ -5,7 +5,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use common::{Directory, device, device_with, read, send};
+use common::{Directory, device, device_with, key_for, read, send};
 use xenia_omemo::{Bundle, OmemoConfig, OmemoError, Version};
 
 fn prekey_ids(bundle: &Bundle) -> BTreeSet<u32> {
@@ -51,7 +51,7 @@ async fn one_time_prekeys_are_refilled_to_100_once_fewer_than_25_remain() {
 }
 
 #[tokio::test]
-async fn a_used_prekey_is_kept_until_the_senders_session_is_confirmed() {
+async fn a_used_prekey_serves_one_exchange_and_is_wiped_at_once() {
     let directory = Directory::default();
     let alice = device("alice@example.org", &directory).await;
     let bob = device("bob@example.net", &directory).await;
@@ -63,29 +63,26 @@ async fn a_used_prekey_is_kept_until_the_senders_session_is_confirmed() {
     }
     directory.put(bob.own_jid().clone(), bob.device_id(), cached);
 
-    read(&bob, &alice, &send(&alice, &[&bob], &[], "first session", &directory).await).await;
+    let first = send(&alice, &[&bob], &[], "first session", &directory).await;
+    read(&bob, &alice, &first).await;
+    // Alice repeats her prekey message until Bob answers: his session reads it, the prekey isn't
+    // needed for that.
+    let repeated = send(&alice, &[&bob], &[], "still waiting", &directory).await;
+    assert_eq!(key_for(&repeated, &bob), Some(true));
+    assert_eq!(read(&bob, &alice, &repeated).await, "still waiting");
 
-    // Alice loses her session before Bob replies and builds a new one from the same
-    // bundle: Bob still has the prekey.
+    // Alice loses her session and builds a new one from the same bundle: the prekey's private
+    // key is gone, so it can't decrypt, and Bob repairs it as a broken session.
     let repair = alice
         .rebuild_session(bob.own_jid(), bob.device_id(), &directory)
         .await
         .expect("rebuilds")
         .expect("not in cooldown");
-    let received = bob.decrypt(alice.own_jid(), &repair.encrypted).await.expect("the prekey was kept");
-    assert!(received.new_session);
+    assert!(matches!(bob.decrypt(alice.own_jid(), &repair.encrypted).await, Err(OmemoError::BrokenSession { .. })));
 
-    // Once Bob replies and Alice answers on the session, the prekey is deleted.
-    read(&alice, &bob, &send(&bob, &[&alice], &[], "reply", &directory).await).await;
-    read(&bob, &alice, &send(&alice, &[&bob], &[], "confirmed", &directory).await).await;
-
-    // Another device of Alice's still has only the cached bundle.
-    let latecomer = device("alice@example.org", &directory).await;
-    let stale = latecomer
-        .encrypt(&[(bob.own_jid().clone(), vec![bob.device_id()])], &[], b"too late", &directory)
-        .await
-        .expect("encrypts with the stale bundle");
-    assert!(matches!(bob.decrypt(latecomer.own_jid(), &stale.encrypted).await, Err(OmemoError::BrokenSession { .. })));
+    // The first exchange replayed once Bob's session is gone is recognised, not taken anew.
+    bob.rebuild_session(alice.own_jid(), alice.device_id(), &directory).await.expect("rebuilds");
+    assert!(matches!(bob.decrypt(alice.own_jid(), &first).await, Err(OmemoError::Duplicate)));
 }
 
 #[tokio::test]
