@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use common::{Directory, device, device_with, read, send};
-use xenia_omemo::{Bundle, OmemoConfig, OmemoError};
+use xenia_omemo::{Bundle, OmemoConfig, OmemoError, Version};
 
 fn prekey_ids(bundle: &Bundle) -> BTreeSet<u32> {
     bundle.prekeys.as_ref().map(|list| list.keys.iter().map(|key| key.pre_key_id).collect()).unwrap_or_default()
@@ -100,7 +100,7 @@ async fn a_message_built_on_the_previous_signed_prekey_still_decrypts() {
     directory.publish(&bob).await;
     let after = signed_prekey_id(&bob.own_bundle().await.expect("bundle"));
     assert_ne!(before, after);
-    assert!(!bob.maintain().await.expect("maintains"), "nothing else is due");
+    assert!(bob.maintain().await.expect("maintains").is_empty(), "nothing else is due");
 
     assert_eq!(read(&bob, &alice, &in_flight).await, "sent before the rotation");
     let carol = device("carol@example.com", &directory).await;
@@ -131,7 +131,7 @@ async fn maintenance_rotates_the_signed_prekey_when_it_is_due() {
     config.signed_prekey_rotation = Duration::ZERO;
     let bob = device_with("bob@example.net", &directory, config).await;
     let before = signed_prekey_id(&bob.own_bundle().await.expect("bundle"));
-    assert!(bob.maintain().await.expect("maintains"));
+    assert_eq!(bob.maintain().await.expect("maintains"), vec![Version::V03, Version::V2]);
     let after = signed_prekey_id(&bob.own_bundle().await.expect("bundle"));
     assert_ne!(before, after);
 }

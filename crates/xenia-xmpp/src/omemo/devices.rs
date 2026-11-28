@@ -101,7 +101,7 @@ pub(crate) async fn publish_own(inner: &Inner) -> Result<()> {
 /// Housekeeping, about daily: rotates the signed prekey and refills one-time prekeys, and
 /// publishes the bundle when that changed it.
 pub(crate) async fn maintain(inner: &Inner) -> Result<()> {
-    if inner.omemo.maintain().await.map_err(super::engine_error)? {
+    if inner.omemo.maintain().await.map_err(super::engine_error)?.contains(&xenia_omemo::Version::V03) {
         publish_bundle(inner).await?;
     }
     Ok(())

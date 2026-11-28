@@ -9,10 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::Version;
 use crate::error::{OmemoError, Result};
 use crate::trust::Trust;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// One-time prekey ids are 24-bit in libsignal's Java and C implementations.
 const MAX_PREKEY_ID: u32 = 0x00FF_FFFF;
@@ -60,6 +61,22 @@ CREATE TABLE verified_accounts (
 ) WITHOUT ROWID;
 ";
 
+/// OMEMO 2: its own prekeys and signed prekeys (`version` 2; 0 is OMEMO 0.3) and sessions,
+/// the Ed25519 form of identity keys seen through it, and the ephemeral key of the exchange
+/// that used a prekey, so a replayed exchange is recognised.
+const MIGRATION_2: &str = "
+ALTER TABLE prekeys ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE prekeys ADD COLUMN used_ek BLOB;
+ALTER TABLE signed_prekeys ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE identities ADD COLUMN ed25519_key BLOB;
+CREATE TABLE sessions_v2 (
+    jid TEXT NOT NULL,
+    device_id INTEGER NOT NULL,
+    record BLOB NOT NULL,
+    PRIMARY KEY (jid, device_id)
+) WITHOUT ROWID;
+";
+
 /// Where the account's OMEMO database lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreLocation {
@@ -92,8 +109,19 @@ pub(crate) struct AccountRow {
 /// A remote device's stored identity.
 pub(crate) struct IdentityRow {
     pub device_id: u32,
+    /// The Curve25519 key as libsignal serializes it (0x05 and 32 bytes), whichever version
+    /// it was learned through.
     pub identity_key: Vec<u8>,
+    /// The Ed25519 form, once the device used OMEMO 2.
+    pub ed25519_key: Option<Vec<u8>>,
     pub trust: Trust,
+}
+
+/// Who used a one-time prekey, and with which ephemeral key (OMEMO 2 only).
+pub(crate) struct PreKeyUse {
+    pub jid: String,
+    pub device_id: u32,
+    pub ephemeral_key: Option<Vec<u8>>,
 }
 
 pub(crate) struct CurrentSignedPreKey {
@@ -141,7 +169,13 @@ impl Store {
         match version {
             0 => {
                 self.conn.execute_batch(&format!(
-                    "BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                    "BEGIN IMMEDIATE; {SCHEMA} {MIGRATION_2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                ))?;
+                Ok(())
+            }
+            1 => {
+                self.conn.execute_batch(&format!(
+                    "BEGIN IMMEDIATE; {MIGRATION_2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
                 ))?;
                 Ok(())
             }
@@ -237,13 +271,60 @@ impl Store {
         Ok(ids)
     }
 
-    pub fn insert_prekey(&self, id: u32, record: &[u8]) -> Result<()> {
-        self.conn.execute("INSERT INTO prekeys (id, record) VALUES (?1, ?2)", params![id, record])?;
+    pub fn insert_prekey(&self, id: u32, record: &[u8], version: Version) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO prekeys (id, record, version) VALUES (?1, ?2, ?3)",
+            params![id, record, version.to_db()],
+        )?;
         Ok(())
     }
 
-    pub fn prekey(&self, id: u32) -> Result<Option<Vec<u8>>> {
-        Ok(self.conn.query_row("SELECT record FROM prekeys WHERE id = ?1", [id], |row| row.get(0)).optional()?)
+    pub fn prekey(&self, id: u32, version: Version) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT record FROM prekeys WHERE id = ?1 AND version = ?2",
+                params![id, version.to_db()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn prekey_use(&self, id: u32, version: Version) -> Result<Option<PreKeyUse>> {
+        self.conn
+            .query_row(
+                "SELECT used_by_jid, used_by_device, used_ek FROM prekeys
+                 WHERE id = ?1 AND version = ?2 AND used_at IS NOT NULL",
+                params![id, version.to_db()],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .map(|(jid, device, ephemeral_key)| {
+                Ok(PreKeyUse {
+                    jid: jid.unwrap_or_default(),
+                    device_id: device_from_db(device.unwrap_or(0))?,
+                    ephemeral_key,
+                })
+            })
+            .transpose()
+    }
+
+    /// Marks an OMEMO 2 prekey as used by an exchange, like [`Store::mark_prekey_used`].
+    pub fn mark_prekey_used_by_exchange(
+        &self,
+        id: u32,
+        jid: &str,
+        device_id: u32,
+        ephemeral_key: &[u8],
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE prekeys SET used_at = COALESCE(used_at, ?2), used_by_jid = ?3,
+                                used_by_device = ?4, used_ek = ?5
+             WHERE id = ?1 AND version = ?6",
+            params![id, now, jid, device_id, ephemeral_key, Version::V2.to_db()],
+        )?;
+        Ok(())
     }
 
     /// Marks a prekey as consumed by a sender. It is deleted once that sender's
@@ -258,31 +339,38 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_prekeys_used_by(&self, jid: &str, device_id: u32) -> Result<usize> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM prekeys WHERE used_by_jid = ?1 AND used_by_device = ?2", params![jid, device_id])?)
+    pub fn delete_prekeys_used_by(&self, jid: &str, device_id: u32, version: Version) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM prekeys WHERE used_by_jid = ?1 AND used_by_device = ?2 AND version = ?3",
+            params![jid, device_id, version.to_db()],
+        )?)
     }
 
     pub fn delete_prekeys_used_before(&self, cutoff: i64) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM prekeys WHERE used_at IS NOT NULL AND used_at <= ?1", [cutoff])?)
     }
 
-    pub fn unused_prekeys(&self) -> Result<Vec<Vec<u8>>> {
-        let mut statement = self.conn.prepare("SELECT record FROM prekeys WHERE used_at IS NULL ORDER BY id")?;
-        let rows = statement.query_map([], |row| row.get(0))?;
+    pub fn unused_prekeys(&self, version: Version) -> Result<Vec<Vec<u8>>> {
+        let mut statement =
+            self.conn.prepare("SELECT record FROM prekeys WHERE used_at IS NULL AND version = ?1 ORDER BY id")?;
+        let rows = statement.query_map([version.to_db()], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn unused_prekey_count(&self) -> Result<usize> {
-        let count: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM prekeys WHERE used_at IS NULL", [], |row| row.get(0))?;
+    pub fn unused_prekey_count(&self, version: Version) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM prekeys WHERE used_at IS NULL AND version = ?1",
+            [version.to_db()],
+            |row| row.get(0),
+        )?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
     #[cfg(test)]
-    pub fn prekey_count(&self) -> Result<usize> {
-        let count: i64 = self.conn.query_row("SELECT COUNT(*) FROM prekeys", [], |row| row.get(0))?;
+    pub fn prekey_count(&self, version: Version) -> Result<usize> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM prekeys WHERE version = ?1", [version.to_db()], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
@@ -297,26 +385,36 @@ impl Store {
 
     /// Stores a new signed prekey and makes it the current one; the previous ones
     /// stay usable for in-flight messages until the grace period ends.
-    pub fn insert_current_signed_prekey(&self, id: u32, record: &[u8], now: i64) -> Result<()> {
-        self.conn.execute("UPDATE signed_prekeys SET superseded_at = ?1 WHERE superseded_at IS NULL", [now])?;
+    pub fn insert_current_signed_prekey(&self, id: u32, record: &[u8], now: i64, version: Version) -> Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO signed_prekeys (id, record, created_at) VALUES (?1, ?2, ?3)",
-            params![id, record, now],
+            "UPDATE signed_prekeys SET superseded_at = ?1 WHERE superseded_at IS NULL AND version = ?2",
+            params![now, version.to_db()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO signed_prekeys (id, record, created_at, version) VALUES (?1, ?2, ?3, ?4)",
+            params![id, record, now, version.to_db()],
         )?;
         Ok(())
     }
 
-    pub fn signed_prekey(&self, id: u32) -> Result<Option<Vec<u8>>> {
-        Ok(self.conn.query_row("SELECT record FROM signed_prekeys WHERE id = ?1", [id], |row| row.get(0)).optional()?)
+    pub fn signed_prekey(&self, id: u32, version: Version) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT record FROM signed_prekeys WHERE id = ?1 AND version = ?2",
+                params![id, version.to_db()],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
-    pub fn current_signed_prekey(&self) -> Result<Option<CurrentSignedPreKey>> {
+    pub fn current_signed_prekey(&self, version: Version) -> Result<Option<CurrentSignedPreKey>> {
         Ok(self
             .conn
             .query_row(
                 "SELECT record, created_at FROM signed_prekeys
-                 WHERE superseded_at IS NULL ORDER BY created_at DESC, id DESC LIMIT 1",
-                [],
+                 WHERE superseded_at IS NULL AND version = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [version.to_db()],
                 |row| Ok(CurrentSignedPreKey { record: row.get(0)?, created_at: row.get(1)? }),
             )
             .optional()?)
@@ -361,30 +459,63 @@ impl Store {
         Ok(())
     }
 
+    pub fn session_v2(&self, jid: &str, device_id: u32) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT record FROM sessions_v2 WHERE jid = ?1 AND device_id = ?2",
+                params![jid, device_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn store_session_v2(&self, jid: &str, device_id: u32, record: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sessions_v2 (jid, device_id, record) VALUES (?1, ?2, ?3)
+             ON CONFLICT (jid, device_id) DO UPDATE SET record = excluded.record",
+            params![jid, device_id, record],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session_v2(&self, jid: &str, device_id: u32) -> Result<()> {
+        self.conn.execute("DELETE FROM sessions_v2 WHERE jid = ?1 AND device_id = ?2", params![jid, device_id])?;
+        Ok(())
+    }
+
     // Remote identities
 
     pub fn identity(&self, jid: &str, device_id: u32) -> Result<Option<IdentityRow>> {
         self.conn
             .query_row(
-                "SELECT identity_key, trust FROM identities WHERE jid = ?1 AND device_id = ?2",
+                "SELECT identity_key, trust, ed25519_key FROM identities WHERE jid = ?1 AND device_id = ?2",
                 params![jid, device_id],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<Vec<u8>>>(2)?)),
             )
             .optional()?
-            .map(|(identity_key, trust)| Ok(IdentityRow { device_id, identity_key, trust: Trust::from_db(trust)? }))
+            .map(|(identity_key, trust, ed25519_key)| {
+                Ok(IdentityRow { device_id, identity_key, ed25519_key, trust: Trust::from_db(trust)? })
+            })
             .transpose()
     }
 
     pub fn identities(&self, jid: &str) -> Result<Vec<IdentityRow>> {
         let mut statement = self.conn.prepare(
-            "SELECT device_id, identity_key, trust FROM identities WHERE jid = ?1
+            "SELECT device_id, identity_key, trust, ed25519_key FROM identities WHERE jid = ?1
              ORDER BY first_seen, device_id",
         )?;
-        let rows = statement
-            .query_map([jid], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, i64>(2)?)))?;
+        let rows = statement.query_map([jid], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, i64>(2)?, row.get(3)?))
+        })?;
         rows.map(|row| {
-            let (device_id, identity_key, trust) = row?;
-            Ok(IdentityRow { device_id: device_from_db(device_id)?, identity_key, trust: Trust::from_db(trust)? })
+            let (device_id, identity_key, trust, ed25519_key) = row?;
+            Ok(IdentityRow {
+                device_id: device_from_db(device_id)?,
+                identity_key,
+                ed25519_key,
+                trust: Trust::from_db(trust)?,
+            })
         })
         .collect()
     }
@@ -401,6 +532,14 @@ impl Store {
             "INSERT INTO identities (jid, device_id, identity_key, trust, first_seen)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![jid, device_id, identity_key, trust.to_db(), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_identity_ed25519(&self, jid: &str, device_id: u32, ed25519_key: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE identities SET ed25519_key = ?3 WHERE jid = ?1 AND device_id = ?2",
+            params![jid, device_id, ed25519_key],
         )?;
         Ok(())
     }
@@ -448,8 +587,8 @@ mod tests {
     #[test]
     fn prekey_ids_skip_ids_still_in_use_after_wrapping() {
         let store = store_with_account();
-        store.insert_prekey(1, b"kept").expect("inserts");
-        store.insert_prekey(2, b"kept").expect("inserts");
+        store.insert_prekey(1, b"kept", Version::V03).expect("inserts");
+        store.insert_prekey(2, b"kept", Version::V2).expect("inserts");
         store.conn.execute("UPDATE account SET next_prekey_id = ?1", [MAX_PREKEY_ID]).expect("updates");
         let ids = store.allocate_prekey_ids(2).expect("allocates");
         assert_eq!(ids, vec![MAX_PREKEY_ID, 3]);
@@ -467,27 +606,73 @@ mod tests {
     #[test]
     fn used_prekeys_leave_the_unused_set_but_stay_readable() {
         let store = store_with_account();
-        store.insert_prekey(1, b"one").expect("inserts");
-        store.insert_prekey(2, b"two").expect("inserts");
+        store.insert_prekey(1, b"one", Version::V03).expect("inserts");
+        store.insert_prekey(2, b"two", Version::V03).expect("inserts");
         store.mark_prekey_used(1, "bob@example.org", 9, 100).expect("marks");
-        assert_eq!(store.unused_prekeys().expect("lists"), vec![b"two".to_vec()]);
-        assert_eq!(store.prekey(1).expect("reads"), Some(b"one".to_vec()));
-        assert_eq!(store.delete_prekeys_used_by("bob@example.org", 8).expect("deletes"), 0);
-        assert_eq!(store.delete_prekeys_used_by("bob@example.org", 9).expect("deletes"), 1);
-        assert_eq!(store.prekey(1).expect("reads"), None);
+        assert_eq!(store.unused_prekeys(Version::V03).expect("lists"), vec![b"two".to_vec()]);
+        assert_eq!(store.prekey(1, Version::V03).expect("reads"), Some(b"one".to_vec()));
+        assert_eq!(store.delete_prekeys_used_by("bob@example.org", 8, Version::V03).expect("deletes"), 0);
+        assert_eq!(store.delete_prekeys_used_by("bob@example.org", 9, Version::V03).expect("deletes"), 1);
+        assert_eq!(store.prekey(1, Version::V03).expect("reads"), None);
+    }
+
+    #[test]
+    fn each_version_has_its_own_prekeys_and_signed_prekeys() {
+        let store = store_with_account();
+        store.insert_prekey(1, b"old", Version::V03).expect("inserts");
+        store.insert_prekey(2, b"new", Version::V2).expect("inserts");
+        assert_eq!(store.prekey(1, Version::V2).expect("reads"), None, "an OMEMO 2 exchange can't use a 0.3 prekey");
+        assert_eq!(store.unused_prekeys(Version::V2).expect("lists"), vec![b"new".to_vec()]);
+        store.mark_prekey_used_by_exchange(2, "bob@example.org", 9, b"ek", 100).expect("marks");
+        let used = store.prekey_use(2, Version::V2).expect("reads").expect("used");
+        assert_eq!(
+            (used.jid.as_str(), used.device_id, used.ephemeral_key),
+            ("bob@example.org", 9, Some(b"ek".to_vec()))
+        );
+        store.insert_current_signed_prekey(1, b"0.3", 10, Version::V03).expect("inserts");
+        store.insert_current_signed_prekey(2, b"2", 20, Version::V2).expect("inserts");
+        assert_eq!(
+            store.current_signed_prekey(Version::V03).expect("reads").map(|key| key.record),
+            Some(b"0.3".to_vec())
+        );
+        assert_eq!(store.current_signed_prekey(Version::V2).expect("reads").map(|key| key.record), Some(b"2".to_vec()));
     }
 
     #[test]
     fn a_new_signed_prekey_supersedes_the_old_one_without_deleting_it() {
         let store = store_with_account();
-        store.insert_current_signed_prekey(1, b"old", 10).expect("inserts");
-        store.insert_current_signed_prekey(2, b"new", 20).expect("inserts");
-        assert_eq!(store.current_signed_prekey().expect("reads").map(|key| key.record), Some(b"new".to_vec()));
-        assert_eq!(store.signed_prekey(1).expect("reads"), Some(b"old".to_vec()));
+        store.insert_current_signed_prekey(1, b"old", 10, Version::V03).expect("inserts");
+        store.insert_current_signed_prekey(2, b"new", 20, Version::V03).expect("inserts");
+        assert_eq!(
+            store.current_signed_prekey(Version::V03).expect("reads").map(|key| key.record),
+            Some(b"new".to_vec())
+        );
+        assert_eq!(store.signed_prekey(1, Version::V03).expect("reads"), Some(b"old".to_vec()));
         assert_eq!(store.delete_signed_prekeys_superseded_before(19).expect("deletes"), 0);
         assert_eq!(store.delete_signed_prekeys_superseded_before(20).expect("deletes"), 1);
-        assert_eq!(store.signed_prekey(1).expect("reads"), None);
-        assert_eq!(store.signed_prekey(2).expect("reads"), Some(b"new".to_vec()));
+        assert_eq!(store.signed_prekey(1, Version::V03).expect("reads"), None);
+        assert_eq!(store.signed_prekey(2, Version::V03).expect("reads"), Some(b"new".to_vec()));
+    }
+
+    #[test]
+    fn a_version_1_store_is_migrated_and_keeps_its_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("omemo.sqlite3");
+        {
+            let conn = Connection::open(&path).expect("opens");
+            conn.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 1;")).expect("creates version 1");
+            conn.execute("INSERT INTO prekeys (id, record) VALUES (5, x'01')", []).expect("inserts");
+            conn.execute(
+                "INSERT INTO identities (jid, device_id, identity_key, trust, first_seen) VALUES ('b@x', 3, x'05', 2, 0)",
+                [],
+            )
+            .expect("inserts");
+        }
+        let store = Store::open(&StoreLocation::Path(path)).expect("migrates");
+        assert_eq!(store.prekey(5, Version::V03).expect("reads"), Some(vec![1]));
+        let identity = store.identity("b@x", 3).expect("reads").expect("kept");
+        assert_eq!((identity.trust, identity.ed25519_key), (Trust::Verified, None));
+        assert_eq!(store.session_v2("b@x", 3).expect("reads"), None);
     }
 
     #[test]

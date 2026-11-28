@@ -14,6 +14,7 @@ use libsignal_protocol::{
     SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
 };
 
+use crate::Version;
 use crate::error::OmemoError;
 use crate::store::{Store, unix_now};
 use crate::trust::Trust;
@@ -150,14 +151,14 @@ impl<'a> PreKeys<'a> {
 impl PreKeyStore for PreKeys<'_> {
     async fn get_pre_key(&self, prekey_id: PreKeyId) -> SignalResult<PreKeyRecord> {
         self.store
-            .prekey(prekey_id.into())
+            .prekey(prekey_id.into(), Version::V03)
             .map_err(storage)?
             .ok_or(SignalProtocolError::InvalidPreKeyId)
             .and_then(|bytes| PreKeyRecord::deserialize(&bytes))
     }
 
     async fn save_pre_key(&mut self, prekey_id: PreKeyId, record: &PreKeyRecord) -> SignalResult<()> {
-        self.store.insert_prekey(prekey_id.into(), &record.serialize()?).map_err(storage)
+        self.store.insert_prekey(prekey_id.into(), &record.serialize()?, Version::V03).map_err(storage)
     }
 
     async fn remove_pre_key(&mut self, prekey_id: PreKeyId) -> SignalResult<()> {
@@ -177,7 +178,7 @@ pub(crate) struct SignedPreKeys<'a>(pub &'a Store);
 impl SignedPreKeyStore for SignedPreKeys<'_> {
     async fn get_signed_pre_key(&self, signed_prekey_id: SignedPreKeyId) -> SignalResult<SignedPreKeyRecord> {
         self.0
-            .signed_prekey(signed_prekey_id.into())
+            .signed_prekey(signed_prekey_id.into(), Version::V03)
             .map_err(storage)?
             .ok_or(SignalProtocolError::InvalidSignedPreKeyId)
             .and_then(|bytes| SignedPreKeyRecord::deserialize(&bytes))
@@ -188,7 +189,9 @@ impl SignedPreKeyStore for SignedPreKeys<'_> {
         signed_prekey_id: SignedPreKeyId,
         record: &SignedPreKeyRecord,
     ) -> SignalResult<()> {
-        self.0.insert_current_signed_prekey(signed_prekey_id.into(), &record.serialize()?, unix_now()).map_err(storage)
+        self.0
+            .insert_current_signed_prekey(signed_prekey_id.into(), &record.serialize()?, unix_now(), Version::V03)
+            .map_err(storage)
     }
 }
 
