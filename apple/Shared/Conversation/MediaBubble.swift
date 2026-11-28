@@ -279,7 +279,7 @@ extension TimelineMessage {
         TimelineMessage(
             id: id, eventId: eventId, senderId: senderId, senderName: senderName, senderAvatarUrl: senderAvatarUrl,
             isOwn: isOwn, timestampMs: timestampMs, content: content, isEdited: isEdited, mentionsMe: mentionsMe,
-            sendState: sendState, reactions: reactions, reply: nil, thread: thread, readBy: readBy, canEdit: canEdit,
+            sendState: sendState, senderTrust: senderTrust, reactions: reactions, reply: nil, thread: thread, readBy: readBy, canEdit: canEdit,
             canReply: canReply, canForward: canForward, canRedact: canRedact, isPinned: isPinned, run: run, showSender: showSender,
             delivery: delivery, seen: seen, isHighlighted: isHighlighted
         )

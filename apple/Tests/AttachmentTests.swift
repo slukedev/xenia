@@ -98,7 +98,7 @@ struct AttachmentTests {
     private static func message(_ id: String, from sender: String, isOwn: Bool = false, _ content: MessageContent, reactions: [Reaction] = []) -> TimelineMessage {
         TimelineMessage(
             id: id, eventId: "$\(id)", senderId: "@\(sender.lowercased()):localhost", senderName: sender, senderAvatarUrl: nil,
-            isOwn: isOwn, timestampMs: 0, content: content, isEdited: false, mentionsMe: false, sendState: .sent,
+            isOwn: isOwn, timestampMs: 0, content: content, isEdited: false, mentionsMe: false, sendState: .sent, senderTrust: .notApplicable,
             reactions: reactions, reply: nil, thread: nil, readBy: [], canEdit: false, canReply: true, canForward: true, canRedact: false,
             isPinned: false, run: RunPosition(isFirst: true, isLast: true), showSender: false, delivery: nil, seen: nil, isHighlighted: false
         )
