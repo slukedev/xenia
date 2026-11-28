@@ -374,6 +374,10 @@ struct DevicesSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            Text(title)
+                .font(.headline)
+                .padding(.top, Theme.Spacing.l)
+                .accessibilityAddTraits(.isHeader)
             DevicesList(devices: devices, title: title)
             Divider()
             HStack {
