@@ -376,6 +376,15 @@ async fn a_private_room_encrypts_for_every_member_and_public_rooms_cannot() {
     for invitee in [bob.jid(), carol.jid()] {
         alice.account.invite_to_room(&team, &invitee, None, true).await.expect("invites");
     }
+    // The invitations made them members; joining before the room handled them is refused.
+    for client in [&mut bob, &mut carol] {
+        let room = team.clone();
+        client
+            .wait_for("the invitation", |e| {
+                matches!(e, XmppEvent::RoomInvite { room: r, .. } if *r == room).then_some(())
+            })
+            .await;
+    }
     bob.account.join_room(&team, "bob", None).await.expect("joins");
     carol.account.join_room(&team, "carol", None).await.expect("joins");
     for client in [&mut alice, &mut bob] {
