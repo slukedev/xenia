@@ -1,0 +1,224 @@
+//! Group chats, bookmarks, files and push against a real Quark server.
+
+mod common;
+
+use minidom::Element;
+use xenia_xmpp::{BareJid, Bookmark, RoomOptions, SendOptions, XmppAccount, XmppEvent};
+
+fn room(name: &str) -> BareJid {
+    BareJid::new(&format!("{name}@rooms.{}", common::DOMAIN)).expect("room")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_room_is_created_joined_and_keeps_history() {
+    let server = quark_or_skip!();
+    for user in ["alice", "bob", "carol"] {
+        server.create_user(user).await;
+    }
+    let mut alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    let team = room("team");
+
+    let options = RoomOptions { name: Some("Team".into()), members_only: false, ..RoomOptions::default() };
+    assert!(alice.account.create_room(&team, "alice", options).await.expect("creates"), "status 201");
+    bob.account.join_room(&team, "bob", None).await.expect("joins");
+    let occupants = alice.account.occupants(&team);
+    assert!(occupants.iter().any(|o| o.nick == "bob" && o.occupant_id.is_some()), "{occupants:?}");
+
+    alice.account.send_message(&team, "welcome", SendOptions::default()).await.expect("sends");
+    let at_bob = bob.wait_for_body(&team, "welcome").await;
+    assert!(at_bob.stanza_id.is_some() && at_bob.sender.occupant_id.is_some());
+    assert_eq!(at_bob.sender.nick.as_deref(), Some("alice"));
+    bob.account.send_message(&team, "thanks", SendOptions::default()).await.expect("sends");
+    let own_echo = alice.wait_for_body(&team, "thanks").await;
+    assert!(!own_echo.is_outgoing);
+    let mine = alice.account.messages(&team, None, 10).await.expect("page").messages;
+    assert_eq!(
+        mine.iter().filter(|m| m.body.as_deref() == Some("welcome")).count(),
+        1,
+        "the echo merged into the sent message"
+    );
+
+    // A late joiner gets the history from the room's archive.
+    let mut carol = server.connect("carol").await;
+    carol.account.join_room(&team, "carol", None).await.expect("joins");
+    carol
+        .wait_for("room history", |e| {
+            matches!(e, XmppEvent::HistorySynced { archive } if *archive == team).then_some(())
+        })
+        .await;
+    let history: Vec<String> = carol
+        .account
+        .messages(&team, None, 10)
+        .await
+        .expect("page")
+        .messages
+        .into_iter()
+        .filter_map(|m| m.body)
+        .collect();
+    assert_eq!(history, vec!["welcome", "thanks"]);
+    let conversation = carol.account.conversation(&team).await.expect("ok").expect("exists");
+    assert_eq!(conversation.name.as_deref(), Some("Team"));
+    assert!(conversation.joined);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moderators_remove_messages_and_impostors_cannot_retract() {
+    let server = quark_or_skip!();
+    for user in ["alice", "bob", "mallory"] {
+        server.create_user(user).await;
+    }
+    let alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    let mallory = server.connect("mallory").await;
+    let team = room("mods");
+    alice
+        .account
+        .create_room(&team, "alice", RoomOptions { members_only: false, ..Default::default() })
+        .await
+        .expect("creates");
+    bob.account.join_room(&team, "bob", None).await.expect("joins");
+    mallory.account.join_room(&team, "mallory", None).await.expect("joins");
+
+    alice.account.send_message(&team, "keep me", SendOptions::default()).await.expect("sends");
+    let keep = bob.wait_for_body(&team, "keep me").await;
+    let stanza_id = keep.stanza_id.clone().expect("stanza id");
+    let forged: Element = format!(
+        "<message xmlns='jabber:client' type='groupchat' to='{team}' id='f'>\
+         <retract xmlns='urn:xmpp:message-retract:1' id='{stanza_id}'/><body>x</body></message>"
+    )
+    .parse()
+    .expect("xml");
+    mallory.account.send_raw_for_tests(forged).await.expect("sends");
+    mallory.account.send_message(&team, "spam", SendOptions::default()).await.expect("sends");
+    let spam = bob.wait_for_body(&team, "spam").await;
+    let kept = bob.account.message(keep.id).await.expect("ok").expect("exists");
+    assert!(kept.retraction.is_none(), "only the author or a moderator may remove it");
+
+    // Alice owns the room, so she moderates; she refers to the message by the room's id.
+    let at_alice = alice.account.messages(&team, None, 10).await.expect("page");
+    let spam_at_alice = at_alice.messages.iter().find(|m| m.body.as_deref() == Some("spam"));
+    let spam_at_alice = match spam_at_alice {
+        Some(m) => m.clone(),
+        None => {
+            let mut alice = alice;
+            let m = alice.wait_for_body(&team, "spam").await;
+            alice.account.moderate(m.id, Some("spam")).await.expect("moderates");
+            let removed = bob.wait_for_update("moderation", spam.id, |m| m.retraction.is_some()).await;
+            assert!(removed.retraction.expect("retracted").by_moderator);
+            return;
+        }
+    };
+    alice.account.moderate(spam_at_alice.id, Some("spam")).await.expect("moderates");
+    let removed = bob.wait_for_update("moderation", spam.id, |m| m.retraction.is_some()).await;
+    assert!(removed.retraction.expect("retracted").by_moderator);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invitations_reach_the_invitee() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    let team = room("party");
+    alice.account.create_room(&team, "alice", RoomOptions::default()).await.expect("creates");
+    alice.account.invite_to_room(&team, &bob.jid(), Some("come"), true).await.expect("invites");
+    let (invited_to, reason) = bob
+        .wait_for("invite", |e| match e {
+            XmppEvent::RoomInvite { room, reason, .. } => Some((room.clone(), reason.clone())),
+            _ => None,
+        })
+        .await;
+    assert_eq!(invited_to, team);
+    assert_eq!(reason.as_deref(), Some("come"));
+    // The mediated invitation made bob a member of the members-only room.
+    bob.account.join_room(&team, "bob", None).await.expect("joins");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bookmarks_survive_a_restart_and_autojoin() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    let alice = server.connect("alice").await;
+    let team = room("saved");
+    alice.account.create_room(&team, "alice", RoomOptions::default()).await.expect("creates");
+    let bookmark =
+        Bookmark { room: team.clone(), name: Some("Saved".into()), nick: Some("ally".into()), autojoin: true };
+    alice.account.set_bookmark(&bookmark).await.expect("saves");
+    // Updating it again exercises the node's existing configuration.
+    alice.account.set_bookmark(&bookmark).await.expect("saves again");
+    alice.account.disconnect().await;
+    drop(alice);
+
+    // A new device starts with an empty database.
+    let mut phone = server.connect_device("alice", "alice-new-phone").await;
+    phone.wait_for("autojoin", |e| matches!(e, XmppEvent::RoomJoined { room } if *room == team).then_some(())).await;
+    assert_eq!(phone.account.bookmarks().await.expect("list"), vec![bookmark]);
+    assert!(phone.account.occupants(&team).iter().any(|o| o.nick == "ally"));
+    phone.account.remove_bookmark(&team).await.expect("removes");
+    assert!(phone.account.bookmarks().await.expect("list").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_upload_and_download() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    assert!(alice.account.server_info().upload_service.is_some());
+    let bytes: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let path = server.dir.path().join("photo.jpg");
+    std::fs::write(&path, &bytes).expect("writes");
+
+    alice
+        .account
+        .send_file(&bob.jid(), &path, "../photo\u{202e}gpj.jpg", "image/jpeg")
+        .await
+        .expect("uploads and sends");
+    let alice_jid = alice.jid();
+    let received = bob
+        .wait_for("file message", |e| match e {
+            XmppEvent::MessagesAdded { conversation, messages } if *conversation == alice_jid => {
+                messages.iter().find(|m| m.attachment.is_some()).cloned()
+            }
+            _ => None,
+        })
+        .await;
+    let attachment = received.attachment.expect("attachment");
+    assert!(attachment.url.starts_with("https://"));
+    assert!(received.body.is_none(), "the URL body is the attachment, not text");
+    let downloaded = bob.account.download(&attachment.url, 1 << 20).await.expect("downloads");
+    assert_eq!(downloaded, bytes);
+    assert!(matches!(bob.account.download(&attachment.url, 1000).await, Err(xenia_xmpp::XmppError::TooLarge { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_can_be_enabled_and_disabled() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    let alice = server.connect("alice").await;
+    let app_server = BareJid::new("push.example.org").expect("jid");
+    alice.account.enable_push(&app_server, "device-token-node", Some("s3cret")).await.expect("enables");
+    alice.account.disable_push(&app_server, Some("device-token-node")).await.expect("disables");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_nickname_and_avatar() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let mut alice = server.connect("alice").await;
+    let mut bob = server.connect("bob").await;
+    common::befriend(&mut alice, &mut bob).await;
+    alice.account.set_nickname("Alice A.").await.expect("publishes nick");
+    assert_eq!(bob.account.fetch_nickname(&alice.jid()).await.expect("fetches").as_deref(), Some("Alice A."));
+    let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    alice.account.set_avatar(&png, "image/png").await.expect("publishes avatar");
+    let alice_jid = alice.jid();
+    bob.wait_for("avatar", |e| matches!(e, XmppEvent::AvatarChanged { jid } if *jid == alice_jid).then_some(())).await;
+    let avatar = bob.account.avatar(&alice.jid()).await.expect("ok").expect("cached");
+    assert_eq!(avatar.bytes, png);
+    let _ = XmppAccount::jid;
+}

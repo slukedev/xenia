@@ -1,0 +1,39 @@
+//! Xenia's XMPP engine: one account's connection, roster, chats, group chats, files and local
+//! history, on tokio-xmpp and xmpp-parsers.
+//!
+//! Open an [`XmppAccount`] from an [`AccountConfig`], give it a password
+//! ([`XmppAccount::set_password`], stored in the host's [`SecretStore`]), [`connect`] and listen
+//! to [`XmppEvent`]s. Reads (conversations, timelines, roster) come from the account's SQLite
+//! database; actions are async methods. Nothing blocks the async runtime.
+//!
+//! [`connect`]: XmppAccount::connect
+
+mod account;
+mod chat;
+pub mod config;
+mod connection;
+mod contacts;
+mod disco;
+pub mod error;
+mod handler;
+pub mod limits;
+mod mam;
+pub mod models;
+mod muc;
+pub mod omemo;
+pub mod payloads;
+mod pep;
+mod push;
+mod store;
+mod tls;
+mod transport;
+mod upload;
+mod util;
+
+pub use account::XmppAccount;
+pub use chat::SendOptions;
+pub use config::{AccountConfig, SecretStore, ServerAddress, Timeouts, Transport, TrustPolicy, UserAgent};
+pub use error::{Result, XmppError};
+pub use jid::{BareJid, FullJid, Jid};
+pub use models::*;
+pub use muc::RoomOptions;

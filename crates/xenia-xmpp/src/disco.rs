@@ -1,0 +1,165 @@
+//! Service discovery (XEP-0030) both ways: what we advertise, with entity capabilities
+//! (XEP-0115 and XEP-0390), and what the server offers.
+
+use jid::{BareJid, Jid};
+use minidom::Element;
+use xmpp_parsers::{
+    caps::{self, Caps},
+    data_forms::DataForm,
+    disco::{DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult, Identity},
+    ecaps2::{self, ECaps2},
+    hashes::Algo,
+    ns,
+};
+
+use crate::{
+    account::Inner,
+    error::Result,
+    models::ServerInfo,
+    payloads::{NODE_VCARD4, NS_CONFERENCE, NS_FALLBACK, NS_MODERATE, NS_REPLY, NS_RETRACT},
+};
+
+/// Where our capabilities hash points (XEP-0115 `node`).
+pub(crate) const CAPS_NODE: &str = "https://xenia.chat";
+
+/// XEP-0050 ad-hoc commands.
+pub(crate) const NS_COMMANDS: &str = "http://jabber.org/protocol/commands";
+
+/// The ad-hoc command that makes an invite (XEP-0401).
+pub(crate) const NODE_INVITE: &str = "urn:xmpp:invite#invite";
+
+/// Features this client supports, sorted for a stable hash.
+pub(crate) fn our_features(inner: &Inner) -> Vec<String> {
+    let mut features: Vec<String> = [
+        ns::DISCO_INFO,
+        ns::CAPS,
+        ns::ECAPS2,
+        ns::PING,
+        ns::RECEIPTS,
+        ns::DISPLAYED_MARKERS,
+        ns::CHATSTATES,
+        ns::MESSAGE_CORRECT,
+        ns::REACTIONS,
+        NS_RETRACT,
+        NS_MODERATE,
+        NS_REPLY,
+        NS_FALLBACK,
+        ns::OOB,
+        NS_CONFERENCE,
+        ns::MUC,
+        ns::VERSION,
+        "urn:xmpp:avatar:metadata+notify",
+        "http://jabber.org/protocol/nick+notify",
+        "urn:xmpp:bookmarks:1+notify",
+    ]
+    .iter()
+    .map(|f| (*f).to_owned())
+    .collect();
+    features.push(format!("{NODE_VCARD4}+notify"));
+    if let Some(provider) = inner.encryption() {
+        features.extend(provider.pep_nodes().into_iter().map(|node| format!("{node}+notify")));
+    }
+    features.sort();
+    features.dedup();
+    features
+}
+
+pub(crate) fn our_disco(inner: &Inner, node: Option<String>) -> DiscoInfoResult {
+    let agent = &inner.config.user_agent;
+    DiscoInfoResult {
+        node,
+        identities: vec![Identity::new("client", agent.device.as_str(), "en", agent.software.as_str())],
+        features: our_features(inner).into_iter().collect(),
+        extensions: Vec::new(),
+    }
+}
+
+/// The capability elements for our presence: XEP-0115 (SHA-1, what most servers and clients
+/// read) and XEP-0390 (SHA-256).
+pub(crate) fn caps_elements(inner: &Inner) -> Vec<Element> {
+    let disco = our_disco(inner, None);
+    let mut out = Vec::new();
+    if let Ok(hash) = caps::hash_caps(&caps::compute_disco(&disco), Algo::Sha_1) {
+        out.push(Caps::new(CAPS_NODE, hash).into());
+    }
+    if let Ok(data) = ecaps2::compute_disco(&disco) {
+        if let Ok(hash) = ecaps2::hash_ecaps2(&data, Algo::Sha_256) {
+            out.push(ECaps2::new(vec![hash]).into());
+        }
+    }
+    out
+}
+
+/// The node string other clients use to query our caps (`node#ver`).
+pub(crate) fn caps_node_ver(inner: &Inner) -> Option<String> {
+    let disco = our_disco(inner, None);
+    let hash = caps::hash_caps(&caps::compute_disco(&disco), Algo::Sha_1).ok()?;
+    Some(format!("{CAPS_NODE}#{}", hash.to_base64()))
+}
+
+pub(crate) async fn info(inner: &Inner, to: Jid, node: Option<&str>) -> Result<DiscoInfoResult> {
+    let query = DiscoInfoQuery { node: node.map(str::to_owned) };
+    let answer = inner.link.iq_get(Some(to), query).await?;
+    answer
+        .and_then(|el| DiscoInfoResult::try_from(el).ok())
+        .ok_or_else(|| crate::error::XmppError::other("invalid disco#info answer"))
+}
+
+pub(crate) async fn items(inner: &Inner, to: Jid, node: Option<&str>) -> Result<DiscoItemsResult> {
+    let query = DiscoItemsQuery { node: node.map(str::to_owned), rsm: None };
+    let answer = inner.link.iq_get(Some(to), query).await?;
+    answer
+        .and_then(|el| DiscoItemsResult::try_from(el).ok())
+        .ok_or_else(|| crate::error::XmppError::other("invalid disco#items answer"))
+}
+
+fn max_file_size(forms: &[DataForm]) -> Option<u64> {
+    forms
+        .iter()
+        .filter(|f| f.form_type() == Some(ns::HTTP_UPLOAD))
+        .flat_map(|f| f.fields.iter())
+        .find(|field| field.var.as_deref() == Some("max-file-size"))
+        .and_then(|field| field.values.first())
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Learns what the server, its components and our account offer.
+pub(crate) async fn discover_server(inner: &Inner, stream_features: &[String]) -> Result<ServerInfo> {
+    let me: &BareJid = inner.me();
+    let domain = Jid::from(BareJid::from_parts(None, me.domain()));
+    let server = info(inner, domain.clone(), None).await?;
+    let mut features: Vec<String> = server.features.iter().cloned().collect();
+    features.extend(stream_features.iter().cloned());
+    let account = info(inner, Jid::from(me.clone()), None).await.ok();
+    if let Some(account) = &account {
+        features.extend(account.features.iter().cloned());
+    }
+    let mut upload_service = None;
+    let mut upload_max_bytes = None;
+    if server.features.contains(ns::HTTP_UPLOAD) {
+        upload_service = Some(BareJid::from_parts(None, me.domain()));
+        upload_max_bytes = max_file_size(&server.extensions);
+    } else if let Ok(found) = items(inner, domain.clone(), None).await {
+        for item in found.items.iter().take(32) {
+            let Ok(component) = info(inner, item.jid.clone(), None).await else { continue };
+            if component.features.contains(ns::HTTP_UPLOAD) {
+                upload_service = Some(item.jid.to_bare());
+                upload_max_bytes = max_file_size(&component.extensions);
+                break;
+            }
+        }
+    }
+    let supports_invites = items(inner, domain, Some(NS_COMMANDS))
+        .await
+        .is_ok_and(|commands| commands.items.iter().any(|i| i.node.as_deref() == Some(NODE_INVITE)));
+    features.sort();
+    features.dedup();
+    Ok(ServerInfo {
+        supports_push: features.iter().any(|f| f == ns::PUSH),
+        supports_mam: account.is_some_and(|a| a.features.contains(ns::MAM)),
+        supports_invites,
+        features,
+        upload_service,
+        upload_max_bytes,
+    })
+}

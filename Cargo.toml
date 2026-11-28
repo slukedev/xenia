@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/xenia-core", "crates/uniffi-bindgen", "crates/xenia-omemo"]
+members = ["crates/xenia-core", "crates/uniffi-bindgen", "crates/xenia-omemo", "crates/xenia-xmpp"]
 # Vendored upstream code is built as a path dependency but not linted or tested as ours.
 exclude = ["third_party"]
 
