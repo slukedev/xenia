@@ -2,17 +2,29 @@ import Foundation
 import Observation
 import XeniaCore
 
+/// Someone a directory found, with the account whose directory it was.
+nonisolated struct FoundPerson: Hashable, Sendable {
+    let account: AccountId
+    let person: Person
+}
+
+/// A public room a directory found, with the account whose server lists it.
+nonisolated struct FoundRoom: Hashable, Sendable {
+    let account: AccountId
+    let room: DirectoryRoom
+}
+
 /// Search everywhere: conversations by name (instant, from memory), people and public rooms in
-/// the server's directories, and words in messages. In one conversation it searches messages
-/// only, with filters, back through history this device never downloaded.
+/// every account's directories, and words in messages across accounts. In one conversation it
+/// searches messages only, with filters, back through history this device never downloaded.
 @Observable
 final class SearchModel {
     var query = ""
     /// Narrows a conversation's search (From, Mentions Me, kinds, dates).
     var filters = SearchFilters.none
-    private(set) var conversations: [RoomSummary] = []
-    private(set) var people: [Person] = []
-    private(set) var publicRooms: [DirectoryRoom] = []
+    private(set) var conversations: [ConversationSummary] = []
+    private(set) var people: [FoundPerson] = []
+    private(set) var publicRooms: [FoundRoom] = []
     private(set) var messages: [MessageHit] = []
     private(set) var isSearchingPeople = false
     private(set) var isSearchingMessages = false
@@ -59,17 +71,21 @@ final class SearchModel {
     }
 
     /// Runs after each change to the query or filters; waits for a pause in typing before the
-    /// slower parts. `scope` narrows it to one conversation: then only messages are searched.
-    func run(model: AppModel, scope: SearchScope = .everywhere) async {
+    /// slower parts. `conversation` narrows it to one conversation: then only messages are searched.
+    func run(model: AppModel, conversation: ConversationRef? = nil) async {
         generation += 1
         let current = generation
         let term = trimmed
-        let rooms = model.rooms
-        let isEverywhere = scope == .everywhere
-        conversations = term.isEmpty || !isEverywhere ? [] : (
-            model.client.filterRooms(rooms: rooms, scope: .chats, filter: .all, query: term)
-                + model.client.filterRooms(rooms: rooms, scope: .rooms, filter: .all, query: term)
-        ).filter { !$0.isInvite }
+        let isEverywhere = conversation == nil
+        let searchable = model.accounts(where: \.messageSearch).map(\.id)
+        let scope: SearchScope = conversation.map { .conversation(conversation: $0) } ?? .accounts(accounts: searchable, kind: nil)
+        if term.isEmpty || !isEverywhere {
+            conversations = []
+        } else {
+            let found = await ConversationMatch.matching(model.allConversations, term: term)
+            guard current == generation else { return }
+            conversations = found
+        }
         // Filters only narrow one conversation's search; everywhere, words lead.
         let filters = isEverywhere ? SearchFilters.none : filters
         let key = Key(term: term, scope: scope, filters: filters)
@@ -103,16 +119,21 @@ final class SearchModel {
             return
         }
         guard current == generation else { return }
-        async let foundPeople = isEverywhere ? try? model.client.searchPeople(query: term) : []
-        async let foundRooms = isEverywhere ? try? model.client.publicRooms(query: term) : []
-        async let opened = try? model.client.searchMessages(query: term, scope: scope, filters: filters)
+        let messenger = model.messenger
+        let peopleAccounts = isEverywhere ? model.accounts(where: \.peopleSearch).map(\.id) : []
+        let directories = isEverywhere ? model.accounts(where: \.publicDirectory).compactMap { account in
+            model.matrix(account.id).map { (account.id, $0) }
+        } : []
+        async let foundPeople = Self.people(term, accounts: peopleAccounts, messenger: messenger)
+        async let foundRooms = Self.rooms(term, directories: directories)
+        async let opened = try? messenger.searchMessages(query: term, scope: scope, filters: filters)
         let (peopleResult, roomsResult, searchResult) = await (foundPeople, foundRooms, opened)
         guard current == generation else { return }
-        let known = Set(rooms.compactMap(\.dmUserId))
+        let known = Set(model.allConversations.compactMap { room in room.dmUserId.map { "\(room.accountId)|\($0)" } })
         // People you already chat with show as conversations; the directory adds everyone else.
-        people = (peopleResult ?? []).filter { !known.contains($0.userId) }
+        people = peopleResult.filter { !known.contains("\($0.account)|\($0.person.userId)") }
         // Rooms you're in show as conversations already.
-        publicRooms = (roomsResult ?? []).filter { !$0.isJoined }
+        publicRooms = roomsResult.filter { !$0.room.isJoined }
         isSearchingPeople = false
         search = searchResult
         searchKey = searchResult == nil ? nil : key
@@ -121,6 +142,36 @@ final class SearchModel {
             isSearchingMessages = false
         } else {
             await gather()
+        }
+    }
+
+    /// Every account's directory at once, each account's matches in its order.
+    private static func people(_ term: String, accounts: [AccountId], messenger: Messenger) async -> [FoundPerson] {
+        await withTaskGroup(of: (Int, [FoundPerson]).self) { group in
+            for (index, account) in accounts.enumerated() {
+                group.addTask {
+                    let found = (try? await messenger.searchPeople(accountId: account, query: term)) ?? []
+                    return (index, found.map { FoundPerson(account: account, person: $0) })
+                }
+            }
+            var results: [(Int, [FoundPerson])] = []
+            for await result in group { results.append(result) }
+            return results.sorted { $0.0 < $1.0 }.flatMap(\.1)
+        }
+    }
+
+    private static func rooms(_ term: String, directories: [(AccountId, MatrixAccount)]) async -> [FoundRoom] {
+        await withTaskGroup(of: (Int, [FoundRoom]).self) { group in
+            for (index, entry) in directories.enumerated() {
+                let (account, matrix) = entry
+                group.addTask {
+                    let found = (try? await matrix.publicRooms(query: term)) ?? []
+                    return (index, found.map { FoundRoom(account: account, room: $0) })
+                }
+            }
+            var results: [(Int, [FoundRoom])] = []
+            for await result in group { results.append(result) }
+            return results.sorted { $0.0 < $1.0 }.flatMap(\.1)
         }
     }
 
@@ -153,14 +204,15 @@ final class SearchModel {
                 let batch = try await search.nextBatch()
                 guard current == generation else { return }
                 if let batch {
-                    let seen = Set(messages.map(\.eventId))
-                    let fresh = batch.filter { !seen.contains($0.eventId) }
+                    let seen = Set(messages.map { $0.accountId + $0.eventId })
+                    let fresh = batch.filter { !seen.contains($0.accountId + $0.eventId) }
                     if fresh.isEmpty {
                         emptyBatches += 1
                     } else {
                         emptyBatches = 0
                         // Sources answer out of step: keep the whole list newest first.
-                        messages = (messages + fresh).sorted { $0.timestampMs > $1.timestampMs }
+                        messages = await Self.newestFirst(messages + fresh)
+                        guard current == generation else { return }
                     }
                 } else {
                     messagesDone = true
@@ -181,6 +233,30 @@ final class SearchModel {
             }
         }
         isSearchingMessages = false
+    }
+
+    @concurrent
+    private static func newestFirst(_ hits: [MessageHit]) async -> [MessageHit] {
+        hits.sorted { $0.timestampMs > $1.timestampMs }
+    }
+}
+
+/// Conversations whose name, address or person matches typed words, newest first, worked out off
+/// the main thread.
+nonisolated enum ConversationMatch {
+    @concurrent
+    static func matching(_ conversations: [ConversationSummary], term: String) async -> [ConversationSummary] {
+        filter(conversations, term: term)
+    }
+
+    static func filter(_ conversations: [ConversationSummary], term: String) -> [ConversationSummary] {
+        let typed = normalizeForSearch(text: term)
+        guard !typed.isEmpty else { return [] }
+        return conversations.filter { room in
+            !room.isInvite && [room.name, room.alias, room.dmUserId].contains { field in
+                field.map { normalizeForSearch(text: $0).contains(typed) } ?? false
+            }
+        }
     }
 }
 

@@ -5,7 +5,7 @@ import SwiftUI
 struct SearchResultsList: View {
     let search: SearchModel
     /// Opens a conversation (and, for a message, at that message).
-    let openRoom: (String, Scope, String?) -> Void
+    let open: (ConversationRef, String?) -> Void
 
     @Environment(AppModel.self) private var model
     @State private var starter = ConversationStarter()
@@ -14,8 +14,8 @@ struct SearchResultsList: View {
         List {
             if !search.conversations.isEmpty {
                 Section("Conversations") {
-                    ForEach(search.conversations.prefix(8)) { room in
-                        Button { openRoom(room.id, room.scope, nil) } label: {
+                    ForEach(search.conversations.prefix(8), id: \.ref) { room in
+                        Button { open(room.ref, nil) } label: {
                             SearchRoomRow(room: room)
                         }
                         .buttonStyle(.plain)
@@ -24,9 +24,11 @@ struct SearchResultsList: View {
             }
             if !search.people.isEmpty || search.isSearchingPeople {
                 Section {
-                    ForEach(search.people.prefix(8), id: \.userId) { person in
-                        Button { startChat(person) } label: {
-                            PersonRow(person: person, isWorking: starter.pending == person.userId)
+                    ForEach(search.people.prefix(8), id: \.self) { found in
+                        Button { startChat(found) } label: {
+                            PersonRow(person: found.person, isWorking: starter.pending == found.person.userId)
+                                .environment(\.accountID, found.account)
+                                .accountCaption(found.account)
                         }
                         .buttonStyle(.plain)
                     }
@@ -36,12 +38,14 @@ struct SearchResultsList: View {
             }
             if !search.publicRooms.isEmpty || search.isSearchingPeople {
                 Section {
-                    ForEach(search.publicRooms.prefix(8), id: \.id) { room in
-                        Button { join(room) } label: {
-                            DirectoryRow(room: room, isJoining: starter.pending == room.id, avatarSize: 36)
+                    ForEach(search.publicRooms.prefix(8), id: \.self) { found in
+                        Button { join(found) } label: {
+                            DirectoryRow(room: found.room, isJoining: starter.pending == found.room.id, avatarSize: 36)
+                                .environment(\.accountID, found.account)
+                                .accountCaption(found.account)
                         }
                         .buttonStyle(.plain)
-                        .disabled(!room.canJoin)
+                        .disabled(!found.room.canJoin)
                     }
                 } header: {
                     SectionHeaderWithProgress(title: "Public Rooms", isLoading: search.isSearchingPeople && search.publicRooms.isEmpty)
@@ -49,13 +53,15 @@ struct SearchResultsList: View {
             }
             if !search.messages.isEmpty || search.isSearchingMessages || search.messagesFailed {
                 Section {
-                    ForEach(search.messages, id: \.eventId) { hit in
-                        Button { openRoom(hit.roomId, model.roomsByID[hit.roomId]?.scope ?? .rooms, hit.eventId) } label: {
-                            MessageHitRow(hit: hit, query: search.trimmed, roomName: model.room(hit.roomId)?.name)
+                    ForEach(search.messages, id: \.self) { hit in
+                        let ref = ConversationRef(accountId: hit.accountId, id: hit.roomId)
+                        Button { open(ref, hit.eventId) } label: {
+                            MessageHitRow(hit: hit, query: search.trimmed, roomName: model.conversation(ref)?.name)
+                                .environment(\.accountID, hit.accountId)
                         }
                         .buttonStyle(.plain)
                         .onAppear {
-                            if hit.eventId == search.messages.last?.eventId {
+                            if hit == search.messages.last {
                                 Task { await search.loadMoreMessages() }
                             }
                         }
@@ -76,6 +82,7 @@ struct SearchResultsList: View {
                 }
             }
         }
+        .environment(\.showsAccountBadges, model.hasSeveralAccounts)
         .overlay {
             if search.isEmptyResult {
                 ContentUnavailableView.search(text: search.trimmed)
@@ -84,13 +91,37 @@ struct SearchResultsList: View {
         .errorAlert(starter.errorTitle, message: $starter.error)
     }
 
-    private func startChat(_ person: Person) {
-        starter.chat(with: person.userId, client: model.client) { openRoom($0, .chats, nil) }
+    private func startChat(_ found: FoundPerson) {
+        starter.chat(with: found.person.userId, in: found.account, messenger: model.messenger) { open($0, nil) }
     }
 
-    private func join(_ room: DirectoryRoom) {
-        starter.join(room.id, client: model.client) { [model] roomID in
-            openRoom(roomID, model.roomsByID[roomID]?.scope ?? .rooms, nil)
+    private func join(_ found: FoundRoom) {
+        starter.join(found.room.id, in: found.account, messenger: model.messenger) { open($0, nil) }
+    }
+}
+
+extension View {
+    /// With several accounts, a result found in one says which.
+    func accountCaption(_ account: AccountId) -> some View {
+        modifier(AccountCaption(account: account))
+    }
+}
+
+private struct AccountCaption: ViewModifier {
+    let account: AccountId
+    @Environment(AppModel.self) private var model
+
+    func body(content: Content) -> some View {
+        if model.hasSeveralAccounts, let info = model.account(account) {
+            content.overlay(alignment: .bottomTrailing) {
+                Label(info.displayTitle, systemImage: info.symbolName)
+                    .labelStyle(.iconOnly)
+                    .font(.caption2)
+                    .foregroundStyle(info.tint)
+                    .accessibilityLabel(Text(AccountsCopy.inAccount(info.displayTitle)))
+            }
+        } else {
+            content
         }
     }
 }
@@ -110,12 +141,12 @@ struct SectionHeaderWithProgress: View {
 }
 
 struct SearchRoomRow: View {
-    let room: RoomSummary
+    let room: ConversationSummary
     var avatarSize: CGFloat = 36
 
     var body: some View {
         HStack(spacing: Theme.Spacing.m) {
-            AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: avatarSize, isRoom: room.isRoom)
+            ConversationAvatar(room: room, size: avatarSize)
             VStack(alignment: .leading, spacing: 1) {
                 Text(room.name).lineLimit(1)
                 Text(room.scope == .chats ? "Chat" : (room.alias ?? String(localized: "Room")))

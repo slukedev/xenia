@@ -38,7 +38,11 @@ struct ComposerView: View {
                     .transition(barTransition)
             }
             HStack(alignment: .bottom, spacing: Theme.Spacing.s) {
-                AttachMenu(showingPhotos: $showingPhotos, showingFiles: $showingFiles, creatingPoll: $conversation.isCreatingPoll, camera: camera, paste: paste)
+                let can = model.account(conversation.ref.accountId)?.capabilities
+                if can?.attachments != false || can?.polls == true {
+                    AttachMenu(showingPhotos: $showingPhotos, showingFiles: $showingFiles, creatingPoll: $conversation.isCreatingPoll,
+                               attachments: can?.attachments ?? true, polls: can?.polls ?? false, camera: camera, paste: paste)
+                }
                 field
             }
         }
@@ -71,7 +75,7 @@ struct ComposerView: View {
             pickedPhotos = []
         }
         .onChange(of: conversation.sends) {
-            if let room = model.room(conversation.roomID) {
+            if let room = model.conversation(conversation.ref) {
                 MessageDonation.donate(sendingTo: room, members: members)
             }
         }
@@ -220,10 +224,11 @@ struct ComposerView: View {
 
     private var placeholder: String {
         if conversation.threadRoot != nil { return String(localized: "Reply in Thread") }
-        if let room = model.room(conversation.roomID) {
-            return room.isEncrypted ? String(localized: "Encrypted Message") : String(localized: "Message")
+        // With several accounts, the field says which one sends.
+        if model.hasSeveralAccounts, let account = model.account(conversation.ref.accountId) {
+            return AccountsCopy.composerPlaceholder(account: account.displayTitle)
         }
-        return String(localized: "Message")
+        return conversation.encryption.isEncrypted ? String(localized: "Encrypted Message") : String(localized: "Message")
     }
 
     /// The Mac's field floats clear of the window's edge, as Messages' does.
@@ -371,6 +376,8 @@ private struct AttachMenu: View {
     @Binding var showingPhotos: Bool
     @Binding var showingFiles: Bool
     @Binding var creatingPoll: Bool
+    let attachments: Bool
+    let polls: Bool
     let camera: (() -> Void)?
     /// Sends the photos or videos on the pasteboard. The field itself only takes text.
     let paste: (([NSItemProvider]) -> Void)?
@@ -382,14 +389,18 @@ private struct AttachMenu: View {
 
     var body: some View {
         Menu {
-            if let camera {
+            if attachments, let camera {
                 Button("Camera", systemImage: "camera", action: camera)
             }
-            Button("Photos & Videos", systemImage: "photo.on.rectangle") { showingPhotos = true }
-            Button("Files", systemImage: "folder") { showingFiles = true }
-            Button("Poll", systemImage: "chart.bar") { creatingPoll = true }
+            if attachments {
+                Button("Photos & Videos", systemImage: "photo.on.rectangle") { showingPhotos = true }
+                Button("Files", systemImage: "folder") { showingFiles = true }
+            }
+            if polls {
+                Button("Poll", systemImage: "chart.bar") { creatingPoll = true }
+            }
             #if os(iOS)
-            if canPaste, let paste {
+            if attachments, canPaste, let paste {
                 Section {
                     // The system's own Paste: tapping it is consent, so iOS never asks to allow it.
                     PasteButton(supportedContentTypes: [.image, .movie]) { providers in

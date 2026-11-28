@@ -60,18 +60,18 @@ enum PaletteAction: String, CaseIterable, Identifiable {
 
 /// One result: what choosing it opens or does.
 enum EverythingItem: Hashable, Identifiable {
-    case conversation(RoomSummary)
-    case person(Person)
-    case publicRoom(DirectoryRoom)
+    case conversation(ConversationSummary)
+    case person(FoundPerson)
+    case publicRoom(FoundRoom)
     case message(MessageHit)
     case action(PaletteAction)
 
     var id: String {
         switch self {
-        case .conversation(let room): "room:" + room.id
-        case .person(let person): "person:" + person.userId
-        case .publicRoom(let room): "directory:" + room.id
-        case .message(let hit): "message:" + hit.eventId
+        case .conversation(let room): "room:" + room.ref.key
+        case .person(let found): "person:" + found.account + "|" + found.person.userId
+        case .publicRoom(let found): "directory:" + found.account + "|" + found.room.id
+        case .message(let hit): "message:" + hit.accountId + "|" + hit.eventId
         case .action(let action): "action:" + action.rawValue
         }
     }
@@ -101,9 +101,9 @@ enum EverythingResults {
     static let publicRoomLimit = 5
 
     struct Found {
-        var conversations: [RoomSummary] = []
-        var people: [Person] = []
-        var publicRooms: [DirectoryRoom] = []
+        var conversations: [ConversationSummary] = []
+        var people: [FoundPerson] = []
+        var publicRooms: [FoundRoom] = []
         var messages: [MessageHit] = []
         var isSearchingDirectory = false
         var isSearchingMessages = false
@@ -113,7 +113,7 @@ enum EverythingResults {
     /// An empty field is a switcher: pinned and recent conversations, then every action. Words
     /// lead with the best named match. Actions come ahead of messages, whose list grows as it
     /// scrolls.
-    static func sections(query: String, found: Found, rooms: [RoomSummary], actions: [PaletteAction]) -> [EverythingSection] {
+    static func sections(query: String, found: Found, pins: [ConversationSummary], recent: [ConversationSummary], actions: [PaletteAction]) -> [EverythingSection] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         var sections: [EverythingSection] = []
         func add(_ kind: EverythingSection.Kind, _ items: [EverythingItem], isLoading: Bool = false, failed: Bool = false) {
@@ -122,9 +122,9 @@ enum EverythingResults {
         }
         guard !term.isEmpty else {
             // Archived conversations are found by name, never suggested.
-            let joined = rooms.filter { !$0.isInvite && !$0.isArchived }
-            add(.pinned, PinOrder.sorted(joined.filter(\.isFavourite)).prefix(pinnedLimit).map(EverythingItem.conversation))
-            add(.recent, joined.filter { !$0.isFavourite }.prefix(recentLimit).map(EverythingItem.conversation))
+            let pinned = Set(pins.map(\.ref))
+            add(.pinned, pins.filter { !$0.isInvite }.prefix(pinnedLimit).map(EverythingItem.conversation))
+            add(.recent, recent.filter { !$0.isInvite && !pinned.contains($0.ref) }.prefix(recentLimit).map(EverythingItem.conversation))
             add(.actions, actions.map(EverythingItem.action))
             return sections
         }
@@ -144,10 +144,10 @@ enum EverythingResults {
     /// Conversations by how well their name answers the words: the name itself, then names that
     /// start with them, then a word in the name that does, then the rest (an address, a user ID,
     /// letters inside a word). Ties go to the most recent.
-    static func rank(_ rooms: [RoomSummary], query: String) -> [RoomSummary] {
+    static func rank(_ rooms: [ConversationSummary], query: String) -> [ConversationSummary] {
         let typed = fold(query.trimmingCharacters(in: .whitespacesAndNewlines))
         let typedWords = words(typed)
-        func score(_ room: RoomSummary) -> Int {
+        func score(_ room: ConversationSummary) -> Int {
             let name = fold(room.name)
             if name == typed { return 0 }
             if name.hasPrefix(typed) { return 1 }

@@ -6,40 +6,35 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Avatars, photos and files, loaded through the core (which authenticates, decrypts and caches
-/// on disk) and kept decoded in memory. One load per image and size, shared by every view.
+/// on disk) and kept decoded in memory. One load per image and size, shared by every view and
+/// every account: a picture's address names its server, so whichever account asks gets the same.
 @Observable
 final class MediaLoader {
-    @ObservationIgnored private let client: XeniaClient
-    @ObservationIgnored private let session: SessionGate
+    @ObservationIgnored private let messenger: Messenger
+    @ObservationIgnored private let gate: AccountGate
     @ObservationIgnored private let cache = NSCache<NSString, PlatformImage>()
     @ObservationIgnored private var inflight: [String: Task<PlatformImage?, Never>] = [:]
     /// Loads that failed, when, and how many times: tried again after a while (longer after
     /// each failure), since most failures pass but a missing image never comes back.
     @ObservationIgnored private var failed: [String: (at: Date, count: Int)] = [:]
-    /// Bumped by `clear()`, so loads that finish after a sign-out don't fill the new cache.
+    /// Bumped by `clear()`, so loads that finish after the last account went don't fill the cache.
     @ObservationIgnored private var generation = 0
+    /// The account to load through when a view doesn't say (a preview, a share target).
+    @ObservationIgnored var fallbackAccount: () -> AccountId? = { nil }
 
-    init(client: XeniaClient, session: SessionGate) {
-        self.client = client
-        self.session = session
+    init(messenger: Messenger, gate: AccountGate) {
+        self.messenger = messenger
+        self.gate = gate
         cache.totalCostLimit = 96 * 1024 * 1024
     }
 
-    /// A cached image, without waiting: from memory, or for avatars, from the copy kept on disk
-    /// so faces show on the first frame after launch. `warmAvatars` keeps that disk read off the
-    /// main thread for everything after the first frame.
+    /// A decoded image already in memory. Avatars kept on disk come in through `warmAvatars`
+    /// and `avatar`, which read them off the main thread.
     func cached(_ key: String) -> PlatformImage? {
-        if let hit = cache.object(forKey: key as NSString) { return hit }
-        guard key.hasPrefix("avatar:"), !missingOnDisk.contains(key) else { return nil }
-        guard let image = AvatarDiskCache.read(key) else {
-            missingOnDisk.insert(key)
-            return nil
-        }
-        cache.setObject(image, forKey: key as NSString, cost: Self.cost(of: image))
-        return image
+        cache.object(forKey: key as NSString)
     }
 
-    /// Avatar keys with no copy on disk, so a face without one isn't looked for on every draw.
+    /// Avatar keys with no copy on disk, so a face without one isn't looked for again.
     @ObservationIgnored private var missingOnDisk: Set<String> = []
 
     /// Reads the avatars kept on disk for these keys into memory, off the main thread, so rows
@@ -63,10 +58,16 @@ final class MediaLoader {
         }
     }
 
-    func avatar(_ mxc: String, points: CGFloat, scale: CGFloat) async -> PlatformImage? {
+    func avatar(_ mxc: String, points: CGFloat, scale: CGFloat, account: AccountId?) async -> PlatformImage? {
         let pixels = Self.avatarPixels(points: points)
-        return await image(key: Self.avatarKey(mxc, points: points), maxPixels: CGFloat(pixels)) { [client] in
-            try await client.loadAvatar(mxcUrl: mxc, sizePx: pixels)
+        let key = Self.avatarKey(mxc, points: points)
+        if cache.object(forKey: key as NSString) == nil, !missingOnDisk.contains(key) {
+            await warmAvatars([key])
+            if let found = cache.object(forKey: key as NSString) { return found }
+        }
+        guard let account = account ?? fallbackAccount() else { return nil }
+        return await image(key: key, account: account, maxPixels: CGFloat(pixels)) { [messenger] in
+            try await messenger.loadAvatar(accountId: account, url: mxc, sizePx: pixels)
         }
     }
 
@@ -81,11 +82,12 @@ final class MediaLoader {
     }
 
     /// A photo scaled to fit a box, for bubbles.
-    func thumbnail(_ source: String, width: CGFloat, height: CGFloat, scale: CGFloat) async -> PlatformImage? {
+    func thumbnail(_ source: String, width: CGFloat, height: CGFloat, scale: CGFloat, account: AccountId?) async -> PlatformImage? {
         let w = UInt32((width * scale).rounded(.up))
         let h = UInt32((height * scale).rounded(.up))
-        return await image(key: Self.thumbnailKey(source, width: width), maxPixels: CGFloat(max(w, h))) { [client] in
-            try await client.loadThumbnail(source: source, widthPx: w, heightPx: h)
+        guard let account = account ?? fallbackAccount() else { return nil }
+        return await image(key: Self.thumbnailKey(source, width: width), account: account, maxPixels: CGFloat(max(w, h))) { [messenger] in
+            try await messenger.loadThumbnail(accountId: account, source: source, widthPx: w, heightPx: h)
         }
     }
 
@@ -94,10 +96,11 @@ final class MediaLoader {
     }
 
     /// The file behind a message, saved under its own name, for Quick Look, sharing and dragging.
-    func file(_ source: String, name: String) async throws -> URL {
-        await session.wait()
+    func file(_ source: String, name: String, account: AccountId?) async throws -> URL {
+        guard let account = account ?? fallbackAccount() else { throw XeniaError.NotSignedIn }
+        await gate.wait(for: account)
         try Task.checkCancellation()
-        let path = try await client.saveMedia(source: source, filename: name)
+        let path = try await messenger.saveMedia(accountId: account, source: source, filename: name)
         return URL(filePath: path)
     }
 
@@ -111,22 +114,24 @@ final class MediaLoader {
         failed = [:]
     }
 
-    private func image(key: String, maxPixels: CGFloat, load: @escaping @Sendable () async throws -> Data) async -> PlatformImage? {
+    private func image(
+        key: String, account: AccountId, maxPixels: CGFloat, load: @escaping @Sendable () async throws -> Data
+    ) async -> PlatformImage? {
         if let hit = cache.object(forKey: key as NSString) { return hit }
         if let failure = failed[key], Date.now.timeIntervalSince(failure.at) < Self.retryDelay(after: failure.count) {
             return nil
         }
         if let running = inflight[key] { return await running.value }
         let started = generation
-        let task = Task<PlatformImage?, Never> { [session] in
-            // A photo in the saved list waits for the session rather than failing.
-            await session.wait()
+        let task = Task<PlatformImage?, Never> { [gate] in
+            // A photo in the saved list waits for its account rather than failing.
+            await gate.wait(for: account)
             guard !Task.isCancelled, let data = try? await load() else { return nil }
             return await Self.decode(data, maxPixels: maxPixels)
         }
         inflight[key] = task
         let image = await task.value
-        // Signed out meanwhile: this belongs to the old account.
+        // Every account went meanwhile: this belongs to none of them now.
         guard started == generation else { return nil }
         if inflight[key] == task { inflight[key] = nil }
         if let image {
@@ -190,11 +195,6 @@ nonisolated private enum AvatarDiskCache {
     private static func url(_ key: String) -> URL {
         let name = SHA256.hash(data: Data(key.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
         return folder.appending(path: name + ".png", directoryHint: .notDirectory)
-    }
-
-    static func read(_ key: String) -> PlatformImage? {
-        guard let data = try? Data(contentsOf: url(key)) else { return nil }
-        return PlatformImage(data: data)
     }
 
     /// Several at once, decoded here rather than when first drawn. Keys without a copy are

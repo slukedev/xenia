@@ -22,6 +22,7 @@ final class AttachmentPreviewer: NSObject {
     /// The conversation's attachments, read when one opens.
     @ObservationIgnored var attachments: () -> [MessageAttachment] = { [] }
     @ObservationIgnored private var media: MediaLoader?
+    @ObservationIgnored private var account: AccountId?
     /// What Quick Look is paging through: fixed while it's open, so new messages don't shift it.
     @ObservationIgnored private var shown: [MessageAttachment] = []
     @ObservationIgnored private var files: [String: URL] = [:]
@@ -52,7 +53,8 @@ final class AttachmentPreviewer: NSObject {
         #endif
     }
 
-    func attach(media: MediaLoader) {
+    func attach(media: MediaLoader, account: AccountId) {
+        self.account = account
         self.media = media
     }
 
@@ -108,7 +110,7 @@ final class AttachmentPreviewer: NSObject {
         if let done = downloadedFile(attachment.id) { return done }
         if let running = downloads[attachment.id] { return await running.value }
         guard let media else { return nil }
-        let task = Task<URL?, Never> { try? await media.file(attachment.source, name: attachment.fileName) }
+        let task = Task<URL?, Never> { [account] in try? await media.file(attachment.source, name: attachment.fileName, account: account) }
         downloads[attachment.id] = task
         let url = await task.value
         downloads[attachment.id] = nil

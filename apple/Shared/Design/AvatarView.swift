@@ -14,14 +14,17 @@ struct AvatarView: View {
     let url: String?
     let size: CGFloat
     var isRoom = false
+    /// The account to load the photo through; the views around it say when this doesn't.
+    var account: AccountId?
 
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var environmentAccount
     @Environment(\.displayScale) private var scale
     @Environment(\.redactionReasons) private var redaction
     @State private var image: PlatformImage?
 
     var body: some View {
-        // A cached photo shows on the first frame, so scrolling never flashes initials.
+        // A photo already in memory shows on the first frame, so scrolling never flashes initials.
         let shown = image ?? url.flatMap { model.media.cached(MediaLoader.avatarKey($0, points: size)) }
         ZStack {
             Rectangle().fill(fill)
@@ -53,7 +56,7 @@ struct AvatarView: View {
             image = nil
             guard let url else { return }
             guard model.media.cached(MediaLoader.avatarKey(url, points: size)) == nil else { return }
-            image = await model.media.avatar(url, points: size, scale: scale)
+            image = await model.media.avatar(url, points: size, scale: scale, account: account ?? environmentAccount)
         }
     }
 
@@ -83,10 +86,6 @@ nonisolated struct AvatarShape: Shape {
     }
 }
 
-extension RoomSummary {
-    /// Rooms are drawn as places; chats, even group chats, are drawn as people.
-    var isRoom: Bool { !isDirect }
-}
 
 #Preview {
     HStack {

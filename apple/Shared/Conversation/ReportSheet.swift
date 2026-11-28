@@ -16,7 +16,7 @@ struct ReportSheet: View {
     @FocusState private var reasonFocused: Bool
 
     private var server: String {
-        model.account?.userId.split(separator: ":", maxSplits: 1).last.map(String.init) ?? String(localized: "your server")
+        model.account(conversation.ref.accountId)?.server.map(SignInModel.display) ?? String(localized: "your server")
     }
 
     var body: some View {
@@ -82,7 +82,7 @@ struct ReportSheet: View {
     }
 
     private var explanation: String {
-        if model.room(conversation.roomID)?.isEncrypted == true {
+        if conversation.encryption.isEncrypted {
             // The server only ever had the encrypted message.
             return String(localized: "The administrators of \(server) will see who sent this message and your reason. It’s encrypted, so they can’t read it. \(message.senderName) won’t be told.")
         }
@@ -107,7 +107,7 @@ struct ReportSheet: View {
             }
             if alsoBlock {
                 do {
-                    try await model.client.block(userId: message.senderId)
+                    try await model.messenger.block(accountId: conversation.ref.accountId, userId: message.senderId)
                 } catch {
                     isSending = false
                     self.error = String(localized: "The message was reported, but \(message.senderName) couldn’t be blocked. Try again.")

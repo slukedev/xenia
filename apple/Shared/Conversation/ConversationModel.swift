@@ -6,7 +6,8 @@ import XeniaCore
 /// One open conversation or thread: its rows from the core, the composer, and what you can do.
 @Observable
 final class ConversationModel {
-    let roomID: String
+    let ref: ConversationRef
+    var roomID: String { ref.id }
     let focus: TimelineFocus
 
     private static let log = Logger(subsystem: "dev.xenia.matrix", category: "conversation")
@@ -22,6 +23,8 @@ final class ConversationModel {
     /// The top is where I joined: the room keeps earlier messages from new members.
     private(set) var historyStartsAtJoin = false
     private(set) var isAtEnd = true
+    /// Whether it's end-to-end encrypted, as the timeline says.
+    private(set) var encryption: EncryptionState = .unknown
     private(set) var focusedRowID: String?
     /// The conversation couldn't be opened (left elsewhere, or the stores failed): there's
     /// nothing to show or send to until it's tried again.
@@ -81,8 +84,8 @@ final class ConversationModel {
         if let draftArrivals { NotificationCenter.default.removeObserver(draftArrivals) }
     }
 
-    init(roomID: String, focus: TimelineFocus) {
-        self.roomID = roomID
+    init(ref: ConversationRef, focus: TimelineFocus) {
+        self.ref = ref
         self.focus = focus
         if case .event = focus { isAtEnd = false }
     }
@@ -102,7 +105,7 @@ final class ConversationModel {
         // The draft is local and quick; the timeline can take seconds. Load the draft first so
         // nothing typed meanwhile overwrites it.
         if !draftLoaded {
-            if let draft = await model.client.loadDraft(roomId: roomID, threadRoot: threadRoot), text.isEmpty {
+            if let draft = await model.messenger.loadDraft(conversation: ref, threadRoot: threadRoot), text.isEmpty {
                 restoringDraft = true
                 text = draft
                 restoringDraft = false
@@ -113,7 +116,8 @@ final class ConversationModel {
         let events = TimelineEvents()
         events.conversation = self
         do {
-            controller = try await model.client.timeline(roomId: roomID, focus: focus, listener: events)
+            await model.gate.wait(for: ref.accountId)
+            controller = try await model.messenger.timeline(conversation: ref, focus: focus, listener: events)
             failedToOpen = false
         } catch {
             failedToOpen = true
@@ -140,7 +144,17 @@ final class ConversationModel {
         }
     }
 
-    func apply(_ update: TimelineUpdate) {
+    /// Rows that changed in place since the timeline last took them, found off the main thread.
+    @ObservationIgnored private var changedRows: Set<String> = []
+
+    /// The rows to redraw in place, once.
+    func takeChangedRows() -> Set<String> {
+        defer { changedRows = [] }
+        return changedRows
+    }
+
+    func apply(_ update: TimelineUpdate, changed: Set<String>) {
+        changedRows.formUnion(changed)
         let newest = update.rows.last(where: \.isMessage)?.message
         // Count only other people's new messages; my own sends scroll me down anyway.
         if let lastMessageID, let newest, newest.id != lastMessageID, !newest.isOwn, isReady {
@@ -150,9 +164,14 @@ final class ConversationModel {
         rows = update.rows
         warmFaces(in: update.rows)
         warmBlurs(in: update.rows)
-        if let model, model.preferences.fetchesLinkPreviews(encrypted: model.room(roomID)?.isEncrypted ?? true) {
+        if encryption != update.encryption {
+            encryption = update.encryption
+            if threadRoot == nil { model?.setTimelineEncryption(update.encryption, for: ref) }
+        }
+        if let model, model.account(ref.accountId)?.capabilities.linkPreviews == true,
+           model.preferences.fetchesLinkPreviews(encrypted: update.encryption.isEncrypted || update.encryption == .unknown) {
             // As messages arrive, not when they're scrolled to, so cards are ready to show.
-            model.linkPreviews.prefetch(update.rows) { [weak self] ids in self?.layOutAgain(ids) }
+            model.linkPreviews.prefetch(update.rows, account: ref.accountId) { [weak self] ids in self?.layOutAgain(ids) }
         }
         isReady = update.isReady
         isLoadingOlder = update.isLoadingOlder
@@ -228,7 +247,7 @@ final class ConversationModel {
         guard let controller, let newest = rows.last?.id, newest != markedRowID else { return }
         markedRowID = newest
         Task { await controller.markRead() }
-        model?.notifier.clear(roomID: roomID)
+        model?.notifier.clear(refs: [ref])
     }
 
     // MARK: Composer
@@ -422,9 +441,9 @@ final class ConversationModel {
         draftTask?.cancel()
         guard let model, draftLoaded, editing == nil else { return }
         let text = self.text
-        let roomID = self.roomID
+        let ref = self.ref
         let root = threadRoot
-        Task { await model.saveDraft(roomID: roomID, threadRoot: root, text: text) }
+        Task { await model.saveDraft(ref, threadRoot: root, text: text) }
     }
 
     /// A draft typed on another device shows here if nothing's typed here: it never replaces words
@@ -433,10 +452,10 @@ final class ConversationModel {
         guard draftArrivals == nil else { return }
         draftArrivals = NotificationCenter.default.addObserver(forName: .xeniaDraftArrived, object: nil, queue: .main) { [weak self] note in
             let info = note.userInfo
-            guard let room = info?["room"] as? String, let text = info?["text"] as? String else { return }
+            guard let key = info?["conversation"] as? String, let text = info?["text"] as? String else { return }
             let thread = info?["thread"] as? String
             MainActor.assumeIsolated {
-                guard let self, room == self.roomID, thread == self.threadRoot,
+                guard let self, key == self.ref.key, thread == self.threadRoot,
                       self.editing == nil, self.text.isEmpty, !text.isEmpty else { return }
                 self.restoringDraft = true
                 self.text = text
@@ -502,9 +521,9 @@ final class ConversationModel {
     }
 
     /// Sends a copy of a message to another conversation.
-    func forward(_ message: TimelineMessage, to roomID: String) async throws {
+    func forward(_ message: TimelineMessage, to target: ConversationRef) async throws {
         guard let controller else { throw XeniaError.NotFound }
-        try await controller.forward(rowId: message.id, toRoomId: roomID)
+        try await controller.forward(rowId: message.id, to: target)
     }
 
     /// Copies a matrix.to link to the message.

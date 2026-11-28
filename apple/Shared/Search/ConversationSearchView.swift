@@ -6,7 +6,7 @@ import SwiftUI
 /// On the Mac it sits beside the conversation and each result scrolls the timeline to it; on
 /// iPhone choosing one opens the conversation there.
 struct ConversationSearchView: View {
-    let roomID: String
+    let ref: ConversationRef
     /// Kept by the conversation on the Mac, so the words and results outlive the panel moving
     /// between beside and over the conversation, or a thread opening in its place.
     var state: ConversationSearchState?
@@ -26,14 +26,14 @@ struct ConversationSearchView: View {
     private var refinements: SearchRefinements { current.refinements }
 
     var body: some View {
-        let room = model.room(roomID)
+        let room = model.conversation(ref)
         content(room)
             .task(id: SearchKey(query: search.query, refinements: refinements)) {
                 search.filters = refinements.filters()
-                await search.run(model: model, scope: .room(roomId: roomID))
+                await search.run(model: model, conversation: ref)
             }
-            .task(id: roomID) {
-                members = (try? await model.client.members(roomId: roomID)) ?? []
+            .task(id: ref) {
+                members = (try? await model.messenger.members(conversation: ref)) ?? []
             }
             .onChange(of: search.query) { _, query in absorbTypedFilters(query, isDirect: room?.isDm == true) }
             // A new search's results replace the old: a selection among them goes too.
@@ -43,7 +43,7 @@ struct ConversationSearchView: View {
     }
 
     @ViewBuilder
-    private func content(_ room: RoomSummary?) -> some View {
+    private func content(_ room: ConversationSummary?) -> some View {
         #if os(macOS)
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: Theme.Spacing.s) {
@@ -121,7 +121,7 @@ struct ConversationSearchView: View {
     }
     #endif
 
-    private func results(_ room: RoomSummary?) -> some View {
+    private func results(_ room: ConversationSummary?) -> some View {
         List(selection: $selection) {
             ForEach(search.messages, id: \.eventId) { hit in
                 row(hit)
@@ -312,7 +312,7 @@ private struct SearchStatusRow: View {
 
 /// Before anything's typed: what search can do, with the common filters a click away.
 private struct SearchSuggestions: View {
-    let room: RoomSummary?
+    let room: ConversationSummary?
     @Binding var refinements: SearchRefinements
 
     var body: some View {
