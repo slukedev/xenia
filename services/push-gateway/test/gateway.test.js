@@ -137,6 +137,51 @@ test('the alert is always Xenia\'s own, whatever the pusher\'s default payload s
   assert.equal(sent[0].payload.url, undefined);
 });
 
+const ACCOUNT = '6f9619ff-8b86-d011-b42d-00c04fc964ff';
+
+/** A device signed in to several Xenia accounts: this pusher names its account and leaves the
+ *  badge to the app. */
+function accountDevice(data = {}) {
+  const each = device();
+  each.data = { ...each.data, account_id: ACCOUNT, sets_badge: false, ...data };
+  return each;
+}
+
+test('a message push names its account, and a pusher that shares the badge leaves it to the app', async () => {
+  const { sent, send } = recorder();
+  await notify(push([accountDevice()]), send, quiet);
+  assert.deepEqual(sent[0].payload, {
+    aps: { 'mutable-content': 1, alert: { 'loc-key': 'New Message' }, sound: 'default' },
+    room_id: '!room:example.org',
+    event_id: '$event',
+    account_id: ACCOUNT,
+    unread_count: 3,
+  });
+
+  // The only account keeps setting the badge itself.
+  await notify(push([accountDevice({ sets_badge: true })]), send, quiet);
+  assert.equal(sent[1].payload.aps.badge, 3);
+  assert.equal(sent[1].payload.account_id, ACCOUNT);
+});
+
+test('a count-only push for one of several accounts sets no badge and wakes the app with the count', async () => {
+  const { sent, send } = recorder();
+  const result = await notify(push([accountDevice()], { event_id: undefined, room_id: undefined, counts: { unread: 2 } }), send, quiet);
+  assert.equal(result.status, 200);
+  assert.equal(sent.length, 1, 'no badge from one account\'s count');
+  assert.equal(sent[0].headers['apns-push-type'], 'background');
+  assert.deepEqual(sent[0].payload, { aps: { 'content-available': 1 }, xenia_read: true, account_id: ACCOUNT, unread_count: 2 });
+});
+
+test('anything in a pusher\'s data but a Xenia account ID is left out of the push', async () => {
+  const { sent, send } = recorder();
+  for (const forged of ['../../etc', 'Your account is locked', 42, ACCOUNT.toUpperCase(), `${ACCOUNT}x`]) {
+    await notify(push([accountDevice({ account_id: forged, sets_badge: true })]), send, quiet);
+  }
+  assert.equal(sent.length, 5);
+  assert.ok(sent.every((request) => request.payload.account_id === undefined));
+});
+
 test('provider tokens verify with the key and stay the same within a window', () => {
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const credentials = { keyID: 'KEY123', teamID: 'TEAM456', key: privateKey };

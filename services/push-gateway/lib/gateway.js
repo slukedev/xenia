@@ -2,7 +2,8 @@
 //
 // The homeserver sends a room and an event ID, never the message (Xenia registers its pushers
 // with `event_id_only`). Apple wakes Xenia's notification extension, which fetches and decrypts
-// the message itself.
+// the message itself. Each pusher's data names the Xenia account it belongs to (a random ID, not
+// the person's address), so a device signed in to several accounts opens the right one.
 
 /** Xenia's bundle ID: the only app this gateway pushes to. */
 export const TOPIC = 'dev.xenia.matrix';
@@ -27,25 +28,43 @@ export const MAX_DEVICES = 10;
 /** Matrix room and event IDs, as Xenia's extension will look them up. */
 const ROOM_ID = /^![^\s]{1,254}$/;
 const EVENT_ID = /^\$[^\s]{1,254}$/;
+/** Xenia's account IDs: lowercase UUIDs. Anything else in a pusher's data is left out. */
+const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** APNs answers that mean the token will never work again: the homeserver should drop the pusher. */
 const DEAD_TOKEN_REASONS = new Set(['BadDeviceToken', 'DeviceTokenNotForTopic', 'Unregistered']);
 
+/** The Xenia account a device's pusher belongs to, when its data names one. Pushers registered
+ *  before Xenia had accounts name none. */
+export function accountOf(device) {
+  const id = device?.data?.account_id;
+  return typeof id === 'string' && ACCOUNT_ID.test(id) ? id : undefined;
+}
+
+/** Whether this pusher's unread count is the app's badge: unless its data says otherwise, which
+ *  Xenia does when the device has several accounts, each counting only its own. */
+export function setsBadge(device) {
+  return device?.data?.sets_badge !== false;
+}
+
 /** What Apple should deliver for one device, or null when there's nothing to send. */
-export function apnsPayload(notification) {
+export function apnsPayload(notification, device) {
   const unread = notification.counts?.unread;
+  const account = accountOf(device);
+  const badge = Number.isInteger(unread) && setsBadge(device);
   if (!notification.event_id) {
     // The unread count changed (read on another device, say): just the badge.
-    return Number.isInteger(unread) ? { aps: { badge: unread } } : null;
+    return badge ? { aps: { badge: unread } } : null;
   }
   // Built here, never taken from the pusher's `default_payload`: anyone who knows a device's token
   // could otherwise put their own words on its lock screen.
   const aps = { 'mutable-content': 1, alert: { 'loc-key': 'New Message' }, sound: 'default' };
-  if (Number.isInteger(unread)) aps.badge = unread;
+  if (badge) aps.badge = unread;
   return {
     aps,
     room_id: notification.room_id,
     event_id: notification.event_id,
+    ...(account ? { account_id: account } : {}),
     ...(Number.isInteger(unread) ? { unread_count: unread } : {}),
   };
 }
@@ -58,8 +77,8 @@ export function apnsRequest(notification, device) {
   if (typeof device.pushkey !== 'string' || !/^[0-9a-f]{32,200}$/i.test(device.pushkey)) {
     return { reject: 'malformed pushkey' };
   }
-  const payload = apnsPayload(notification);
-  if (!payload) return { skip: true };
+  const payload = apnsPayload(notification, device);
+  if (!payload) return { skip: true, environment, token: device.pushkey.toLowerCase() };
   const isMessage = Boolean(notification.event_id);
   return {
     environment,
@@ -80,19 +99,27 @@ export function apnsRequest(notification, device) {
  *  nothing for the system to show, so the badge goes separately. Null for message pushes. */
 export function wakeRequest(notification, device) {
   if (notification.event_id) return null;
+  const unread = notification.counts?.unread;
+  if (!Number.isInteger(unread)) return null;
   const request = apnsRequest(notification, device);
-  if (request.reject || request.skip) return null;
+  if (request.reject) return null;
   return {
     environment: request.environment,
     token: request.token,
     headers: { 'apns-topic': TOPIC, 'apns-push-type': 'background', 'apns-priority': '5' },
-    payload: wakePayload(),
+    payload: wakePayload(accountOf(device), unread),
   };
 }
 
-/** What the wake-up push carries: nothing to show, only a reason to catch up. */
-export function wakePayload() {
-  return { aps: { 'content-available': 1 }, [READ_KEY]: true };
+/** What the wake-up push carries: nothing to show, only a reason to catch up, and for a device
+ *  with several accounts, whose count changed and to what, for the app to work its badge out. */
+export function wakePayload(account, unread) {
+  return {
+    aps: { 'content-available': 1 },
+    [READ_KEY]: true,
+    ...(account ? { account_id: account } : {}),
+    ...(account && Number.isInteger(unread) ? { unread_count: unread } : {}),
+  };
 }
 
 /** Whether APNs said this token is dead. */
@@ -129,9 +156,9 @@ export async function notify(body, send, log = console) {
       rejected.push(device.pushkey);
       return;
     }
-    if (request.skip) return;
     const wake = wakeRequest(notification, device);
-    for (const each of wake ? [request, wake] : [request]) {
+    const requests = [...(request.skip ? [] : [request]), ...(wake ? [wake] : [])];
+    for (const each of requests) {
       try {
         const { status, reason } = await send(each);
         if (status === 200) continue;
