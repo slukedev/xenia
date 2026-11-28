@@ -103,6 +103,7 @@ private struct SearchEverythingPalette: View {
         .shadow(color: .black.opacity(0.22), radius: 28, y: 12)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("Search Everything"))
+        .environment(\.showsAccountBadges, model.hasSeveralAccounts)
         .accessibilityAddTraits(.isModal)
         .task(id: search.query) { await search.run(model: model) }
         .onChange(of: order, initial: true) { _, order in
@@ -239,12 +240,17 @@ private struct SearchEverythingPalette: View {
             TopHitRow(room: room)
         case .conversation(let room):
             SearchRoomRow(room: room)
-        case .person(let person):
-            PersonRow(person: person, isWorking: starter.pending == person.userId)
-        case .publicRoom(let room):
-            DirectoryRow(room: room, isJoining: starter.pending == room.id, avatarSize: 36)
+        case .person(let found):
+            PersonRow(person: found.person, isWorking: starter.pending == found.person.userId)
+                .environment(\.accountID, found.account)
+                .accountCaption(found.account)
+        case .publicRoom(let found):
+            DirectoryRow(room: found.room, isJoining: starter.pending == found.room.id, avatarSize: 36)
+                .environment(\.accountID, found.account)
+                .accountCaption(found.account)
         case .message(let hit):
-            MessageHitRow(hit: hit, query: search.trimmed, roomName: model.room(hit.roomId)?.name)
+            MessageHitRow(hit: hit, query: search.trimmed, roomName: model.conversation(ConversationRef(accountId: hit.accountId, id: hit.roomId))?.name)
+                .environment(\.accountID, hit.accountId)
         case .action(let action):
             ActionRow(action: action)
         }
@@ -264,7 +270,8 @@ private struct SearchEverythingPalette: View {
                 isSearchingMessages: search.isSearchingMessages,
                 messagesFailed: search.messagesFailed
             ),
-            rooms: model.rooms,
+            pins: model.together.list.pins,
+            recent: model.together.list.rows,
             actions: availableActions
         )
     }
@@ -277,15 +284,8 @@ private struct SearchEverythingPalette: View {
     private var availableActions: [PaletteAction] {
         PaletteAction.allCases.filter { action in
             guard action == .markAllRead else { return true }
-            let scope = markScope
-            return model.rooms.contains { room in
-                room.isUnread && !room.isInvite && !room.isArchived && scope.map { room.scope == $0 } ?? true
-            }
+            return model.together.list.unread.total > 0
         }
-    }
-
-    private var markScope: Scope? {
-        model.isUnified ? nil : model.navigation.scope
     }
 
     private func item(_ id: String?) -> EverythingItem? {
@@ -294,7 +294,7 @@ private struct SearchEverythingPalette: View {
     }
 
     private func isDisabled(_ item: EverythingItem) -> Bool {
-        if case .publicRoom(let room) = item { return !room.canJoin && !room.isJoined }
+        if case .publicRoom(let found) = item { return !found.room.canJoin && !found.room.isJoined }
         return false
     }
 
@@ -304,33 +304,31 @@ private struct SearchEverythingPalette: View {
         guard !isDisabled(item) else { return }
         switch item {
         case .conversation(let room):
-            open(room.id, scope: room.scope)
+            open(room.ref)
         case .message(let hit):
-            open(hit.roomId, scope: model.roomsByID[hit.roomId]?.scope ?? .rooms, eventID: hit.eventId)
-        case .person(let person):
-            starter.chat(with: person.userId, client: model.client) { open($0, scope: .chats) }
-        case .publicRoom(let room):
-            starter.join(room.id, client: model.client) { [model] roomID in
-                open(roomID, scope: model.roomsByID[roomID]?.scope ?? .rooms)
-            }
+            open(ConversationRef(accountId: hit.accountId, id: hit.roomId), eventID: hit.eventId)
+        case .person(let found):
+            starter.chat(with: found.person.userId, in: found.account, messenger: model.messenger) { open($0) }
+        case .publicRoom(let found):
+            starter.join(found.room.id, in: found.account, messenger: model.messenger) { open($0) }
         case .action(let action):
             close()
             perform(action)
         }
     }
 
-    private func open(_ roomID: String, scope: Scope, eventID: String? = nil) {
+    private func open(_ ref: ConversationRef, eventID: String? = nil) {
         close()
-        model.navigation.open(roomID: roomID, scope: scope, eventID: eventID)
+        model.navigation.open(ref, eventID: eventID)
     }
 
     private func perform(_ action: PaletteAction) {
         switch action {
-        case .newMessage: model.navigation.sheet = .newMessage
-        case .newGroup: model.navigation.sheet = .newGroup
-        case .browseRooms: model.navigation.sheet = .browseRooms
+        case .newMessage: model.navigation.sheet = .newMessage(model.navigation.sidebar.accountID)
+        case .newGroup: model.navigation.sheet = .newGroup(model.navigation.sidebar.accountID)
+        case .browseRooms: model.navigation.sheet = .browseRooms(model.navigation.sidebar.accountID)
         case .settings: openSettings()
-        case .markAllRead: RoomActions(model: model).markAllRead(markScope)
+        case .markAllRead: RoomActions(model: model).markAllRead(model.accounts.map(\.id), kind: nil)
         }
     }
 
@@ -354,11 +352,11 @@ private struct SearchEverythingPalette: View {
 
 /// The best named match, a little larger, as Spotlight's Top Hit is.
 private struct TopHitRow: View {
-    let room: RoomSummary
+    let room: ConversationSummary
 
     var body: some View {
         HStack(spacing: Theme.Spacing.m) {
-            AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: 44, isRoom: room.isRoom)
+            ConversationAvatar(room: room, size: 44)
             VStack(alignment: .leading, spacing: 1) {
                 Text(room.name)
                     .font(.title3.weight(.semibold))

@@ -121,12 +121,12 @@ enum SiriMessaging {
     /// saved list answers at once; without one, it waits for the live list.
     static func targets() async -> [MessageTarget]? {
         guard let model = XeniaAppDelegate.model else { return nil }
-        if model.rooms.isEmpty {
+        if model.allConversations.isEmpty {
             try? await model.readyForIntent()
             await model.waitForRooms()
         }
-        guard model.phase == .signedIn else { return nil }
-        return model.rooms.filter { !$0.isInvite }.map { MessageTarget($0, face: ConversationIndex.faces[$0.id]) }
+        guard model.phase == .ready else { return nil }
+        return model.allConversations.filter { !$0.isInvite }.map { MessageTarget($0, face: ConversationIndex.faces[$0.ref.key]) }
     }
 
     static func send(_ text: String, for request: MessageRequest) async -> Outcome {
@@ -136,7 +136,9 @@ enum SiriMessaging {
         }
         do {
             try await model.readyForIntent()
-            try await model.client.sendMessage(roomId: target.id, message: composeMessage(text: text, mentions: []))
+            guard let ref = ConversationRef(key: target.id) else { return .notSent }
+            await model.gate.wait(for: ref.accountId)
+            try await model.messenger.sendMessage(conversation: ref, message: composeMessage(text: text, mentions: []))
             return .sent
         } catch is IntentError {
             return .needsApp
