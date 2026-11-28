@@ -678,42 +678,125 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
- * Everything Xenia reports to the app. Calls arrive on background threads; the app hops to its
- * UI thread itself.
+ * The Matrix side of one account: verification, backups, sessions, threads, the room directory
+ * and links. Get it from `Messenger::matrix` for an account whose `capabilities` say so.
  */
-public protocol ClientListener: AnyObject, Sendable {
+public protocol MatrixAccountProtocol: AnyObject, Sendable {
     
-    func onSessionChanged(state: SessionState) 
-    
-    func onAccountChanged(account: Account) 
-    
-    func onConnectionChanged(state: ConnectionState) 
+    func addNotificationKeyword(keyword: String) async throws 
     
     /**
-     * The whole list, in order (newest activity first). `is_loaded` turns true once the first
-     * full page has arrived, so an empty list then really means no conversations.
+     * Words that notify like a mention, from the account's push rules (shared by every device).
      */
-    func onRoomsChanged(rooms: [RoomSummary], isLoaded: Bool) 
+    func notificationKeywords() async throws  -> [String]
+    
+    func removeNotificationKeyword(keyword: String) async throws 
     
     /**
-     * A message that deserves a notification on this device.
+     * The account this is the Matrix side of.
      */
-    func onIncomingMessage(message: IncomingMessage) 
-    
-    func onEncryptionChanged(status: EncryptionStatus) 
+    func accountId()  -> AccountId
     
     /**
-     * Another device (or person) asks to verify with this one. Pick it up with
-     * `incoming_verification`.
+     * Public rooms on my server, matching `query`.
      */
-    func onVerificationRequest(peer: VerificationPeer) 
+    func publicRooms(query: String) async throws  -> [DirectoryRoom]
+    
+    /**
+     * Turns on chat backup. Returns the new recovery key, which the person must keep.
+     */
+    func enableBackup() async throws  -> String
+    
+    /**
+     * Where backup and verification stand right now.
+     */
+    func encryptionStatus() async throws  -> EncryptionStatus
+    
+    /**
+     * Unlocks backup on this device with the recovery key (spaces and case don't matter).
+     */
+    func recover(recoveryKey: String) async throws 
+    
+    /**
+     * Replaces the recovery key (the old one stops working). Returns the new key.
+     */
+    func resetRecoveryKey() async throws  -> String
+    
+    /**
+     * Joins a room from a link, asking the link's servers when mine doesn't know it. Returns
+     * the room ID.
+     */
+    func joinLink(address: String, via: [String]) async throws  -> String
+    
+    /**
+     * The joined room a link's address names (an ID, or an alias any joined room carries), or
+     * `None` when I'm not in it.
+     */
+    func joinedRoom(address: String) async throws  -> String?
+    
+    /**
+     * Follows a room's threads. The first page loads right away.
+     */
+    func threadList(roomId: String, listener: ThreadListListener) async throws  -> ThreadList
+    
+    /**
+     * Checks the account password with the server, changing nothing (it asks to sign out no
+     * devices, which needs the password). For keeping the password where other devices sign in
+     * with it. A server that doesn't ask for it there can't check it, and it passes.
+     */
+    func checkPassword(password: String) async throws 
+    
+    /**
+     * Picks up a request someone sent (from `on_verification_request`).
+     */
+    func incomingVerification(userId: String, flowId: String, listener: VerificationListener) async throws  -> Verification
+    
+    /**
+     * Whether I've verified someone.
+     */
+    func personTrust(userId: String) async  -> PersonTrust
+    
+    func renameSession(deviceId: String, name: String) async throws 
+    
+    /**
+     * Starts encryption over when no other device or recovery key can verify this one: new keys
+     * that make this device the verified one, and a new recovery key (returned, to show once).
+     * Other devices need verifying again, and messages only the old backup held stay unreadable.
+     */
+    func resetEncryptionIdentity(password: String) async throws  -> String
+    
+    /**
+     * The account's signed-in devices, this one first, then most recently used.
+     */
+    func sessions() async throws  -> [Session]
+    
+    /**
+     * Signs other devices out. Servers ask for the account password first:
+     * `PasswordRequired` means call again with it.
+     */
+    func signOutSessions(deviceIds: [String], password: String?) async throws 
+    
+    /**
+     * Asks someone else to compare emoji, through our chat.
+     */
+    func verifyPerson(userId: String, listener: VerificationListener) async throws  -> Verification
+    
+    /**
+     * Asks one of my other devices to verify with this one.
+     */
+    func verifySession(deviceId: String, listener: VerificationListener) async throws  -> Verification
+    
+    /**
+     * Asks my other devices to verify this one. Any of them can answer.
+     */
+    func verifyThisDevice(listener: VerificationListener) async throws  -> Verification
     
 }
 /**
- * Everything Xenia reports to the app. Calls arrive on background threads; the app hops to its
- * UI thread itself.
+ * The Matrix side of one account: verification, backups, sessions, threads, the room directory
+ * and links. Get it from `Messenger::matrix` for an account whose `capabilities` say so.
  */
-open class ClientListenerImpl: ClientListener, @unchecked Sendable {
+open class MatrixAccount: MatrixAccountProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
     /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
@@ -750,7 +833,7 @@ open class ClientListenerImpl: ClientListener, @unchecked Sendable {
     @_documentation(visibility: private)
 #endif
     public func uniffiCloneHandle() -> UInt64 {
-        return try! rustCall { uniffi_xenia_core_fn_clone_clientlistener(self.handle, $0) }
+        return try! rustCall { uniffi_xenia_core_fn_clone_matrixaccount(self.handle, $0) }
     }
     // No primary constructor declared for this class.
 
@@ -760,354 +843,448 @@ open class ClientListenerImpl: ClientListener, @unchecked Sendable {
             return
         }
 
-        try! rustCall { uniffi_xenia_core_fn_free_clientlistener(handle, $0) }
+        try! rustCall { uniffi_xenia_core_fn_free_matrixaccount(handle, $0) }
     }
 
     
 
     
-open func onSessionChanged(state: SessionState)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_clientlistener_on_session_changed(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeSessionState_lower(state),uniffiCallStatus
-    )
-}
-}
-    
-open func onAccountChanged(account: Account)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_clientlistener_on_account_changed(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeAccount_lower(account),uniffiCallStatus
-    )
-}
-}
-    
-open func onConnectionChanged(state: ConnectionState)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_clientlistener_on_connection_changed(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeConnectionState_lower(state),uniffiCallStatus
-    )
-}
+open func addNotificationKeyword(keyword: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_add_notification_keyword(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(keyword)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
 }
     
     /**
-     * The whole list, in order (newest activity first). `is_loaded` turns true once the first
-     * full page has arrived, so an empty list then really means no conversations.
+     * Words that notify like a mention, from the account's push rules (shared by every device).
      */
-open func onRoomsChanged(rooms: [RoomSummary], isLoaded: Bool)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_clientlistener_on_rooms_changed(
-            self.uniffiCloneHandle(),
-        FfiConverterSequenceTypeRoomSummary.lower(rooms),
-        FfiConverterBool.lower(isLoaded),uniffiCallStatus
-    )
+open func notificationKeywords()async throws  -> [String]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_notification_keywords(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
 }
+    
+open func removeNotificationKeyword(keyword: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_remove_notification_keyword(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(keyword)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
 }
     
     /**
-     * A message that deserves a notification on this device.
+     * The account this is the Matrix side of.
      */
-open func onIncomingMessage(message: IncomingMessage)  {try! rustCall() {
+open func accountId() -> AccountId  {
+    return try!  FfiConverterTypeAccountId_lift(try! rustCall() {
         uniffiCallStatus in
-    uniffi_xenia_core_fn_method_clientlistener_on_incoming_message(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeIncomingMessage_lower(message),uniffiCallStatus
+    uniffi_xenia_core_fn_method_matrixaccount_account_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
-}
-}
-    
-open func onEncryptionChanged(status: EncryptionStatus)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_clientlistener_on_encryption_changed(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeEncryptionStatus_lower(status),uniffiCallStatus
-    )
-}
+})
 }
     
     /**
-     * Another device (or person) asks to verify with this one. Pick it up with
-     * `incoming_verification`.
+     * Public rooms on my server, matching `query`.
      */
-open func onVerificationRequest(peer: VerificationPeer)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_clientlistener_on_verification_request(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeVerificationPeer_lower(peer),uniffiCallStatus
-    )
+open func publicRooms(query: String)async throws  -> [DirectoryRoom]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_public_rooms(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(query)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeDirectoryRoom.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
 }
+    
+    /**
+     * Turns on chat backup. Returns the new recovery key, which the person must keep.
+     */
+open func enableBackup()async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_enable_backup(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Where backup and verification stand right now.
+     */
+open func encryptionStatus()async throws  -> EncryptionStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_encryption_status(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeEncryptionStatus_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Unlocks backup on this device with the recovery key (spaces and case don't matter).
+     */
+open func recover(recoveryKey: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_recover(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(recoveryKey)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Replaces the recovery key (the old one stops working). Returns the new key.
+     */
+open func resetRecoveryKey()async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_reset_recovery_key(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Joins a room from a link, asking the link's servers when mine doesn't know it. Returns
+     * the room ID.
+     */
+open func joinLink(address: String, via: [String])async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_join_link(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(address),FfiConverterSequenceString.lower(via)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * The joined room a link's address names (an ID, or an alias any joined room carries), or
+     * `None` when I'm not in it.
+     */
+open func joinedRoom(address: String)async throws  -> String?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_joined_room(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(address)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionString.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Follows a room's threads. The first page loads right away.
+     */
+open func threadList(roomId: String, listener: ThreadListListener)async throws  -> ThreadList  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_thread_list(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterTypeThreadListListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_u64,
+            completeFunc: ffi_xenia_core_rust_future_complete_u64,
+            freeFunc: ffi_xenia_core_rust_future_free_u64,
+            liftFunc: FfiConverterTypeThreadList_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Checks the account password with the server, changing nothing (it asks to sign out no
+     * devices, which needs the password). For keeping the password where other devices sign in
+     * with it. A server that doesn't ask for it there can't check it, and it passes.
+     */
+open func checkPassword(password: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_check_password(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(password)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Picks up a request someone sent (from `on_verification_request`).
+     */
+open func incomingVerification(userId: String, flowId: String, listener: VerificationListener)async throws  -> Verification  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_incoming_verification(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId),FfiConverterString.lower(flowId),FfiConverterTypeVerificationListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_u64,
+            completeFunc: ffi_xenia_core_rust_future_complete_u64,
+            freeFunc: ffi_xenia_core_rust_future_free_u64,
+            liftFunc: FfiConverterTypeVerification_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Whether I've verified someone.
+     */
+open func personTrust(userId: String)async  -> PersonTrust  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_person_trust(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePersonTrust_lift,
+            errorHandler: nil
+            
+        )
+}
+    
+open func renameSession(deviceId: String, name: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_rename_session(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterString.lower(name)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Starts encryption over when no other device or recovery key can verify this one: new keys
+     * that make this device the verified one, and a new recovery key (returned, to show once).
+     * Other devices need verifying again, and messages only the old backup held stay unreadable.
+     */
+open func resetEncryptionIdentity(password: String)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_reset_encryption_identity(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(password)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * The account's signed-in devices, this one first, then most recently used.
+     */
+open func sessions()async throws  -> [Session]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_sessions(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeSession.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Signs other devices out. Servers ask for the account password first:
+     * `PasswordRequired` means call again with it.
+     */
+open func signOutSessions(deviceIds: [String], password: String?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_sign_out_sessions(
+                        self.uniffiCloneHandle(),FfiConverterSequenceString.lower(deviceIds),FfiConverterOptionString.lower(password)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Asks someone else to compare emoji, through our chat.
+     */
+open func verifyPerson(userId: String, listener: VerificationListener)async throws  -> Verification  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_verify_person(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId),FfiConverterTypeVerificationListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_u64,
+            completeFunc: ffi_xenia_core_rust_future_complete_u64,
+            freeFunc: ffi_xenia_core_rust_future_free_u64,
+            liftFunc: FfiConverterTypeVerification_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Asks one of my other devices to verify with this one.
+     */
+open func verifySession(deviceId: String, listener: VerificationListener)async throws  -> Verification  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_verify_session(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterTypeVerificationListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_u64,
+            completeFunc: ffi_xenia_core_rust_future_complete_u64,
+            freeFunc: ffi_xenia_core_rust_future_free_u64,
+            liftFunc: FfiConverterTypeVerification_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Asks my other devices to verify this one. Any of them can answer.
+     */
+open func verifyThisDevice(listener: VerificationListener)async throws  -> Verification  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_matrixaccount_verify_this_device(
+                        self.uniffiCloneHandle(),FfiConverterTypeVerificationListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_u64,
+            completeFunc: ffi_xenia_core_rust_future_complete_u64,
+            freeFunc: ffi_xenia_core_rust_future_free_u64,
+            liftFunc: FfiConverterTypeVerification_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
 }
     
 
     
 }
 
-
-
-// Put the implementation in a struct so we don't pollute the top-level namespace
-fileprivate struct UniffiCallbackInterfaceClientListener {
-
-    // Create the VTable using a series of closures.
-    // Swift automatically converts these into C callback functions.
-    //
-    // Store the vtable directly.
-    static let vtable: UniffiVTableCallbackInterfaceClientListener = UniffiVTableCallbackInterfaceClientListener(
-        uniffiFree: { (uniffiHandle: UInt64) -> () in
-            do {
-                try FfiConverterTypeClientListener.handleMap.remove(handle: uniffiHandle)
-            } catch {
-                print("Uniffi callback interface ClientListener: handle missing in uniffiFree")
-            }
-        },
-        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
-            do {
-                return try FfiConverterTypeClientListener.handleMap.clone(handle: uniffiHandle)
-            } catch {
-                fatalError("Uniffi callback interface ClientListener: handle missing in uniffiClone")
-            }
-        },
-        onSessionChanged: { (
-            uniffiHandle: UInt64,
-            state: RustBuffer,
-            uniffiOutReturn: UnsafeMutableRawPointer,
-            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
-        ) in
-            nonisolated(unsafe) let state = state
-
-            let makeCall: @Sendable () throws -> () = {
-                () throws -> () in
-                guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
-                    throw UniffiInternalError.unexpectedStaleHandle
-                }
-                return uniffiObj.onSessionChanged(
-                     state: try FfiConverterTypeSessionState_lift(state)
-                )
-            }
-
-            
-            let writeReturn = { () }
-            uniffiTraitInterfaceCall(
-                callStatus: uniffiCallStatus,
-                makeCall: makeCall,
-                writeReturn: writeReturn
-            )
-        },
-        onAccountChanged: { (
-            uniffiHandle: UInt64,
-            account: RustBuffer,
-            uniffiOutReturn: UnsafeMutableRawPointer,
-            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
-        ) in
-            nonisolated(unsafe) let account = account
-
-            let makeCall: @Sendable () throws -> () = {
-                () throws -> () in
-                guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
-                    throw UniffiInternalError.unexpectedStaleHandle
-                }
-                return uniffiObj.onAccountChanged(
-                     account: try FfiConverterTypeAccount_lift(account)
-                )
-            }
-
-            
-            let writeReturn = { () }
-            uniffiTraitInterfaceCall(
-                callStatus: uniffiCallStatus,
-                makeCall: makeCall,
-                writeReturn: writeReturn
-            )
-        },
-        onConnectionChanged: { (
-            uniffiHandle: UInt64,
-            state: RustBuffer,
-            uniffiOutReturn: UnsafeMutableRawPointer,
-            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
-        ) in
-            nonisolated(unsafe) let state = state
-
-            let makeCall: @Sendable () throws -> () = {
-                () throws -> () in
-                guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
-                    throw UniffiInternalError.unexpectedStaleHandle
-                }
-                return uniffiObj.onConnectionChanged(
-                     state: try FfiConverterTypeConnectionState_lift(state)
-                )
-            }
-
-            
-            let writeReturn = { () }
-            uniffiTraitInterfaceCall(
-                callStatus: uniffiCallStatus,
-                makeCall: makeCall,
-                writeReturn: writeReturn
-            )
-        },
-        onRoomsChanged: { (
-            uniffiHandle: UInt64,
-            rooms: RustBuffer,
-            isLoaded: Int8,
-            uniffiOutReturn: UnsafeMutableRawPointer,
-            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
-        ) in
-            nonisolated(unsafe) let rooms = rooms
-
-            let makeCall: @Sendable () throws -> () = {
-                () throws -> () in
-                guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
-                    throw UniffiInternalError.unexpectedStaleHandle
-                }
-                return uniffiObj.onRoomsChanged(
-                     rooms: try FfiConverterSequenceTypeRoomSummary.lift(rooms),
-                     isLoaded: try FfiConverterBool.lift(isLoaded)
-                )
-            }
-
-            
-            let writeReturn = { () }
-            uniffiTraitInterfaceCall(
-                callStatus: uniffiCallStatus,
-                makeCall: makeCall,
-                writeReturn: writeReturn
-            )
-        },
-        onIncomingMessage: { (
-            uniffiHandle: UInt64,
-            message: RustBuffer,
-            uniffiOutReturn: UnsafeMutableRawPointer,
-            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
-        ) in
-            nonisolated(unsafe) let message = message
-
-            let makeCall: @Sendable () throws -> () = {
-                () throws -> () in
-                guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
-                    throw UniffiInternalError.unexpectedStaleHandle
-                }
-                return uniffiObj.onIncomingMessage(
-                     message: try FfiConverterTypeIncomingMessage_lift(message)
-                )
-            }
-
-            
-            let writeReturn = { () }
-            uniffiTraitInterfaceCall(
-                callStatus: uniffiCallStatus,
-                makeCall: makeCall,
-                writeReturn: writeReturn
-            )
-        },
-        onEncryptionChanged: { (
-            uniffiHandle: UInt64,
-            status: RustBuffer,
-            uniffiOutReturn: UnsafeMutableRawPointer,
-            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
-        ) in
-            nonisolated(unsafe) let status = status
-
-            let makeCall: @Sendable () throws -> () = {
-                () throws -> () in
-                guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
-                    throw UniffiInternalError.unexpectedStaleHandle
-                }
-                return uniffiObj.onEncryptionChanged(
-                     status: try FfiConverterTypeEncryptionStatus_lift(status)
-                )
-            }
-
-            
-            let writeReturn = { () }
-            uniffiTraitInterfaceCall(
-                callStatus: uniffiCallStatus,
-                makeCall: makeCall,
-                writeReturn: writeReturn
-            )
-        },
-        onVerificationRequest: { (
-            uniffiHandle: UInt64,
-            peer: RustBuffer,
-            uniffiOutReturn: UnsafeMutableRawPointer,
-            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
-        ) in
-            nonisolated(unsafe) let peer = peer
-
-            let makeCall: @Sendable () throws -> () = {
-                () throws -> () in
-                guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
-                    throw UniffiInternalError.unexpectedStaleHandle
-                }
-                return uniffiObj.onVerificationRequest(
-                     peer: try FfiConverterTypeVerificationPeer_lift(peer)
-                )
-            }
-
-            
-            let writeReturn = { () }
-            uniffiTraitInterfaceCall(
-                callStatus: uniffiCallStatus,
-                makeCall: makeCall,
-                writeReturn: writeReturn
-            )
-        }
-    )
-
-    // Rust stores this pointer for future callback invocations, so it must live
-    // for the process lifetime (not just for the init function call).
-    //
-    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
-    // This is safe because the pointee is initialized once during static init
-    // and never mutated by either side of the FFI.  Its fields are C function pointers.
-    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceClientListener> = {
-        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceClientListener>.allocate(capacity: 1)
-        ptr.initialize(to: vtable)
-        return UnsafePointer(ptr)
-    }()
-}
-
-private func uniffiCallbackInitClientListener() {
-    uniffi_xenia_core_fn_init_callback_vtable_clientlistener(UniffiCallbackInterfaceClientListener.vtablePtr)
-}
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeClientListener: FfiConverter {
-    fileprivate static let handleMap = UniffiHandleMap<ClientListener>()
-
+public struct FfiConverterTypeMatrixAccount: FfiConverter {
     typealias FfiType = UInt64
-    typealias SwiftType = ClientListener
+    typealias SwiftType = MatrixAccount
 
-    public static func lift(_ handle: UInt64) throws -> ClientListener {
-        if ((handle & 1) == 0) {
-            // Rust-generated handle, construct a new class that uses the handle to implement the
-            // interface
-            return ClientListenerImpl(unsafeFromHandle: handle)
-        } else {
-            // Swift-generated handle, get the object from the handle map
-            return try handleMap.remove(handle: handle)
-        }
+    public static func lift(_ handle: UInt64) throws -> MatrixAccount {
+        return MatrixAccount(unsafeFromHandle: handle)
     }
 
-    public static func lower(_ value: ClientListener) -> UInt64 {
-         if let rustImpl = value as? ClientListenerImpl {
-             // Rust-implemented object.  Clone the handle and return it
-            return rustImpl.uniffiCloneHandle()
-         } else {
-            // Swift object, generate a new vtable handle and return that.
-            return handleMap.insert(obj: value)
-         }
+    public static func lower(_ value: MatrixAccount) -> UInt64 {
+        return value.uniffiCloneHandle()
     }
 
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ClientListener {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MatrixAccount {
         let handle: UInt64 = try readInt(&buf)
         return try lift(handle)
     }
 
-    public static func write(_ value: ClientListener, into buf: inout [UInt8]) {
+    public static func write(_ value: MatrixAccount, into buf: inout [UInt8]) {
         writeInt(&buf, lower(value))
     }
 }
@@ -1116,15 +1293,15 @@ public struct FfiConverterTypeClientListener: FfiConverter {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClientListener_lift(_ handle: UInt64) throws -> ClientListener {
-    return try FfiConverterTypeClientListener.lift(handle)
+public func FfiConverterTypeMatrixAccount_lift(_ handle: UInt64) throws -> MatrixAccount {
+    return try FfiConverterTypeMatrixAccount.lift(handle)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-@Sendable public func FfiConverterTypeClientListener_lower(_ value: ClientListener) -> UInt64 {
-    return FfiConverterTypeClientListener.lower(value)
+@Sendable public func FfiConverterTypeMatrixAccount_lower(_ value: MatrixAccount) -> UInt64 {
+    return FfiConverterTypeMatrixAccount.lower(value)
 }
 
 
@@ -1132,6 +1309,10 @@ public func FfiConverterTypeClientListener_lift(_ handle: UInt64) throws -> Clie
 
 
 
+/**
+ * A message search across one or more accounts, from `Messenger::search_messages`. Each batch
+ * asks every account's search together and merges what they found, newest first.
+ */
 public protocol MessageSearchProtocol: AnyObject, Sendable {
     
     /**
@@ -1141,18 +1322,23 @@ public protocol MessageSearchProtocol: AnyObject, Sendable {
     func cancel() 
     
     /**
-     * What the results so far cover, for the app to say.
+     * What the results so far cover, for the app to say. Across accounts, the server counts as
+     * asked when any account's was; only one conversation's search walks its history.
      */
     func coverage() async  -> SearchCoverage
     
     /**
-     * The next batch of results, newest first within the batch, or `None` when there are no
-     * more. Each batch asks every source together. A batch can be empty while a history walk
-     * is still going: ask again, and `coverage` says how far back it got.
+     * The next batch of results, newest first, or `None` when there are no more. A batch can be
+     * empty while a history walk is still going: ask again, and `coverage` says how far back it
+     * got. One account's search failing ends only its part, unless it's the only one.
      */
     func nextBatch() async throws  -> [MessageHit]?
     
 }
+/**
+ * A message search across one or more accounts, from `Messenger::search_messages`. Each batch
+ * asks every account's search together and merges what they found, newest first.
+ */
 open class MessageSearch: MessageSearchProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -1219,7 +1405,8 @@ open func cancel()  {try! rustCall() {
 }
     
     /**
-     * What the results so far cover, for the app to say.
+     * What the results so far cover, for the app to say. Across accounts, the server counts as
+     * asked when any account's was; only one conversation's search walks its history.
      */
 open func coverage()async  -> SearchCoverage  {
     return
@@ -1239,9 +1426,9 @@ open func coverage()async  -> SearchCoverage  {
 }
     
     /**
-     * The next batch of results, newest first within the batch, or `None` when there are no
-     * more. Each batch asks every source together. A batch can be empty while a history walk
-     * is still going: ask again, and `coverage` says how far back it got.
+     * The next batch of results, newest first, or `None` when there are no more. A batch can be
+     * empty while a history walk is still going: ask again, and `coverage` says how far back it
+     * got. One account's search failing ends only its part, unless it's the only one.
      */
 open func nextBatch()async throws  -> [MessageHit]?  {
     return
@@ -1302,6 +1489,2175 @@ public func FfiConverterTypeMessageSearch_lift(_ handle: UInt64) throws -> Messa
 #endif
 @Sendable public func FfiConverterTypeMessageSearch_lower(_ value: MessageSearch) -> UInt64 {
     return FfiConverterTypeMessageSearch.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Every account on the device, all networks, and the lists across them.
+ */
+public protocol MessengerProtocol: AnyObject, Sendable {
+    
+    /**
+     * Every account, in the app's order (also sent to `on_accounts_changed`).
+     */
+    func accounts()  -> [AccountInfo]
+    
+    /**
+     * Adds an account and signs in to it. It's saved only once signed in: a failure leaves
+     * nothing behind.
+     */
+    func addAccount(credentials: AccountCredentials, appearance: AccountAppearance) async throws  -> AccountInfo
+    
+    /**
+     * Checks what a typed Matrix server address offers, for the sign-in screen.
+     */
+    func checkMatrixServer(address: String) async throws  -> ServerInfo
+    
+    /**
+     * The server the Matrix sign-in screen starts with.
+     */
+    func defaultServer()  -> String
+    
+    /**
+     * The Matrix side of an account (verification, backups, sessions, threads, the room
+     * directory, links), or `None` for an account of another network.
+     */
+    func matrix(accountId: AccountId)  -> MatrixAccount?
+    
+    /**
+     * The device's network changed (Wi-Fi to cellular, a VPN): every account reconnects now
+     * rather than when its connection times out.
+     */
+    func networkChanged() async 
+    
+    /**
+     * The app went to the background (iOS suspends it): every account stops syncing cleanly
+     * first. Holds for accounts started later, until `resume`.
+     */
+    func pause() async 
+    
+    /**
+     * Signs an account out on its server and removes it from this device: its session, stores,
+     * saved files and place in the lists. Other accounts aren't touched.
+     */
+    func removeAccount(accountId: AccountId) async throws 
+    
+    /**
+     * Puts the accounts in this order (for tabs and pages). Accounts left out keep their places
+     * after the ones named.
+     */
+    func reorderAccounts(accountIds: [AccountId]) async 
+    
+    /**
+     * The app came back: every account picks up where it left off.
+     */
+    func resume() async 
+    
+    /**
+     * Signs in again to an account that was signed out (by its server, or a restore that
+     * failed), keeping its ID, name, color and category.
+     */
+    func signInAgain(accountId: AccountId, credentials: AccountCredentials) async throws  -> AccountInfo
+    
+    /**
+     * Opens the accounts saved on this device, moving the session from before accounts into
+     * the first one when it's there, and restores each. Every account reports `Restoring`, then
+     * `SignedIn` or `SignedOut`. Once per process: later calls report what's there again.
+     */
+    func start() async 
+    
+    /**
+     * Renames or recolors an account.
+     */
+    func updateAccount(accountId: AccountId, appearance: AccountAppearance) async throws  -> AccountInfo
+    
+    func acceptInvite(conversation: ConversationRef) async throws 
+    
+    /**
+     * Saves the pins' order after one was dragged: `order` is the pins as they now read. Only
+     * the places that change are saved, each in its own account, so every device shows the
+     * same order.
+     */
+    func arrangePins(order: [ConversationRef]) async throws 
+    
+    func block(accountId: AccountId, userId: String) async throws 
+    
+    /**
+     * People I've blocked: their messages and invitations don't reach me.
+     */
+    func blockedPeople(accountId: AccountId) async throws  -> [Person]
+    
+    /**
+     * The people blocked, as this device last heard: quick, and never asks the server.
+     */
+    func blockedUserIds(accountId: AccountId) async  -> [String]
+    
+    /**
+     * Removes every account's downloaded photos and files. Messages, keys and settings stay.
+     */
+    func clearMediaCache() async throws 
+    
+    /**
+     * Creates a private group with a name and people.
+     */
+    func createGroup(accountId: AccountId, name: String, userIds: [String]) async throws  -> ConversationRef
+    
+    func declineInvite(conversation: ConversationRef) async throws 
+    
+    /**
+     * The devices and keys that can read a conversation, mine included, for checking
+     * fingerprints (`AccountCapabilities::device_trust`).
+     */
+    func encryptionIdentities(conversation: ConversationRef) async throws  -> [EncryptionIdentity]
+    
+    /**
+     * Invites people (by their addresses on the account's network).
+     */
+    func invite(conversation: ConversationRef, userIds: [String]) async throws 
+    
+    /**
+     * Joins a group by its address. Returns it.
+     */
+    func join(accountId: AccountId, address: String) async throws  -> ConversationRef
+    
+    func leave(conversation: ConversationRef) async throws 
+    
+    /**
+     * What a link shows, read by the account's server so the site never sees this device.
+     */
+    func linkPreview(accountId: AccountId, url: String) async throws  -> LinkPreview?
+    
+    /**
+     * A square avatar, `size_px` on a side (ask for 2x or 3x the point size).
+     */
+    func loadAvatar(accountId: AccountId, url: String, sizePx: UInt32) async throws  -> Data
+    
+    /**
+     * Unsent text for a conversation or one of its threads.
+     */
+    func loadDraft(conversation: ConversationRef, threadRoot: String?) async  -> String?
+    
+    /**
+     * The whole file behind a message, decrypted.
+     */
+    func loadMedia(accountId: AccountId, source: String) async throws  -> Data
+    
+    /**
+     * A photo scaled to fit. Encrypted photos can't be scaled by the server, so they come whole.
+     */
+    func loadThumbnail(accountId: AccountId, source: String, widthPx: UInt32, heightPx: UInt32) async throws  -> Data
+    
+    /**
+     * Marks every unread conversation read in these accounts (every account when empty), only
+     * chats or rooms when `kind` says so, leaving Archived as it is. One that fails doesn't stop
+     * the others.
+     */
+    func markAllRead(accounts: [AccountId], kind: Scope?) async 
+    
+    /**
+     * Marks a conversation read (and clears a manual unread flag).
+     */
+    func markRead(conversation: ConversationRef) async throws 
+    
+    /**
+     * Joined and invited members, sorted by name.
+     */
+    func members(conversation: ConversationRef) async throws  -> [Member]
+    
+    /**
+     * Messages in a conversation that mention me, newest first, at most `limit`.
+     */
+    func mentions(conversation: ConversationRef, limit: UInt32) async throws  -> [MentionHit]
+    
+    /**
+     * Someone's profile, by their address typed in full.
+     */
+    func profile(accountId: AccountId, userId: String) async throws  -> Person
+    
+    /**
+     * Registers (or refreshes) this device's pushes with every signed-in account, and with
+     * accounts signed in later. Safe to call on every launch: servers replace a pusher with
+     * the same key and app ID. One account failing doesn't stop the others; the first failure
+     * is returned.
+     */
+    func registerPush(registration: PushRegistration) async throws 
+    
+    func removeAvatar(accountId: AccountId) async throws 
+    
+    /**
+     * Keeps unsent text; empty text clears the draft.
+     */
+    func saveDraft(conversation: ConversationRef, threadRoot: String?, text: String) async 
+    
+    /**
+     * Saves the file behind a message under its own name in the account's files folder, for
+     * Quick Look, sharing and dragging out. Returns its path.
+     */
+    func saveMedia(accountId: AccountId, source: String, filename: String) async throws  -> String
+    
+    /**
+     * Starts a message search: words, filters, or both, in the accounts or the conversation
+     * `scope` names. Ask for batches with `next_batch`. Filters without words only work in one
+     * conversation, where its history can be walked.
+     */
+    func searchMessages(query: String, scope: SearchScope, filters: SearchFilters) async throws  -> MessageSearch
+    
+    /**
+     * People in the server's directory.
+     */
+    func searchPeople(accountId: AccountId, query: String) async throws  -> [Person]
+    
+    /**
+     * Sends a message without opening the conversation (a reply from a notification).
+     */
+    func sendMessage(conversation: ConversationRef, message: ComposedMessage) async throws 
+    
+    /**
+     * Archives a conversation or brings it back. It stays archived as messages arrive.
+     */
+    func setArchived(conversation: ConversationRef, archived: Bool) async throws 
+    
+    /**
+     * Uploads a new profile photo (JPEG or PNG bytes) and uses it.
+     */
+    func setAvatar(accountId: AccountId, data: Data, mimetype: String) async throws 
+    
+    /**
+     * Turns end-to-end encryption on or off for one conversation, where the network lets
+     * people choose (`AccountCapabilities::encryption_toggle`).
+     */
+    func setConversationEncryption(conversation: ConversationRef, enabled: Bool) async throws 
+    
+    func setConversationName(conversation: ConversationRef, name: String) async throws 
+    
+    func setConversationTopic(conversation: ConversationRef, topic: String) async throws 
+    
+    func setDisplayName(accountId: AccountId, name: String) async throws 
+    
+    /**
+     * Trusts or distrusts one of someone's devices, after comparing its fingerprint.
+     */
+    func setIdentityTrust(accountId: AccountId, owner: String, deviceId: String, trust: IdentityTrust) async throws 
+    
+    /**
+     * Flags a conversation unread (or clears the flag, which marks it read).
+     */
+    func setMarkedUnread(conversation: ConversationRef, unread: Bool) async throws 
+    
+    func setNotificationMode(conversation: ConversationRef, mode: NotificationMode) async throws 
+    
+    /**
+     * Pins a conversation above the list, or unpins it.
+     */
+    func setPinned(conversation: ConversationRef, pinned: Bool) async throws 
+    
+    /**
+     * Opens the existing chat with someone, or starts one (encrypted where the network can).
+     */
+    func startDirectChat(accountId: AccountId, userId: String) async throws  -> ConversationRef
+    
+    /**
+     * How much space every account's caches take on this device.
+     */
+    func storageUsage() async  -> StorageUsage
+    
+    /**
+     * Opens a conversation, a thread or a moment in its past. The first screenful loads right
+     * away; updates arrive on `listener` until the controller is dropped.
+     */
+    func timeline(conversation: ConversationRef, focus: TimelineFocus, listener: TimelineListener) async throws  -> TimelineController
+    
+    func unblock(accountId: AccountId, userId: String) async throws 
+    
+    /**
+     * Stops pushes to this device from every account (notifications turned off).
+     */
+    func unregisterPush(pushKey: String, appId: String) async throws 
+    
+    /**
+     * Adds a category at the end. Its ID is made here.
+     */
+    func addCategory(name: String, color: UInt32, symbol: String) async throws  -> Category
+    
+    /**
+     * The lists as last sent to `on_list_changed`, for a window opening now.
+     */
+    func listState()  -> ListState
+    
+    /**
+     * How the lists are organized, and the categories.
+     */
+    func organizeSettings()  -> OrganizeSettings
+    
+    /**
+     * Removes a category; its accounts are in none after.
+     */
+    func removeCategory(categoryId: String) async throws  -> OrganizeSettings
+    
+    /**
+     * Puts the categories in this order. Ones left out keep their places after the ones named.
+     */
+    func reorderCategories(categoryIds: [String]) async throws  -> OrganizeSettings
+    
+    /**
+     * Puts an account in a category, or in none.
+     */
+    func setAccountCategory(accountId: AccountId, categoryId: String?) async throws 
+    
+    /**
+     * Changes what the lists show (the filter, chats or rooms, the search text), working them
+     * out again in the core. Returns once the new lists have gone to `on_list_changed`.
+     */
+    func setListQuery(query: ListQuery) async 
+    
+    /**
+     * What's on screen and how this device notifies, for deciding notifications.
+     */
+    func setNotificationContext(context: NotificationContext) 
+    
+    func setOrganizeMode(mode: OrganizeMode) async throws  -> OrganizeSettings
+    
+    /**
+     * Replaces the settings whole, as they came from another device (iCloud). Categories and
+     * mode only: which category each account is in stays this device's.
+     */
+    func setOrganizeSettings(settings: OrganizeSettings) async throws  -> OrganizeSettings
+    
+    /**
+     * Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
+     * privately where the network can (Matrix), so only my own devices know.
+     */
+    func setSendReadReceipts(enabled: Bool) 
+    
+    /**
+     * Whether conversations show people joining, leaving and changing their names. Takes
+     * effect in conversations opened after the change.
+     */
+    func setShowMembershipChanges(show: Bool) 
+    
+    /**
+     * Work and Personal, offered while the person has no category yet; empty after.
+     */
+    func suggestedCategories()  -> [SuggestedCategory]
+    
+    /**
+     * Renames, recolors or changes the symbol of a category.
+     */
+    func updateCategory(category: Category) async throws  -> OrganizeSettings
+    
+}
+/**
+ * Every account on the device, all networks, and the lists across them.
+ */
+open class Messenger: MessengerProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_xenia_core_fn_clone_messenger(self.handle, $0) }
+    }
+    /**
+     * The one Messenger for this process. Nothing is read until `start`.
+     */
+public convenience init(config: ClientConfig, secrets: SecretStore, listener: MessengerListener) {
+    let handle =
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_constructor_messenger_new(
+        FfiConverterTypeClientConfig_lower(config),
+        FfiConverterTypeSecretStore_lower(secrets),
+        FfiConverterTypeMessengerListener_lower(listener),uniffiCallStatus
+    )
+}
+    self.init(unsafeFromHandle: handle)
+}
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_xenia_core_fn_free_messenger(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Every account, in the app's order (also sent to `on_accounts_changed`).
+     */
+open func accounts() -> [AccountInfo]  {
+    return try!  FfiConverterSequenceTypeAccountInfo.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messenger_accounts(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Adds an account and signs in to it. It's saved only once signed in: a failure leaves
+     * nothing behind.
+     */
+open func addAccount(credentials: AccountCredentials, appearance: AccountAppearance)async throws  -> AccountInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_add_account(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountCredentials_lower(credentials),FfiConverterTypeAccountAppearance_lower(appearance)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeAccountInfo_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Checks what a typed Matrix server address offers, for the sign-in screen.
+     */
+open func checkMatrixServer(address: String)async throws  -> ServerInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_check_matrix_server(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(address)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeServerInfo_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * The server the Matrix sign-in screen starts with.
+     */
+open func defaultServer() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messenger_default_server(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The Matrix side of an account (verification, backups, sessions, threads, the room
+     * directory, links), or `None` for an account of another network.
+     */
+open func matrix(accountId: AccountId) -> MatrixAccount?  {
+    return try!  FfiConverterOptionTypeMatrixAccount.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messenger_matrix(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeAccountId_lower(accountId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The device's network changed (Wi-Fi to cellular, a VPN): every account reconnects now
+     * rather than when its connection times out.
+     */
+open func networkChanged()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_network_changed(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * The app went to the background (iOS suspends it): every account stops syncing cleanly
+     * first. Holds for accounts started later, until `resume`.
+     */
+open func pause()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_pause(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Signs an account out on its server and removes it from this device: its session, stores,
+     * saved files and place in the lists. Other accounts aren't touched.
+     */
+open func removeAccount(accountId: AccountId)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_remove_account(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Puts the accounts in this order (for tabs and pages). Accounts left out keep their places
+     * after the ones named.
+     */
+open func reorderAccounts(accountIds: [AccountId])async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_reorder_accounts(
+                        self.uniffiCloneHandle(),FfiConverterSequenceTypeAccountId.lower(accountIds)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * The app came back: every account picks up where it left off.
+     */
+open func resume()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_resume(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Signs in again to an account that was signed out (by its server, or a restore that
+     * failed), keeping its ID, name, color and category.
+     */
+open func signInAgain(accountId: AccountId, credentials: AccountCredentials)async throws  -> AccountInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_sign_in_again(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterTypeAccountCredentials_lower(credentials)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeAccountInfo_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Opens the accounts saved on this device, moving the session from before accounts into
+     * the first one when it's there, and restores each. Every account reports `Restoring`, then
+     * `SignedIn` or `SignedOut`. Once per process: later calls report what's there again.
+     */
+open func start()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_start(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Renames or recolors an account.
+     */
+open func updateAccount(accountId: AccountId, appearance: AccountAppearance)async throws  -> AccountInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_update_account(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterTypeAccountAppearance_lower(appearance)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeAccountInfo_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func acceptInvite(conversation: ConversationRef)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_accept_invite(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Saves the pins' order after one was dragged: `order` is the pins as they now read. Only
+     * the places that change are saved, each in its own account, so every device shows the
+     * same order.
+     */
+open func arrangePins(order: [ConversationRef])async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_arrange_pins(
+                        self.uniffiCloneHandle(),FfiConverterSequenceTypeConversationRef.lower(order)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func block(accountId: AccountId, userId: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_block(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(userId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * People I've blocked: their messages and invitations don't reach me.
+     */
+open func blockedPeople(accountId: AccountId)async throws  -> [Person]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_blocked_people(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypePerson.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * The people blocked, as this device last heard: quick, and never asks the server.
+     */
+open func blockedUserIds(accountId: AccountId)async  -> [String]  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_blocked_user_ids(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Removes every account's downloaded photos and files. Messages, keys and settings stay.
+     */
+open func clearMediaCache()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_clear_media_cache(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Creates a private group with a name and people.
+     */
+open func createGroup(accountId: AccountId, name: String, userIds: [String])async throws  -> ConversationRef  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_create_group(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(name),FfiConverterSequenceString.lower(userIds)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeConversationRef_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func declineInvite(conversation: ConversationRef)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_decline_invite(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * The devices and keys that can read a conversation, mine included, for checking
+     * fingerprints (`AccountCapabilities::device_trust`).
+     */
+open func encryptionIdentities(conversation: ConversationRef)async throws  -> [EncryptionIdentity]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_encryption_identities(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeEncryptionIdentity.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Invites people (by their addresses on the account's network).
+     */
+open func invite(conversation: ConversationRef, userIds: [String])async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_invite(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterSequenceString.lower(userIds)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Joins a group by its address. Returns it.
+     */
+open func join(accountId: AccountId, address: String)async throws  -> ConversationRef  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_join(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(address)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeConversationRef_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func leave(conversation: ConversationRef)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_leave(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * What a link shows, read by the account's server so the site never sees this device.
+     */
+open func linkPreview(accountId: AccountId, url: String)async throws  -> LinkPreview?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_link_preview(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(url)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeLinkPreview.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * A square avatar, `size_px` on a side (ask for 2x or 3x the point size).
+     */
+open func loadAvatar(accountId: AccountId, url: String, sizePx: UInt32)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_load_avatar(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(url),FfiConverterUInt32.lower(sizePx)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Unsent text for a conversation or one of its threads.
+     */
+open func loadDraft(conversation: ConversationRef, threadRoot: String?)async  -> String?  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_load_draft(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterOptionString.lower(threadRoot)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionString.lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * The whole file behind a message, decrypted.
+     */
+open func loadMedia(accountId: AccountId, source: String)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_load_media(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(source)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * A photo scaled to fit. Encrypted photos can't be scaled by the server, so they come whole.
+     */
+open func loadThumbnail(accountId: AccountId, source: String, widthPx: UInt32, heightPx: UInt32)async throws  -> Data  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_load_thumbnail(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(source),FfiConverterUInt32.lower(widthPx),FfiConverterUInt32.lower(heightPx)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterData.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Marks every unread conversation read in these accounts (every account when empty), only
+     * chats or rooms when `kind` says so, leaving Archived as it is. One that fails doesn't stop
+     * the others.
+     */
+open func markAllRead(accounts: [AccountId], kind: Scope?)async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_mark_all_read(
+                        self.uniffiCloneHandle(),FfiConverterSequenceTypeAccountId.lower(accounts),FfiConverterOptionTypeScope.lower(kind)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Marks a conversation read (and clears a manual unread flag).
+     */
+open func markRead(conversation: ConversationRef)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_mark_read(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Joined and invited members, sorted by name.
+     */
+open func members(conversation: ConversationRef)async throws  -> [Member]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_members(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeMember.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Messages in a conversation that mention me, newest first, at most `limit`.
+     */
+open func mentions(conversation: ConversationRef, limit: UInt32)async throws  -> [MentionHit]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_mentions(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterUInt32.lower(limit)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeMentionHit.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Someone's profile, by their address typed in full.
+     */
+open func profile(accountId: AccountId, userId: String)async throws  -> Person  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_profile(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(userId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePerson_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Registers (or refreshes) this device's pushes with every signed-in account, and with
+     * accounts signed in later. Safe to call on every launch: servers replace a pusher with
+     * the same key and app ID. One account failing doesn't stop the others; the first failure
+     * is returned.
+     */
+open func registerPush(registration: PushRegistration)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_register_push(
+                        self.uniffiCloneHandle(),FfiConverterTypePushRegistration_lower(registration)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func removeAvatar(accountId: AccountId)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_remove_avatar(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Keeps unsent text; empty text clears the draft.
+     */
+open func saveDraft(conversation: ConversationRef, threadRoot: String?, text: String)async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_save_draft(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterOptionString.lower(threadRoot),FfiConverterString.lower(text)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Saves the file behind a message under its own name in the account's files folder, for
+     * Quick Look, sharing and dragging out. Returns its path.
+     */
+open func saveMedia(accountId: AccountId, source: String, filename: String)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_save_media(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(source),FfiConverterString.lower(filename)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Starts a message search: words, filters, or both, in the accounts or the conversation
+     * `scope` names. Ask for batches with `next_batch`. Filters without words only work in one
+     * conversation, where its history can be walked.
+     */
+open func searchMessages(query: String, scope: SearchScope, filters: SearchFilters)async throws  -> MessageSearch  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_search_messages(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(query),FfiConverterTypeSearchScope_lower(scope),FfiConverterTypeSearchFilters_lower(filters)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_u64,
+            completeFunc: ffi_xenia_core_rust_future_complete_u64,
+            freeFunc: ffi_xenia_core_rust_future_free_u64,
+            liftFunc: FfiConverterTypeMessageSearch_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * People in the server's directory.
+     */
+open func searchPeople(accountId: AccountId, query: String)async throws  -> [Person]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_search_people(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(query)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypePerson.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Sends a message without opening the conversation (a reply from a notification).
+     */
+open func sendMessage(conversation: ConversationRef, message: ComposedMessage)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_send_message(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterTypeComposedMessage_lower(message)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Archives a conversation or brings it back. It stays archived as messages arrive.
+     */
+open func setArchived(conversation: ConversationRef, archived: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_archived(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterBool.lower(archived)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Uploads a new profile photo (JPEG or PNG bytes) and uses it.
+     */
+open func setAvatar(accountId: AccountId, data: Data, mimetype: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_avatar(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterData.lower(data),FfiConverterString.lower(mimetype)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Turns end-to-end encryption on or off for one conversation, where the network lets
+     * people choose (`AccountCapabilities::encryption_toggle`).
+     */
+open func setConversationEncryption(conversation: ConversationRef, enabled: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_conversation_encryption(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterBool.lower(enabled)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func setConversationName(conversation: ConversationRef, name: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_conversation_name(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterString.lower(name)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func setConversationTopic(conversation: ConversationRef, topic: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_conversation_topic(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterString.lower(topic)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func setDisplayName(accountId: AccountId, name: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_display_name(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(name)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Trusts or distrusts one of someone's devices, after comparing its fingerprint.
+     */
+open func setIdentityTrust(accountId: AccountId, owner: String, deviceId: String, trust: IdentityTrust)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_identity_trust(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(owner),FfiConverterString.lower(deviceId),FfiConverterTypeIdentityTrust_lower(trust)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Flags a conversation unread (or clears the flag, which marks it read).
+     */
+open func setMarkedUnread(conversation: ConversationRef, unread: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_marked_unread(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterBool.lower(unread)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func setNotificationMode(conversation: ConversationRef, mode: NotificationMode)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_notification_mode(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterTypeNotificationMode_lower(mode)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Pins a conversation above the list, or unpins it.
+     */
+open func setPinned(conversation: ConversationRef, pinned: Bool)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_pinned(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterBool.lower(pinned)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Opens the existing chat with someone, or starts one (encrypted where the network can).
+     */
+open func startDirectChat(accountId: AccountId, userId: String)async throws  -> ConversationRef  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_start_direct_chat(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(userId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeConversationRef_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * How much space every account's caches take on this device.
+     */
+open func storageUsage()async  -> StorageUsage  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_storage_usage(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeStorageUsage_lift,
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Opens a conversation, a thread or a moment in its past. The first screenful loads right
+     * away; updates arrive on `listener` until the controller is dropped.
+     */
+open func timeline(conversation: ConversationRef, focus: TimelineFocus, listener: TimelineListener)async throws  -> TimelineController  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_timeline(
+                        self.uniffiCloneHandle(),FfiConverterTypeConversationRef_lower(conversation),FfiConverterTypeTimelineFocus_lower(focus),FfiConverterTypeTimelineListener_lower(listener)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_u64,
+            completeFunc: ffi_xenia_core_rust_future_complete_u64,
+            freeFunc: ffi_xenia_core_rust_future_free_u64,
+            liftFunc: FfiConverterTypeTimelineController_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+open func unblock(accountId: AccountId, userId: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_unblock(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(userId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Stops pushes to this device from every account (notifications turned off).
+     */
+open func unregisterPush(pushKey: String, appId: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_unregister_push(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(pushKey),FfiConverterString.lower(appId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Adds a category at the end. Its ID is made here.
+     */
+open func addCategory(name: String, color: UInt32, symbol: String)async throws  -> Category  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_add_category(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(name),FfiConverterUInt32.lower(color),FfiConverterString.lower(symbol)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCategory_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * The lists as last sent to `on_list_changed`, for a window opening now.
+     */
+open func listState() -> ListState  {
+    return try!  FfiConverterTypeListState_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messenger_list_state(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * How the lists are organized, and the categories.
+     */
+open func organizeSettings() -> OrganizeSettings  {
+    return try!  FfiConverterTypeOrganizeSettings_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messenger_organize_settings(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Removes a category; its accounts are in none after.
+     */
+open func removeCategory(categoryId: String)async throws  -> OrganizeSettings  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_remove_category(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(categoryId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOrganizeSettings_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Puts the categories in this order. Ones left out keep their places after the ones named.
+     */
+open func reorderCategories(categoryIds: [String])async throws  -> OrganizeSettings  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_reorder_categories(
+                        self.uniffiCloneHandle(),FfiConverterSequenceString.lower(categoryIds)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOrganizeSettings_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Puts an account in a category, or in none.
+     */
+open func setAccountCategory(accountId: AccountId, categoryId: String?)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_account_category(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterOptionString.lower(categoryId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Changes what the lists show (the filter, chats or rooms, the search text), working them
+     * out again in the core. Returns once the new lists have gone to `on_list_changed`.
+     */
+open func setListQuery(query: ListQuery)async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_list_query(
+                        self.uniffiCloneHandle(),FfiConverterTypeListQuery_lower(query)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * What's on screen and how this device notifies, for deciding notifications.
+     */
+open func setNotificationContext(context: NotificationContext)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messenger_set_notification_context(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeNotificationContext_lower(context),uniffiCallStatus
+    )
+}
+}
+    
+open func setOrganizeMode(mode: OrganizeMode)async throws  -> OrganizeSettings  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_organize_mode(
+                        self.uniffiCloneHandle(),FfiConverterTypeOrganizeMode_lower(mode)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOrganizeSettings_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Replaces the settings whole, as they came from another device (iCloud). Categories and
+     * mode only: which category each account is in stays this device's.
+     */
+open func setOrganizeSettings(settings: OrganizeSettings)async throws  -> OrganizeSettings  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_set_organize_settings(
+                        self.uniffiCloneHandle(),FfiConverterTypeOrganizeSettings_lower(settings)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOrganizeSettings_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
+     * privately where the network can (Matrix), so only my own devices know.
+     */
+open func setSendReadReceipts(enabled: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messenger_set_send_read_receipts(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(enabled),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Whether conversations show people joining, leaving and changing their names. Takes
+     * effect in conversations opened after the change.
+     */
+open func setShowMembershipChanges(show: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messenger_set_show_membership_changes(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(show),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Work and Personal, offered while the person has no category yet; empty after.
+     */
+open func suggestedCategories() -> [SuggestedCategory]  {
+    return try!  FfiConverterSequenceTypeSuggestedCategory.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messenger_suggested_categories(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Renames, recolors or changes the symbol of a category.
+     */
+open func updateCategory(category: Category)async throws  -> OrganizeSettings  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_update_category(
+                        self.uniffiCloneHandle(),FfiConverterTypeCategory_lower(category)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOrganizeSettings_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMessenger: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = Messenger
+
+    public static func lift(_ handle: UInt64) throws -> Messenger {
+        return Messenger(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: Messenger) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Messenger {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: Messenger, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMessenger_lift(_ handle: UInt64) throws -> Messenger {
+    return try FfiConverterTypeMessenger.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMessenger_lower(_ value: Messenger) -> UInt64 {
+    return FfiConverterTypeMessenger.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Everything the core reports to the app. Calls come from the core's threads, in order for each
+ * kind; the app hops to its UI thread itself and, for lists, only assigns what arrives. Return
+ * quickly and don't call back into the Messenger from inside a call: queue the work instead.
+ */
+public protocol MessengerListener: AnyObject, Sendable {
+    
+    /**
+     * Every account, in order, whenever anything about one changes (its session, connection,
+     * name, photo, category). Identical lists aren't sent twice.
+     */
+    func onAccountsChanged(accounts: [AccountInfo]) 
+    
+    /**
+     * Every list, worked out for the current `ListQuery`. Sent when anything in one changes,
+     * coalesced to one call per burst. Lists whose `fingerprint` didn't change needn't be
+     * assigned again.
+     */
+    func onListChanged(state: ListState) 
+    
+    /**
+     * A message that deserves a notification on this device.
+     */
+    func onIncomingMessage(message: IncomingMessage) 
+    
+    /**
+     * Matrix: an account's chat backup or this device's verification changed.
+     */
+    func onEncryptionChanged(accountId: AccountId, status: EncryptionStatus) 
+    
+    /**
+     * Matrix: another device (or person) asks to verify with this one. Pick it up with the
+     * account's `MatrixAccount::incoming_verification`.
+     */
+    func onVerificationRequest(accountId: AccountId, peer: VerificationPeer) 
+    
+}
+/**
+ * Everything the core reports to the app. Calls come from the core's threads, in order for each
+ * kind; the app hops to its UI thread itself and, for lists, only assigns what arrives. Return
+ * quickly and don't call back into the Messenger from inside a call: queue the work instead.
+ */
+open class MessengerListenerImpl: MessengerListener, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_xenia_core_fn_clone_messengerlistener(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_xenia_core_fn_free_messengerlistener(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * Every account, in order, whenever anything about one changes (its session, connection,
+     * name, photo, category). Identical lists aren't sent twice.
+     */
+open func onAccountsChanged(accounts: [AccountInfo])  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messengerlistener_on_accounts_changed(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeAccountInfo.lower(accounts),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Every list, worked out for the current `ListQuery`. Sent when anything in one changes,
+     * coalesced to one call per burst. Lists whose `fingerprint` didn't change needn't be
+     * assigned again.
+     */
+open func onListChanged(state: ListState)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messengerlistener_on_list_changed(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeListState_lower(state),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * A message that deserves a notification on this device.
+     */
+open func onIncomingMessage(message: IncomingMessage)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messengerlistener_on_incoming_message(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeIncomingMessage_lower(message),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Matrix: an account's chat backup or this device's verification changed.
+     */
+open func onEncryptionChanged(accountId: AccountId, status: EncryptionStatus)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messengerlistener_on_encryption_changed(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeAccountId_lower(accountId),
+        FfiConverterTypeEncryptionStatus_lower(status),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Matrix: another device (or person) asks to verify with this one. Pick it up with the
+     * account's `MatrixAccount::incoming_verification`.
+     */
+open func onVerificationRequest(accountId: AccountId, peer: VerificationPeer)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_messengerlistener_on_verification_request(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeAccountId_lower(accountId),
+        FfiConverterTypeVerificationPeer_lower(peer),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceMessengerListener {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceMessengerListener = UniffiVTableCallbackInterfaceMessengerListener(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeMessengerListener.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface MessengerListener: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeMessengerListener.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface MessengerListener: handle missing in uniffiClone")
+            }
+        },
+        onAccountsChanged: { (
+            uniffiHandle: UInt64,
+            accounts: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let accounts = accounts
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeMessengerListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onAccountsChanged(
+                     accounts: try FfiConverterSequenceTypeAccountInfo.lift(accounts)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onListChanged: { (
+            uniffiHandle: UInt64,
+            state: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let state = state
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeMessengerListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onListChanged(
+                     state: try FfiConverterTypeListState_lift(state)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onIncomingMessage: { (
+            uniffiHandle: UInt64,
+            message: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let message = message
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeMessengerListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onIncomingMessage(
+                     message: try FfiConverterTypeIncomingMessage_lift(message)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onEncryptionChanged: { (
+            uniffiHandle: UInt64,
+            accountId: RustBuffer,
+            status: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let accountId = accountId
+            nonisolated(unsafe) let status = status
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeMessengerListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onEncryptionChanged(
+                     accountId: try FfiConverterTypeAccountId_lift(accountId),
+                     status: try FfiConverterTypeEncryptionStatus_lift(status)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onVerificationRequest: { (
+            uniffiHandle: UInt64,
+            accountId: RustBuffer,
+            peer: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let accountId = accountId
+            nonisolated(unsafe) let peer = peer
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeMessengerListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onVerificationRequest(
+                     accountId: try FfiConverterTypeAccountId_lift(accountId),
+                     peer: try FfiConverterTypeVerificationPeer_lift(peer)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceMessengerListener> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceMessengerListener>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitMessengerListener() {
+    uniffi_xenia_core_fn_init_callback_vtable_messengerlistener(UniffiCallbackInterfaceMessengerListener.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMessengerListener: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<MessengerListener>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = MessengerListener
+
+    public static func lift(_ handle: UInt64) throws -> MessengerListener {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return MessengerListenerImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: MessengerListener) -> UInt64 {
+         if let rustImpl = value as? MessengerListenerImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MessengerListener {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: MessengerListener, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMessengerListener_lift(_ handle: UInt64) throws -> MessengerListener {
+    return try FfiConverterTypeMessengerListener.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMessengerListener_lower(_ value: MessengerListener) -> UInt64 {
+    return FfiConverterTypeMessengerListener.lower(value)
 }
 
 
@@ -1508,10 +3864,16 @@ public func FfiConverterTypePendingShare_lift(_ handle: UInt64) throws -> Pendin
 
 
 /**
- * Opens the signed-in session in the notification extension, without syncing, and describes
- * pushed events. One per extension process; reuse it across pushes.
+ * Opens one account's session in a notification extension, without syncing, and describes its
+ * pushed events. One per account per extension process; keep them by `account().id` and reuse
+ * them across pushes.
  */
 public protocol PushDecoderProtocol: AnyObject, Sendable {
+    
+    /**
+     * The account this decoder opened.
+     */
+    func account()  -> AccountLabel
     
     /**
      * The notification for a pushed event, decrypted, or `None` when there's nothing to show (my
@@ -1551,8 +3913,9 @@ public protocol PushDecoderProtocol: AnyObject, Sendable {
     
 }
 /**
- * Opens the signed-in session in the notification extension, without syncing, and describes
- * pushed events. One per extension process; reuse it across pushes.
+ * Opens one account's session in a notification extension, without syncing, and describes its
+ * pushed events. One per account per extension process; keep them by `account().id` and reuse
+ * them across pushes.
  */
 open class PushDecoder: PushDecoderProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -1606,6 +3969,18 @@ open class PushDecoder: PushDecoderProtocol, @unchecked Sendable {
 
     
 
+    
+    /**
+     * The account this decoder opened.
+     */
+open func account() -> AccountLabel  {
+    return try!  FfiConverterTypeAccountLabel_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_pushdecoder_account(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
     
     /**
      * The notification for a pushed event, decrypted, or `None` when there's nothing to show (my
@@ -2084,30 +4459,36 @@ public func FfiConverterTypeSecretStore_lift(_ handle: UInt64) throws -> SecretS
 
 
 /**
- * The signed-in session, opened by the share extension without syncing. One per extension
+ * Every signed-in account, opened by the share extension without syncing. One per extension
  * process.
  */
 public protocol ShareSessionProtocol: AnyObject, Sendable {
     
     /**
-     * Every conversation something can be shared to, newest activity first, from what the stores
-     * already know (the extension doesn't sync).
+     * The accounts the sheet lists conversations from, in the app's order: labels for the
+     * targets when there's more than one.
+     */
+    func accounts()  -> [AccountLabel]
+    
+    /**
+     * Every conversation something can be shared to, in every account, newest activity first,
+     * from what the stores already know (the extension doesn't sync).
      */
     func conversations() async  -> [ShareTarget]
     
     /**
-     * A square avatar, `size_px` on a side.
+     * A square avatar, `size_px` on a side, from one account's server.
      */
-    func loadAvatar(mxcUrl: String, sizePx: UInt32) async throws  -> Data
+    func loadAvatar(accountId: AccountId, mxcUrl: String, sizePx: UInt32) async throws  -> Data
     
     /**
      * Gets a share ready to send to a conversation: the comment typed above it, then the items.
      */
-    func prepare(roomId: String, items: [SharedItem], comment: String) throws  -> PendingShare
+    func prepare(conversation: ConversationRef, items: [SharedItem], comment: String) throws  -> PendingShare
     
 }
 /**
- * The signed-in session, opened by the share extension without syncing. One per extension
+ * Every signed-in account, opened by the share extension without syncing. One per extension
  * process.
  */
 open class ShareSession: ShareSessionProtocol, @unchecked Sendable {
@@ -2164,8 +4545,21 @@ open class ShareSession: ShareSessionProtocol, @unchecked Sendable {
 
     
     /**
-     * Every conversation something can be shared to, newest activity first, from what the stores
-     * already know (the extension doesn't sync).
+     * The accounts the sheet lists conversations from, in the app's order: labels for the
+     * targets when there's more than one.
+     */
+open func accounts() -> [AccountLabel]  {
+    return try!  FfiConverterSequenceTypeAccountLabel.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_sharesession_accounts(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Every conversation something can be shared to, in every account, newest activity first,
+     * from what the stores already know (the extension doesn't sync).
      */
 open func conversations()async  -> [ShareTarget]  {
     return
@@ -2185,14 +4579,14 @@ open func conversations()async  -> [ShareTarget]  {
 }
     
     /**
-     * A square avatar, `size_px` on a side.
+     * A square avatar, `size_px` on a side, from one account's server.
      */
-open func loadAvatar(mxcUrl: String, sizePx: UInt32)async throws  -> Data  {
+open func loadAvatar(accountId: AccountId, mxcUrl: String, sizePx: UInt32)async throws  -> Data  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_sharesession_load_avatar(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(mxcUrl),FfiConverterUInt32.lower(sizePx)
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(mxcUrl),FfiConverterUInt32.lower(sizePx)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -2206,12 +4600,12 @@ open func loadAvatar(mxcUrl: String, sizePx: UInt32)async throws  -> Data  {
     /**
      * Gets a share ready to send to a conversation: the comment typed above it, then the items.
      */
-open func prepare(roomId: String, items: [SharedItem], comment: String)throws  -> PendingShare  {
+open func prepare(conversation: ConversationRef, items: [SharedItem], comment: String)throws  -> PendingShare  {
     return try  FfiConverterTypePendingShare_lift(try rustCallWithError(FfiConverterTypeXeniaError_lift) {
         uniffiCallStatus in
     uniffi_xenia_core_fn_method_sharesession_prepare(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(roomId),
+        FfiConverterTypeConversationRef_lower(conversation),
         FfiConverterSequenceTypeSharedItem.lower(items),
         FfiConverterString.lower(comment),uniffiCallStatus
     )
@@ -2599,7 +4993,20 @@ public func FfiConverterTypeThreadListListener_lift(_ handle: UInt64) throws -> 
 
 
 
+/**
+ * One open conversation, a thread of one, or a moment in its past, from
+ * `Messenger::timeline`. Rows arrive on the `TimelineListener` it was opened with until it's
+ * dropped. Calls that name a message take its row's ID.
+ *
+ * What a network can't do (polls and reports are Matrix's, for one) fails with
+ * `XeniaError::Unsupported`; the account's `AccountCapabilities` say beforehand.
+ */
 public protocol TimelineControllerProtocol: AnyObject, Sendable {
+    
+    /**
+     * The conversation this is.
+     */
+    func conversation()  -> ConversationRef
     
     /**
      * Starts a poll. `max_selections` above one lets people choose several answers.
@@ -2633,10 +5040,10 @@ public protocol TimelineControllerProtocol: AnyObject, Sendable {
     func expandNotes(groupId: String) 
     
     /**
-     * Sends a copy of a message to another conversation: its text or file as it is, without
-     * its reply, thread or mentions, so nobody is notified twice.
+     * Sends a copy of a message to another conversation of the same account: its text or file
+     * as it is, without its reply, thread or mentions, so nobody is notified twice.
      */
-    func forward(rowId: String, toRoomId: String) async throws 
+    func forward(rowId: String, to: ConversationRef) async throws 
     
     /**
      * Loads newer messages (after jumping to a message in the past).
@@ -2650,18 +5057,17 @@ public protocol TimelineControllerProtocol: AnyObject, Sendable {
     
     /**
      * Marks everything shown as read (publicly or privately, per the setting). Cheap to call
-     * often: nothing is sent unless a newer message arrived since the last call, and the SDK
-     * drops receipts the server already has.
+     * often: nothing is sent unless a newer message arrived since the last call.
      */
     func markRead() async 
     
     /**
-     * A matrix.to link to a message, for sharing it with people in the conversation.
+     * A link to a message, for sharing it with people in the conversation.
      */
     func permalink(rowId: String) async throws  -> String
     
     /**
-     * Who has read a message, with when, and who in the room hasn't yet.
+     * Who has read a message, with when, and who in the conversation hasn't yet.
      */
     func readReceipts(rowId: String) async throws  -> ReadReceipts
     
@@ -2685,10 +5091,13 @@ public protocol TimelineControllerProtocol: AnyObject, Sendable {
      */
     func sendAttachment(attachment: Attachment, replyTo: String?) async throws 
     
+    /**
+     * Pins a message to the top of the conversation, for everyone in it.
+     */
     func setPinned(rowId: String, pinned: Bool) async throws 
     
     /**
-     * "Typing" goes on keystrokes (the SDK throttles resends); "stopped" goes once.
+     * "Typing" goes on keystrokes (resends are throttled); "stopped" goes once.
      */
     func setTyping(typing: Bool) async 
     
@@ -2700,6 +5109,14 @@ public protocol TimelineControllerProtocol: AnyObject, Sendable {
     func vote(rowId: String, answerIds: [String]) async throws 
     
 }
+/**
+ * One open conversation, a thread of one, or a moment in its past, from
+ * `Messenger::timeline`. Rows arrive on the `TimelineListener` it was opened with until it's
+ * dropped. Calls that name a message take its row's ID.
+ *
+ * What a network can't do (polls and reports are Matrix's, for one) fails with
+ * `XeniaError::Unsupported`; the account's `AccountCapabilities` say beforehand.
+ */
 open class TimelineController: TimelineControllerProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
 
@@ -2752,6 +5169,18 @@ open class TimelineController: TimelineControllerProtocol, @unchecked Sendable {
 
     
 
+    
+    /**
+     * The conversation this is.
+     */
+open func conversation() -> ConversationRef  {
+    return try!  FfiConverterTypeConversationRef_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_method_timelinecontroller_conversation(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
     
     /**
      * Starts a poll. `max_selections` above one lets people choose several answers.
@@ -2856,15 +5285,15 @@ open func expandNotes(groupId: String)  {try! rustCall() {
 }
     
     /**
-     * Sends a copy of a message to another conversation: its text or file as it is, without
-     * its reply, thread or mentions, so nobody is notified twice.
+     * Sends a copy of a message to another conversation of the same account: its text or file
+     * as it is, without its reply, thread or mentions, so nobody is notified twice.
      */
-open func forward(rowId: String, toRoomId: String)async throws   {
+open func forward(rowId: String, to: ConversationRef)async throws   {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_forward(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId),FfiConverterString.lower(toRoomId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId),FfiConverterTypeConversationRef_lower(to)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2917,8 +5346,7 @@ open func loadOlder()async   {
     
     /**
      * Marks everything shown as read (publicly or privately, per the setting). Cheap to call
-     * often: nothing is sent unless a newer message arrived since the last call, and the SDK
-     * drops receipts the server already has.
+     * often: nothing is sent unless a newer message arrived since the last call.
      */
 open func markRead()async   {
     return
@@ -2938,7 +5366,7 @@ open func markRead()async   {
 }
     
     /**
-     * A matrix.to link to a message, for sharing it with people in the conversation.
+     * A link to a message, for sharing it with people in the conversation.
      */
 open func permalink(rowId: String)async throws  -> String  {
     return
@@ -2957,7 +5385,7 @@ open func permalink(rowId: String)async throws  -> String  {
 }
     
     /**
-     * Who has read a message, with when, and who in the room hasn't yet.
+     * Who has read a message, with when, and who in the conversation hasn't yet.
      */
 open func readReceipts(rowId: String)async throws  -> ReadReceipts  {
     return
@@ -3051,6 +5479,9 @@ open func sendAttachment(attachment: Attachment, replyTo: String?)async throws  
         )
 }
     
+    /**
+     * Pins a message to the top of the conversation, for everyone in it.
+     */
 open func setPinned(rowId: String, pinned: Bool)async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -3068,7 +5499,7 @@ open func setPinned(rowId: String, pinned: Bool)async throws   {
 }
     
     /**
-     * "Typing" goes on keystrokes (the SDK throttles resends); "stopped" goes once.
+     * "Typing" goes on keystrokes (resends are throttled); "stopped" goes once.
      */
 open func setTyping(typing: Bool)async   {
     return
@@ -3833,1944 +6264,32 @@ public func FfiConverterTypeVerificationListener_lift(_ handle: UInt64) throws -
 
 
 
-
-
-public protocol XeniaClientProtocol: AnyObject, Sendable {
-    
-    func addNotificationKeyword(keyword: String) async throws 
-    
-    func block(userId: String) async throws 
-    
-    /**
-     * People I've blocked (ignored): their messages and invitations don't reach me.
-     */
-    func blockedPeople() async throws  -> [Person]
-    
-    /**
-     * The IDs of people I've blocked, from what this device already knows (no request).
-     */
-    func blockedUserIds() async  -> [String]
-    
-    /**
-     * Removes downloaded photos and files. Messages, keys and settings stay.
-     */
-    func clearMediaCache() async throws 
-    
-    /**
-     * Words that notify like a mention, from the account's push rules (shared by every device).
-     */
-    func notificationKeywords() async throws  -> [String]
-    
-    func removeAvatar() async throws 
-    
-    func removeNotificationKeyword(keyword: String) async throws 
-    
-    /**
-     * Uploads a new profile photo (JPEG or PNG bytes) and uses it.
-     */
-    func setAvatar(data: Data, mimetype: String) async throws 
-    
-    /**
-     * Downloaded media in the SDK's media store, plus files saved for Quick Look and sharing.
-     */
-    func storageUsage() async  -> StorageUsage
-    
-    func unblock(userId: String) async throws 
-    
-    func acceptInvite(roomId: String) async throws 
-    
-    /**
-     * The signed-in account, if any.
-     */
-    func account()  -> Account?
-    
-    /**
-     * What a list's Archived row says: how many are archived, and how many of those are unread.
-     */
-    func archiveSummary(rooms: [RoomSummary], scope: Scope?)  -> ArchiveSummary
-    
-    /**
-     * Checks what a typed server address offers, for the sign-in screen.
-     */
-    func checkServer(address: String) async throws  -> ServerInfo
-    
-    /**
-     * Conversations in a list the app already holds that want attention, in one scope or
-     * everywhere (the same rule as `unread_total`).
-     */
-    func countUnread(rooms: [RoomSummary], scope: Scope?)  -> UInt32
-    
-    /**
-     * Creates an encrypted group with a name and people. Returns the room ID.
-     */
-    func createGroup(name: String, userIds: [String]) async throws  -> String
-    
-    func declineInvite(roomId: String) async throws 
-    
-    /**
-     * The server the sign-in screen starts with.
-     */
-    func defaultServer()  -> String
-    
-    /**
-     * Chats and rooms in one list (the unified view), with the same rules as `filter_rooms`.
-     */
-    func filterAllRooms(rooms: [RoomSummary], filter: ListFilter, query: String)  -> [RoomSummary]
-    
-    /**
-     * Filters a list the app already holds (the same rules as `rooms`).
-     */
-    func filterRooms(rooms: [RoomSummary], scope: Scope, filter: ListFilter, query: String)  -> [RoomSummary]
-    
-    func invite(roomId: String, userIds: [String]) async throws 
-    
-    /**
-     * Joins "#room:server" or "!id:server". Returns the room ID.
-     */
-    func join(address: String) async throws  -> String
-    
-    func leave(roomId: String) async throws 
-    
-    /**
-     * Unsent text for a conversation or thread.
-     */
-    func loadDraft(roomId: String, threadRoot: String?) async  -> String?
-    
-    /**
-     * Marks every unread conversation in a list (or everywhere) read, leaving Archived as it is.
-     */
-    func markAllRead(scope: Scope?) async throws 
-    
-    /**
-     * Marks a conversation read (and clears a manual unread flag).
-     */
-    func markRead(roomId: String) async throws 
-    
-    /**
-     * Joined and invited members, sorted by name.
-     */
-    func members(roomId: String) async throws  -> [Member]
-    
-    /**
-     * The app went to the background (iOS suspends it; sync stops cleanly first). Holds for a
-     * session restored or signed in later, until `resume`.
-     */
-    func pause() async 
-    
-    /**
-     * A person's profile, for a Matrix ID typed in full.
-     */
-    func profile(userId: String) async throws  -> Person
-    
-    /**
-     * Public rooms on my server, matching `query`.
-     */
-    func publicRooms(query: String) async throws  -> [DirectoryRoom]
-    
-    /**
-     * Comes back signed in if a session was saved. Reports `SignedIn` or `SignedOut`.
-     */
-    func restore() async 
-    
-    /**
-     * The app came back: sync picks up where it left off, and anything shared from another app
-     * meanwhile that the share extension handed over is sent.
-     */
-    func resume() async 
-    
-    /**
-     * The conversations one list shows, from the latest snapshot.
-     */
-    func rooms(scope: Scope, filter: ListFilter, query: String)  -> [RoomSummary]
-    
-    /**
-     * Keeps unsent text; empty text clears the draft.
-     */
-    func saveDraft(roomId: String, threadRoot: String?, text: String) async 
-    
-    /**
-     * People in the server's user directory.
-     */
-    func searchPeople(query: String) async throws  -> [Person]
-    
-    /**
-     * Archives a conversation or brings it back. It's a room tag, so every device agrees.
-     */
-    func setArchived(roomId: String, archived: Bool) async throws 
-    
-    func setDisplayName(name: String) async throws 
-    
-    func setFavourite(roomId: String, favourite: Bool) async throws 
-    
-    /**
-     * Moves a pin: saves its place among the others, so every device shows the same order.
-     */
-    func setFavouriteOrder(roomId: String, order: Double) async throws 
-    
-    /**
-     * Flags a conversation unread (or clears the flag).
-     */
-    func setMarkedUnread(roomId: String, unread: Bool) async throws 
-    
-    /**
-     * What's on screen and how this device notifies, for deciding notifications.
-     */
-    func setNotificationContext(context: NotificationContext) 
-    
-    func setNotificationMode(roomId: String, mode: NotificationMode) async throws 
-    
-    func setRoomName(roomId: String, name: String) async throws 
-    
-    func setRoomTopic(roomId: String, topic: String) async throws 
-    
-    /**
-     * Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
-     * with a private receipt only my own devices see.
-     */
-    func setSendReadReceipts(enabled: Bool) 
-    
-    /**
-     * Whether conversations show people joining, leaving and changing their names. Takes
-     * effect in conversations opened after the change.
-     */
-    func setShowMembershipChanges(show: Bool) 
-    
-    /**
-     * Signs in with a username (or full Matrix ID) and password.
-     */
-    func signIn(server: String, username: String, password: String) async throws  -> Account
-    
-    /**
-     * Signs out: tells the server, then forgets the session and its stores on this device.
-     */
-    func signOut() async 
-    
-    /**
-     * Opens the existing chat with someone, or starts an encrypted one. Returns the room ID.
-     */
-    func startDirectChat(userId: String) async throws  -> String
-    
-    /**
-     * Conversations in a scope that want attention, for badges.
-     */
-    func unreadTotal(scope: Scope)  -> UInt32
-    
-    /**
-     * Turns on chat backup. Returns the new recovery key, which the person must keep.
-     */
-    func enableBackup() async throws  -> String
-    
-    /**
-     * Where backup and verification stand right now.
-     */
-    func encryptionStatus() async throws  -> EncryptionStatus
-    
-    /**
-     * Unlocks backup on this device with the recovery key (spaces and case don't matter).
-     */
-    func recover(recoveryKey: String) async throws 
-    
-    /**
-     * Replaces the recovery key (the old one stops working). Returns the new key.
-     */
-    func resetRecoveryKey() async throws  -> String
-    
-    /**
-     * Joins a room from a link, asking the link's servers when mine doesn't know it. Returns
-     * the room ID.
-     */
-    func joinLink(address: String, via: [String]) async throws  -> String
-    
-    /**
-     * The joined room a link's address names (an ID, or an alias any joined room carries), or
-     * `None` when I'm not in it.
-     */
-    func joinedRoom(address: String) async throws  -> String?
-    
-    /**
-     * What a link shows, read by the homeserver so the site never sees this device. `None`
-     * when the page has nothing to show.
-     */
-    func linkPreview(url: String) async throws  -> LinkPreview?
-    
-    /**
-     * A square avatar thumbnail, `size_px` on a side (ask for 2x or 3x the point size).
-     */
-    func loadAvatar(mxcUrl: String, sizePx: UInt32) async throws  -> Data
-    
-    /**
-     * The whole file behind a message, decrypted.
-     */
-    func loadMedia(source: String) async throws  -> Data
-    
-    /**
-     * A photo scaled to fit `width_px` by `height_px`. Encrypted photos can't be thumbnailed by
-     * the server, so they come at full size.
-     */
-    func loadThumbnail(source: String, widthPx: UInt32, heightPx: UInt32) async throws  -> Data
-    
-    /**
-     * Saves the file behind a message under its own name in the cache, for Quick Look, sharing
-     * and dragging out. Returns its path.
-     */
-    func saveMedia(source: String, filename: String) async throws  -> String
-    
-    /**
-     * Messages in a conversation that mention me, newest first, at most `limit`. Fails only
-     * when the server can't be asked and this device has nothing to show.
-     */
-    func mentions(roomId: String, limit: UInt32) async throws  -> [MentionHit]
-    
-    /**
-     * Registers (or refreshes) this device's pusher. Safe to call on every launch: the server
-     * replaces a pusher with the same key and app ID.
-     */
-    func registerPusher(registration: PushRegistration) async throws 
-    
-    /**
-     * Stops pushes to this device (notifications turned off, or signing out).
-     */
-    func unregisterPusher(pushKey: String, appId: String) async throws 
-    
-    /**
-     * Starts a message search: words, filters, or both. Ask for batches with `next_batch`.
-     * Filters without words only work in one conversation, where the history can be walked.
-     */
-    func searchMessages(query: String, scope: SearchScope, filters: SearchFilters) async throws  -> MessageSearch
-    
-    /**
-     * Follows a room's threads. The first page loads right away.
-     */
-    func threadList(roomId: String, listener: ThreadListListener) async throws  -> ThreadList
-    
-    /**
-     * Sends a message without opening the conversation (a reply from a notification).
-     */
-    func sendMessage(roomId: String, message: ComposedMessage) async throws 
-    
-    /**
-     * Opens a conversation, a thread or a moment in the past. The first screenful loads right
-     * away; updates arrive on `listener` until the controller is dropped.
-     */
-    func timeline(roomId: String, focus: TimelineFocus, listener: TimelineListener) async throws  -> TimelineController
-    
-    /**
-     * Checks the account password with the server, changing nothing (it asks to sign out no
-     * devices, which needs the password). For keeping the password where other devices sign in
-     * with it. A server that doesn't ask for it there can't check it, and it passes.
-     */
-    func checkPassword(password: String) async throws 
-    
-    /**
-     * Picks up a request someone sent (from `on_verification_request`).
-     */
-    func incomingVerification(userId: String, flowId: String, listener: VerificationListener) async throws  -> Verification
-    
-    /**
-     * Whether I've verified someone.
-     */
-    func personTrust(userId: String) async  -> PersonTrust
-    
-    func renameSession(deviceId: String, name: String) async throws 
-    
-    /**
-     * Starts encryption over when no other device or recovery key can verify this one: new keys
-     * that make this device the verified one, and a new recovery key (returned, to show once).
-     * Other devices need verifying again, and messages only the old backup held stay unreadable.
-     */
-    func resetEncryptionIdentity(password: String) async throws  -> String
-    
-    /**
-     * The account's signed-in devices, this one first, then most recently used.
-     */
-    func sessions() async throws  -> [Session]
-    
-    /**
-     * Signs other devices out. Servers ask for the account password first:
-     * `PasswordRequired` means call again with it.
-     */
-    func signOutSessions(deviceIds: [String], password: String?) async throws 
-    
-    /**
-     * Asks someone else to compare emoji, through our chat.
-     */
-    func verifyPerson(userId: String, listener: VerificationListener) async throws  -> Verification
-    
-    /**
-     * Asks one of my other devices to verify with this one.
-     */
-    func verifySession(deviceId: String, listener: VerificationListener) async throws  -> Verification
-    
-    /**
-     * Asks my other devices to verify this one. Any of them can answer.
-     */
-    func verifyThisDevice(listener: VerificationListener) async throws  -> Verification
-    
-}
-open class XeniaClient: XeniaClientProtocol, @unchecked Sendable {
-    fileprivate let handle: UInt64
-
-    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    public struct NoHandle {
-        public init() {}
-    }
-
-    // TODO: We'd like this to be `private` but for Swifty reasons,
-    // we can't implement `FfiConverter` without making this `required` and we can't
-    // make it `required` without making it `public`.
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    required public init(unsafeFromHandle handle: UInt64) {
-        self.handle = handle
-    }
-
-    // This constructor can be used to instantiate a fake object.
-    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
-    //
-    // - Warning:
-    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    public init(noHandle: NoHandle) {
-        self.handle = 0
-    }
-
-#if swift(>=5.8)
-    @_documentation(visibility: private)
-#endif
-    public func uniffiCloneHandle() -> UInt64 {
-        return try! rustCall { uniffi_xenia_core_fn_clone_xeniaclient(self.handle, $0) }
-    }
-public convenience init(config: ClientConfig, secrets: SecretStore, listener: ClientListener) {
-    let handle =
-        try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_constructor_xeniaclient_new(
-        FfiConverterTypeClientConfig_lower(config),
-        FfiConverterTypeSecretStore_lower(secrets),
-        FfiConverterTypeClientListener_lower(listener),uniffiCallStatus
-    )
-}
-    self.init(unsafeFromHandle: handle)
-}
-
-    deinit {
-        if handle == 0 {
-            // Mock objects have handle=0 don't try to free them
-            return
-        }
-
-        try! rustCall { uniffi_xenia_core_fn_free_xeniaclient(handle, $0) }
-    }
-
-    
-
-    
-open func addNotificationKeyword(keyword: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_add_notification_keyword(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(keyword)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func block(userId: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_block(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * People I've blocked (ignored): their messages and invitations don't reach me.
-     */
-open func blockedPeople()async throws  -> [Person]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_blocked_people(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypePerson.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * The IDs of people I've blocked, from what this device already knows (no request).
-     */
-open func blockedUserIds()async  -> [String]  {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_blocked_user_ids(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceString.lift,
-            errorHandler: nil
-            
-        )
-}
-    
-    /**
-     * Removes downloaded photos and files. Messages, keys and settings stay.
-     */
-open func clearMediaCache()async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_clear_media_cache(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Words that notify like a mention, from the account's push rules (shared by every device).
-     */
-open func notificationKeywords()async throws  -> [String]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_notification_keywords(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func removeAvatar()async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_remove_avatar(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func removeNotificationKeyword(keyword: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_remove_notification_keyword(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(keyword)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Uploads a new profile photo (JPEG or PNG bytes) and uses it.
-     */
-open func setAvatar(data: Data, mimetype: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_set_avatar(
-                        self.uniffiCloneHandle(),FfiConverterData.lower(data),FfiConverterString.lower(mimetype)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Downloaded media in the SDK's media store, plus files saved for Quick Look and sharing.
-     */
-open func storageUsage()async  -> StorageUsage  {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_storage_usage(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeStorageUsage_lift,
-            errorHandler: nil
-            
-        )
-}
-    
-open func unblock(userId: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_unblock(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func acceptInvite(roomId: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_accept_invite(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * The signed-in account, if any.
-     */
-open func account() -> Account?  {
-    return try!  FfiConverterOptionTypeAccount.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_account(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * What a list's Archived row says: how many are archived, and how many of those are unread.
-     */
-open func archiveSummary(rooms: [RoomSummary], scope: Scope?) -> ArchiveSummary  {
-    return try!  FfiConverterTypeArchiveSummary_lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_archive_summary(
-            self.uniffiCloneHandle(),
-        FfiConverterSequenceTypeRoomSummary.lower(rooms),
-        FfiConverterOptionTypeScope.lower(scope),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Checks what a typed server address offers, for the sign-in screen.
-     */
-open func checkServer(address: String)async throws  -> ServerInfo  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_check_server(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(address)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeServerInfo_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Conversations in a list the app already holds that want attention, in one scope or
-     * everywhere (the same rule as `unread_total`).
-     */
-open func countUnread(rooms: [RoomSummary], scope: Scope?) -> UInt32  {
-    return try!  FfiConverterUInt32.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_count_unread(
-            self.uniffiCloneHandle(),
-        FfiConverterSequenceTypeRoomSummary.lower(rooms),
-        FfiConverterOptionTypeScope.lower(scope),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Creates an encrypted group with a name and people. Returns the room ID.
-     */
-open func createGroup(name: String, userIds: [String])async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_create_group(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(name),FfiConverterSequenceString.lower(userIds)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func declineInvite(roomId: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_decline_invite(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * The server the sign-in screen starts with.
-     */
-open func defaultServer() -> String  {
-    return try!  FfiConverterString.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_default_server(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Chats and rooms in one list (the unified view), with the same rules as `filter_rooms`.
-     */
-open func filterAllRooms(rooms: [RoomSummary], filter: ListFilter, query: String) -> [RoomSummary]  {
-    return try!  FfiConverterSequenceTypeRoomSummary.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_filter_all_rooms(
-            self.uniffiCloneHandle(),
-        FfiConverterSequenceTypeRoomSummary.lower(rooms),
-        FfiConverterTypeListFilter_lower(filter),
-        FfiConverterString.lower(query),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Filters a list the app already holds (the same rules as `rooms`).
-     */
-open func filterRooms(rooms: [RoomSummary], scope: Scope, filter: ListFilter, query: String) -> [RoomSummary]  {
-    return try!  FfiConverterSequenceTypeRoomSummary.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_filter_rooms(
-            self.uniffiCloneHandle(),
-        FfiConverterSequenceTypeRoomSummary.lower(rooms),
-        FfiConverterTypeScope_lower(scope),
-        FfiConverterTypeListFilter_lower(filter),
-        FfiConverterString.lower(query),uniffiCallStatus
-    )
-})
-}
-    
-open func invite(roomId: String, userIds: [String])async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_invite(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterSequenceString.lower(userIds)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Joins "#room:server" or "!id:server". Returns the room ID.
-     */
-open func join(address: String)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_join(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(address)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func leave(roomId: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_leave(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Unsent text for a conversation or thread.
-     */
-open func loadDraft(roomId: String, threadRoot: String?)async  -> String?  {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_load_draft(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterOptionString.lower(threadRoot)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionString.lift,
-            errorHandler: nil
-            
-        )
-}
-    
-    /**
-     * Marks every unread conversation in a list (or everywhere) read, leaving Archived as it is.
-     */
-open func markAllRead(scope: Scope?)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_mark_all_read(
-                        self.uniffiCloneHandle(),FfiConverterOptionTypeScope.lower(scope)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Marks a conversation read (and clears a manual unread flag).
-     */
-open func markRead(roomId: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_mark_read(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Joined and invited members, sorted by name.
-     */
-open func members(roomId: String)async throws  -> [Member]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_members(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeMember.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * The app went to the background (iOS suspends it; sync stops cleanly first). Holds for a
-     * session restored or signed in later, until `resume`.
-     */
-open func pause()async   {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_pause(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: nil
-            
-        )
-}
-    
-    /**
-     * A person's profile, for a Matrix ID typed in full.
-     */
-open func profile(userId: String)async throws  -> Person  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_profile(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypePerson_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Public rooms on my server, matching `query`.
-     */
-open func publicRooms(query: String)async throws  -> [DirectoryRoom]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_public_rooms(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(query)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeDirectoryRoom.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Comes back signed in if a session was saved. Reports `SignedIn` or `SignedOut`.
-     */
-open func restore()async   {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_restore(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: nil
-            
-        )
-}
-    
-    /**
-     * The app came back: sync picks up where it left off, and anything shared from another app
-     * meanwhile that the share extension handed over is sent.
-     */
-open func resume()async   {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_resume(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: nil
-            
-        )
-}
-    
-    /**
-     * The conversations one list shows, from the latest snapshot.
-     */
-open func rooms(scope: Scope, filter: ListFilter, query: String) -> [RoomSummary]  {
-    return try!  FfiConverterSequenceTypeRoomSummary.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_rooms(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeScope_lower(scope),
-        FfiConverterTypeListFilter_lower(filter),
-        FfiConverterString.lower(query),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Keeps unsent text; empty text clears the draft.
-     */
-open func saveDraft(roomId: String, threadRoot: String?, text: String)async   {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_save_draft(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterOptionString.lower(threadRoot),FfiConverterString.lower(text)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: nil
-            
-        )
-}
-    
-    /**
-     * People in the server's user directory.
-     */
-open func searchPeople(query: String)async throws  -> [Person]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_search_people(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(query)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypePerson.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Archives a conversation or brings it back. It's a room tag, so every device agrees.
-     */
-open func setArchived(roomId: String, archived: Bool)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_set_archived(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterBool.lower(archived)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func setDisplayName(name: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_set_display_name(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(name)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func setFavourite(roomId: String, favourite: Bool)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_set_favourite(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterBool.lower(favourite)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Moves a pin: saves its place among the others, so every device shows the same order.
-     */
-open func setFavouriteOrder(roomId: String, order: Double)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_set_favourite_order(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterDouble.lower(order)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Flags a conversation unread (or clears the flag).
-     */
-open func setMarkedUnread(roomId: String, unread: Bool)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_set_marked_unread(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterBool.lower(unread)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * What's on screen and how this device notifies, for deciding notifications.
-     */
-open func setNotificationContext(context: NotificationContext)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_set_notification_context(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeNotificationContext_lower(context),uniffiCallStatus
-    )
-}
-}
-    
-open func setNotificationMode(roomId: String, mode: NotificationMode)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_set_notification_mode(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterTypeNotificationMode_lower(mode)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func setRoomName(roomId: String, name: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_set_room_name(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterString.lower(name)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-open func setRoomTopic(roomId: String, topic: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_set_room_topic(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterString.lower(topic)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
-     * with a private receipt only my own devices see.
-     */
-open func setSendReadReceipts(enabled: Bool)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_set_send_read_receipts(
-            self.uniffiCloneHandle(),
-        FfiConverterBool.lower(enabled),uniffiCallStatus
-    )
-}
-}
-    
-    /**
-     * Whether conversations show people joining, leaving and changing their names. Takes
-     * effect in conversations opened after the change.
-     */
-open func setShowMembershipChanges(show: Bool)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_set_show_membership_changes(
-            self.uniffiCloneHandle(),
-        FfiConverterBool.lower(show),uniffiCallStatus
-    )
-}
-}
-    
-    /**
-     * Signs in with a username (or full Matrix ID) and password.
-     */
-open func signIn(server: String, username: String, password: String)async throws  -> Account  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_sign_in(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(server),FfiConverterString.lower(username),FfiConverterString.lower(password)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeAccount_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Signs out: tells the server, then forgets the session and its stores on this device.
-     */
-open func signOut()async   {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_sign_out(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: nil
-            
-        )
-}
-    
-    /**
-     * Opens the existing chat with someone, or starts an encrypted one. Returns the room ID.
-     */
-open func startDirectChat(userId: String)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_start_direct_chat(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Conversations in a scope that want attention, for badges.
-     */
-open func unreadTotal(scope: Scope) -> UInt32  {
-    return try!  FfiConverterUInt32.lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_xenia_core_fn_method_xeniaclient_unread_total(
-            self.uniffiCloneHandle(),
-        FfiConverterTypeScope_lower(scope),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Turns on chat backup. Returns the new recovery key, which the person must keep.
-     */
-open func enableBackup()async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_enable_backup(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Where backup and verification stand right now.
-     */
-open func encryptionStatus()async throws  -> EncryptionStatus  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_encryption_status(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeEncryptionStatus_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Unlocks backup on this device with the recovery key (spaces and case don't matter).
-     */
-open func recover(recoveryKey: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_recover(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(recoveryKey)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Replaces the recovery key (the old one stops working). Returns the new key.
-     */
-open func resetRecoveryKey()async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_reset_recovery_key(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Joins a room from a link, asking the link's servers when mine doesn't know it. Returns
-     * the room ID.
-     */
-open func joinLink(address: String, via: [String])async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_join_link(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(address),FfiConverterSequenceString.lower(via)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * The joined room a link's address names (an ID, or an alias any joined room carries), or
-     * `None` when I'm not in it.
-     */
-open func joinedRoom(address: String)async throws  -> String?  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_joined_room(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(address)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * What a link shows, read by the homeserver so the site never sees this device. `None`
-     * when the page has nothing to show.
-     */
-open func linkPreview(url: String)async throws  -> LinkPreview?  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_link_preview(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(url)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterOptionTypeLinkPreview.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * A square avatar thumbnail, `size_px` on a side (ask for 2x or 3x the point size).
-     */
-open func loadAvatar(mxcUrl: String, sizePx: UInt32)async throws  -> Data  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_load_avatar(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(mxcUrl),FfiConverterUInt32.lower(sizePx)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterData.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * The whole file behind a message, decrypted.
-     */
-open func loadMedia(source: String)async throws  -> Data  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_load_media(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(source)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterData.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * A photo scaled to fit `width_px` by `height_px`. Encrypted photos can't be thumbnailed by
-     * the server, so they come at full size.
-     */
-open func loadThumbnail(source: String, widthPx: UInt32, heightPx: UInt32)async throws  -> Data  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_load_thumbnail(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(source),FfiConverterUInt32.lower(widthPx),FfiConverterUInt32.lower(heightPx)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterData.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Saves the file behind a message under its own name in the cache, for Quick Look, sharing
-     * and dragging out. Returns its path.
-     */
-open func saveMedia(source: String, filename: String)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_save_media(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(source),FfiConverterString.lower(filename)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Messages in a conversation that mention me, newest first, at most `limit`. Fails only
-     * when the server can't be asked and this device has nothing to show.
-     */
-open func mentions(roomId: String, limit: UInt32)async throws  -> [MentionHit]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_mentions(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterUInt32.lower(limit)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeMentionHit.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Registers (or refreshes) this device's pusher. Safe to call on every launch: the server
-     * replaces a pusher with the same key and app ID.
-     */
-open func registerPusher(registration: PushRegistration)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_register_pusher(
-                        self.uniffiCloneHandle(),FfiConverterTypePushRegistration_lower(registration)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Stops pushes to this device (notifications turned off, or signing out).
-     */
-open func unregisterPusher(pushKey: String, appId: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_unregister_pusher(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(pushKey),FfiConverterString.lower(appId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Starts a message search: words, filters, or both. Ask for batches with `next_batch`.
-     * Filters without words only work in one conversation, where the history can be walked.
-     */
-open func searchMessages(query: String, scope: SearchScope, filters: SearchFilters)async throws  -> MessageSearch  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_search_messages(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(query),FfiConverterTypeSearchScope_lower(scope),FfiConverterTypeSearchFilters_lower(filters)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_u64,
-            completeFunc: ffi_xenia_core_rust_future_complete_u64,
-            freeFunc: ffi_xenia_core_rust_future_free_u64,
-            liftFunc: FfiConverterTypeMessageSearch_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Follows a room's threads. The first page loads right away.
-     */
-open func threadList(roomId: String, listener: ThreadListListener)async throws  -> ThreadList  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_thread_list(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterTypeThreadListListener_lower(listener)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_u64,
-            completeFunc: ffi_xenia_core_rust_future_complete_u64,
-            freeFunc: ffi_xenia_core_rust_future_free_u64,
-            liftFunc: FfiConverterTypeThreadList_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Sends a message without opening the conversation (a reply from a notification).
-     */
-open func sendMessage(roomId: String, message: ComposedMessage)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_send_message(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterTypeComposedMessage_lower(message)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Opens a conversation, a thread or a moment in the past. The first screenful loads right
-     * away; updates arrive on `listener` until the controller is dropped.
-     */
-open func timeline(roomId: String, focus: TimelineFocus, listener: TimelineListener)async throws  -> TimelineController  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_timeline(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterTypeTimelineFocus_lower(focus),FfiConverterTypeTimelineListener_lower(listener)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_u64,
-            completeFunc: ffi_xenia_core_rust_future_complete_u64,
-            freeFunc: ffi_xenia_core_rust_future_free_u64,
-            liftFunc: FfiConverterTypeTimelineController_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Checks the account password with the server, changing nothing (it asks to sign out no
-     * devices, which needs the password). For keeping the password where other devices sign in
-     * with it. A server that doesn't ask for it there can't check it, and it passes.
-     */
-open func checkPassword(password: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_check_password(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(password)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Picks up a request someone sent (from `on_verification_request`).
-     */
-open func incomingVerification(userId: String, flowId: String, listener: VerificationListener)async throws  -> Verification  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_incoming_verification(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(userId),FfiConverterString.lower(flowId),FfiConverterTypeVerificationListener_lower(listener)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_u64,
-            completeFunc: ffi_xenia_core_rust_future_complete_u64,
-            freeFunc: ffi_xenia_core_rust_future_free_u64,
-            liftFunc: FfiConverterTypeVerification_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Whether I've verified someone.
-     */
-open func personTrust(userId: String)async  -> PersonTrust  {
-    return
-        try!  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_person_trust(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypePersonTrust_lift,
-            errorHandler: nil
-            
-        )
-}
-    
-open func renameSession(deviceId: String, name: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_rename_session(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterString.lower(name)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Starts encryption over when no other device or recovery key can verify this one: new keys
-     * that make this device the verified one, and a new recovery key (returned, to show once).
-     * Other devices need verifying again, and messages only the old backup held stay unreadable.
-     */
-open func resetEncryptionIdentity(password: String)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_reset_encryption_identity(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(password)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * The account's signed-in devices, this one first, then most recently used.
-     */
-open func sessions()async throws  -> [Session]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_sessions(
-                        self.uniffiCloneHandle()
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
-            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
-            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeSession.lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Signs other devices out. Servers ask for the account password first:
-     * `PasswordRequired` means call again with it.
-     */
-open func signOutSessions(deviceIds: [String], password: String?)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_sign_out_sessions(
-                        self.uniffiCloneHandle(),FfiConverterSequenceString.lower(deviceIds),FfiConverterOptionString.lower(password)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_void,
-            completeFunc: ffi_xenia_core_rust_future_complete_void,
-            freeFunc: ffi_xenia_core_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Asks someone else to compare emoji, through our chat.
-     */
-open func verifyPerson(userId: String, listener: VerificationListener)async throws  -> Verification  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_verify_person(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(userId),FfiConverterTypeVerificationListener_lower(listener)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_u64,
-            completeFunc: ffi_xenia_core_rust_future_complete_u64,
-            freeFunc: ffi_xenia_core_rust_future_free_u64,
-            liftFunc: FfiConverterTypeVerification_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Asks one of my other devices to verify with this one.
-     */
-open func verifySession(deviceId: String, listener: VerificationListener)async throws  -> Verification  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_verify_session(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterTypeVerificationListener_lower(listener)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_u64,
-            completeFunc: ffi_xenia_core_rust_future_complete_u64,
-            freeFunc: ffi_xenia_core_rust_future_free_u64,
-            liftFunc: FfiConverterTypeVerification_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-    /**
-     * Asks my other devices to verify this one. Any of them can answer.
-     */
-open func verifyThisDevice(listener: VerificationListener)async throws  -> Verification  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_xenia_core_fn_method_xeniaclient_verify_this_device(
-                        self.uniffiCloneHandle(),FfiConverterTypeVerificationListener_lower(listener)
-                )
-            },
-            pollFunc: ffi_xenia_core_rust_future_poll_u64,
-            completeFunc: ffi_xenia_core_rust_future_complete_u64,
-            freeFunc: ffi_xenia_core_rust_future_free_u64,
-            liftFunc: FfiConverterTypeVerification_lift,
-            errorHandler: FfiConverterTypeXeniaError_lift
-        )
-}
-    
-
-    
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeXeniaClient: FfiConverter {
-    typealias FfiType = UInt64
-    typealias SwiftType = XeniaClient
-
-    public static func lift(_ handle: UInt64) throws -> XeniaClient {
-        return XeniaClient(unsafeFromHandle: handle)
-    }
-
-    public static func lower(_ value: XeniaClient) -> UInt64 {
-        return value.uniffiCloneHandle()
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> XeniaClient {
-        let handle: UInt64 = try readInt(&buf)
-        return try lift(handle)
-    }
-
-    public static func write(_ value: XeniaClient, into buf: inout [UInt8]) {
-        writeInt(&buf, lower(value))
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeXeniaClient_lift(_ handle: UInt64) throws -> XeniaClient {
-    return try FfiConverterTypeXeniaClient.lift(handle)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeXeniaClient_lower(_ value: XeniaClient) -> UInt64 {
-    return FfiConverterTypeXeniaClient.lower(value)
-}
-
-
-
-
 /**
- * The signed-in person.
+ * What the person chooses about an account: how it's named and drawn.
  */
-public struct Account: Equatable, Hashable {
-    public let userId: String
-    public let displayName: String?
+public struct AccountAppearance: Equatable, Hashable {
     /**
-     * An `mxc://` URL; load it with `XeniaClient::load_avatar`.
+     * Empty: the account goes by the person's name on the network, or its address.
      */
-    public let avatarUrl: String?
-    public let deviceId: String
+    public let name: String
+    public let color: UInt32
     /**
-     * The homeserver's address, like "https://matrix.example.org".
+     * The app's own symbol name; empty means the network's default.
      */
-    public let homeserver: String
+    public let symbol: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(userId: String, displayName: String?, 
+    public init(
         /**
-         * An `mxc://` URL; load it with `XeniaClient::load_avatar`.
-         */avatarUrl: String?, deviceId: String, 
+         * Empty: the account goes by the person's name on the network, or its address.
+         */name: String, color: UInt32, 
         /**
-         * The homeserver's address, like "https://matrix.example.org".
-         */homeserver: String) {
-        self.userId = userId
-        self.displayName = displayName
-        self.avatarUrl = avatarUrl
-        self.deviceId = deviceId
-        self.homeserver = homeserver
+         * The app's own symbol name; empty means the network's default.
+         */symbol: String) {
+        self.name = name
+        self.color = color
+        self.symbol = symbol
     }
 
     
@@ -5779,30 +6298,26 @@ public struct Account: Equatable, Hashable {
 }
 
 #if compiler(>=6)
-extension Account: Sendable {}
+extension AccountAppearance: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeAccount: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Account {
+public struct FfiConverterTypeAccountAppearance: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountAppearance {
         return
-            try Account(
-                userId: FfiConverterString.read(from: &buf), 
-                displayName: FfiConverterOptionString.read(from: &buf), 
-                avatarUrl: FfiConverterOptionString.read(from: &buf), 
-                deviceId: FfiConverterString.read(from: &buf), 
-                homeserver: FfiConverterString.read(from: &buf)
+            try AccountAppearance(
+                name: FfiConverterString.read(from: &buf), 
+                color: FfiConverterUInt32.read(from: &buf), 
+                symbol: FfiConverterString.read(from: &buf)
         )
     }
 
-    public static func write(_ value: Account, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.userId, into: &buf)
-        FfiConverterOptionString.write(value.displayName, into: &buf)
-        FfiConverterOptionString.write(value.avatarUrl, into: &buf)
-        FfiConverterString.write(value.deviceId, into: &buf)
-        FfiConverterString.write(value.homeserver, into: &buf)
+    public static func write(_ value: AccountAppearance, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt32.write(value.color, into: &buf)
+        FfiConverterString.write(value.symbol, into: &buf)
     }
 }
 
@@ -5810,15 +6325,619 @@ public struct FfiConverterTypeAccount: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeAccount_lift(_ buf: RustBuffer) throws -> Account {
-    return try FfiConverterTypeAccount.lift(buf)
+public func FfiConverterTypeAccountAppearance_lift(_ buf: RustBuffer) throws -> AccountAppearance {
+    return try FfiConverterTypeAccountAppearance.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-@Sendable public func FfiConverterTypeAccount_lower(_ value: Account) -> RustBuffer {
-    return FfiConverterTypeAccount.lower(value)
+@Sendable public func FfiConverterTypeAccountAppearance_lower(_ value: AccountAppearance) -> RustBuffer {
+    return FfiConverterTypeAccountAppearance.lower(value)
+}
+
+
+/**
+ * What an account's network can do, so the app shows only what works there.
+ *
+ * The shared actions (send, edit, delete, react, mark read, pin, archive...) are flags too,
+ * since networks differ even there: an XMPP server without message archive search can't
+ * search history, for one.
+ */
+public struct AccountCapabilities: Equatable, Hashable {
+    public let directChats: Bool
+    public let groups: Bool
+    /**
+     * Joining a group by its address.
+     */
+    public let joinByAddress: Bool
+    public let invites: Bool
+    /**
+     * Renaming a group and changing its topic.
+     */
+    public let groupSettings: Bool
+    public let pins: Bool
+    public let archive: Bool
+    public let markedUnread: Bool
+    /**
+     * Per-conversation notification modes (all, mentions only, mute).
+     */
+    public let notificationModes: Bool
+    public let drafts: Bool
+    public let replies: Bool
+    public let edits: Bool
+    public let deletes: Bool
+    public let reactions: Bool
+    public let attachments: Bool
+    public let forwarding: Bool
+    public let messagePins: Bool
+    public let reports: Bool
+    public let permalinks: Bool
+    public let readReceipts: Bool
+    /**
+     * Who read a message, person by person.
+     */
+    public let readReceiptDetails: Bool
+    public let typing: Bool
+    public let linkPreviews: Bool
+    public let mentionsList: Bool
+    public let messageSearch: Bool
+    /**
+     * Searching with filters but no words (walks the conversation's history).
+     */
+    public let filteredSearch: Bool
+    public let peopleSearch: Bool
+    public let blocking: Bool
+    public let displayName: Bool
+    public let profilePhoto: Bool
+    /**
+     * The end-to-end encryption this network uses, if any.
+     */
+    public let encryption: EncryptionProtocol?
+    /**
+     * Turning encryption on or off per conversation.
+     */
+    public let encryptionToggle: Bool
+    /**
+     * Listing and trusting the devices of the people in a conversation, by fingerprint.
+     */
+    public let deviceTrust: Bool
+    public let verification: Bool
+    public let keyBackup: Bool
+    /**
+     * The account's signed-in devices, renamed and signed out from here.
+     */
+    public let sessions: Bool
+    public let publicDirectory: Bool
+    public let threads: Bool
+    public let polls: Bool
+    public let notificationKeywords: Bool
+    /**
+     * matrix.to and matrix: links.
+     */
+    public let matrixLinks: Bool
+    public let push: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(directChats: Bool, groups: Bool, 
+        /**
+         * Joining a group by its address.
+         */joinByAddress: Bool, invites: Bool, 
+        /**
+         * Renaming a group and changing its topic.
+         */groupSettings: Bool, pins: Bool, archive: Bool, markedUnread: Bool, 
+        /**
+         * Per-conversation notification modes (all, mentions only, mute).
+         */notificationModes: Bool, drafts: Bool, replies: Bool, edits: Bool, deletes: Bool, reactions: Bool, attachments: Bool, forwarding: Bool, messagePins: Bool, reports: Bool, permalinks: Bool, readReceipts: Bool, 
+        /**
+         * Who read a message, person by person.
+         */readReceiptDetails: Bool, typing: Bool, linkPreviews: Bool, mentionsList: Bool, messageSearch: Bool, 
+        /**
+         * Searching with filters but no words (walks the conversation's history).
+         */filteredSearch: Bool, peopleSearch: Bool, blocking: Bool, displayName: Bool, profilePhoto: Bool, 
+        /**
+         * The end-to-end encryption this network uses, if any.
+         */encryption: EncryptionProtocol?, 
+        /**
+         * Turning encryption on or off per conversation.
+         */encryptionToggle: Bool, 
+        /**
+         * Listing and trusting the devices of the people in a conversation, by fingerprint.
+         */deviceTrust: Bool, verification: Bool, keyBackup: Bool, 
+        /**
+         * The account's signed-in devices, renamed and signed out from here.
+         */sessions: Bool, publicDirectory: Bool, threads: Bool, polls: Bool, notificationKeywords: Bool, 
+        /**
+         * matrix.to and matrix: links.
+         */matrixLinks: Bool, push: Bool) {
+        self.directChats = directChats
+        self.groups = groups
+        self.joinByAddress = joinByAddress
+        self.invites = invites
+        self.groupSettings = groupSettings
+        self.pins = pins
+        self.archive = archive
+        self.markedUnread = markedUnread
+        self.notificationModes = notificationModes
+        self.drafts = drafts
+        self.replies = replies
+        self.edits = edits
+        self.deletes = deletes
+        self.reactions = reactions
+        self.attachments = attachments
+        self.forwarding = forwarding
+        self.messagePins = messagePins
+        self.reports = reports
+        self.permalinks = permalinks
+        self.readReceipts = readReceipts
+        self.readReceiptDetails = readReceiptDetails
+        self.typing = typing
+        self.linkPreviews = linkPreviews
+        self.mentionsList = mentionsList
+        self.messageSearch = messageSearch
+        self.filteredSearch = filteredSearch
+        self.peopleSearch = peopleSearch
+        self.blocking = blocking
+        self.displayName = displayName
+        self.profilePhoto = profilePhoto
+        self.encryption = encryption
+        self.encryptionToggle = encryptionToggle
+        self.deviceTrust = deviceTrust
+        self.verification = verification
+        self.keyBackup = keyBackup
+        self.sessions = sessions
+        self.publicDirectory = publicDirectory
+        self.threads = threads
+        self.polls = polls
+        self.notificationKeywords = notificationKeywords
+        self.matrixLinks = matrixLinks
+        self.push = push
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AccountCapabilities: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAccountCapabilities: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountCapabilities {
+        return
+            try AccountCapabilities(
+                directChats: FfiConverterBool.read(from: &buf), 
+                groups: FfiConverterBool.read(from: &buf), 
+                joinByAddress: FfiConverterBool.read(from: &buf), 
+                invites: FfiConverterBool.read(from: &buf), 
+                groupSettings: FfiConverterBool.read(from: &buf), 
+                pins: FfiConverterBool.read(from: &buf), 
+                archive: FfiConverterBool.read(from: &buf), 
+                markedUnread: FfiConverterBool.read(from: &buf), 
+                notificationModes: FfiConverterBool.read(from: &buf), 
+                drafts: FfiConverterBool.read(from: &buf), 
+                replies: FfiConverterBool.read(from: &buf), 
+                edits: FfiConverterBool.read(from: &buf), 
+                deletes: FfiConverterBool.read(from: &buf), 
+                reactions: FfiConverterBool.read(from: &buf), 
+                attachments: FfiConverterBool.read(from: &buf), 
+                forwarding: FfiConverterBool.read(from: &buf), 
+                messagePins: FfiConverterBool.read(from: &buf), 
+                reports: FfiConverterBool.read(from: &buf), 
+                permalinks: FfiConverterBool.read(from: &buf), 
+                readReceipts: FfiConverterBool.read(from: &buf), 
+                readReceiptDetails: FfiConverterBool.read(from: &buf), 
+                typing: FfiConverterBool.read(from: &buf), 
+                linkPreviews: FfiConverterBool.read(from: &buf), 
+                mentionsList: FfiConverterBool.read(from: &buf), 
+                messageSearch: FfiConverterBool.read(from: &buf), 
+                filteredSearch: FfiConverterBool.read(from: &buf), 
+                peopleSearch: FfiConverterBool.read(from: &buf), 
+                blocking: FfiConverterBool.read(from: &buf), 
+                displayName: FfiConverterBool.read(from: &buf), 
+                profilePhoto: FfiConverterBool.read(from: &buf), 
+                encryption: FfiConverterOptionTypeEncryptionProtocol.read(from: &buf), 
+                encryptionToggle: FfiConverterBool.read(from: &buf), 
+                deviceTrust: FfiConverterBool.read(from: &buf), 
+                verification: FfiConverterBool.read(from: &buf), 
+                keyBackup: FfiConverterBool.read(from: &buf), 
+                sessions: FfiConverterBool.read(from: &buf), 
+                publicDirectory: FfiConverterBool.read(from: &buf), 
+                threads: FfiConverterBool.read(from: &buf), 
+                polls: FfiConverterBool.read(from: &buf), 
+                notificationKeywords: FfiConverterBool.read(from: &buf), 
+                matrixLinks: FfiConverterBool.read(from: &buf), 
+                push: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AccountCapabilities, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.directChats, into: &buf)
+        FfiConverterBool.write(value.groups, into: &buf)
+        FfiConverterBool.write(value.joinByAddress, into: &buf)
+        FfiConverterBool.write(value.invites, into: &buf)
+        FfiConverterBool.write(value.groupSettings, into: &buf)
+        FfiConverterBool.write(value.pins, into: &buf)
+        FfiConverterBool.write(value.archive, into: &buf)
+        FfiConverterBool.write(value.markedUnread, into: &buf)
+        FfiConverterBool.write(value.notificationModes, into: &buf)
+        FfiConverterBool.write(value.drafts, into: &buf)
+        FfiConverterBool.write(value.replies, into: &buf)
+        FfiConverterBool.write(value.edits, into: &buf)
+        FfiConverterBool.write(value.deletes, into: &buf)
+        FfiConverterBool.write(value.reactions, into: &buf)
+        FfiConverterBool.write(value.attachments, into: &buf)
+        FfiConverterBool.write(value.forwarding, into: &buf)
+        FfiConverterBool.write(value.messagePins, into: &buf)
+        FfiConverterBool.write(value.reports, into: &buf)
+        FfiConverterBool.write(value.permalinks, into: &buf)
+        FfiConverterBool.write(value.readReceipts, into: &buf)
+        FfiConverterBool.write(value.readReceiptDetails, into: &buf)
+        FfiConverterBool.write(value.typing, into: &buf)
+        FfiConverterBool.write(value.linkPreviews, into: &buf)
+        FfiConverterBool.write(value.mentionsList, into: &buf)
+        FfiConverterBool.write(value.messageSearch, into: &buf)
+        FfiConverterBool.write(value.filteredSearch, into: &buf)
+        FfiConverterBool.write(value.peopleSearch, into: &buf)
+        FfiConverterBool.write(value.blocking, into: &buf)
+        FfiConverterBool.write(value.displayName, into: &buf)
+        FfiConverterBool.write(value.profilePhoto, into: &buf)
+        FfiConverterOptionTypeEncryptionProtocol.write(value.encryption, into: &buf)
+        FfiConverterBool.write(value.encryptionToggle, into: &buf)
+        FfiConverterBool.write(value.deviceTrust, into: &buf)
+        FfiConverterBool.write(value.verification, into: &buf)
+        FfiConverterBool.write(value.keyBackup, into: &buf)
+        FfiConverterBool.write(value.sessions, into: &buf)
+        FfiConverterBool.write(value.publicDirectory, into: &buf)
+        FfiConverterBool.write(value.threads, into: &buf)
+        FfiConverterBool.write(value.polls, into: &buf)
+        FfiConverterBool.write(value.notificationKeywords, into: &buf)
+        FfiConverterBool.write(value.matrixLinks, into: &buf)
+        FfiConverterBool.write(value.push, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountCapabilities_lift(_ buf: RustBuffer) throws -> AccountCapabilities {
+    return try FfiConverterTypeAccountCapabilities.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAccountCapabilities_lower(_ value: AccountCapabilities) -> RustBuffer {
+    return FfiConverterTypeAccountCapabilities.lower(value)
+}
+
+
+/**
+ * An account, everything the app shows about it.
+ */
+public struct AccountInfo: Equatable, Hashable {
+    public let id: AccountId
+    public let network: Network
+    /**
+     * The name the person gave it; empty when they didn't (see `title`).
+     */
+    public let name: String
+    /**
+     * What to call it: `name`, else `display_name`, else `address`.
+     */
+    public let title: String
+    public let color: UInt32
+    public let symbol: String
+    /**
+     * The category it's in (see `OrganizeSettings`), if any.
+     */
+    public let categoryId: String?
+    /**
+     * "@luke:example.org", "luke@example.org", once known.
+     */
+    public let address: String?
+    /**
+     * The server, like "https://matrix.example.org" or "example.org".
+     */
+    public let server: String?
+    /**
+     * The person's own name on the network.
+     */
+    public let displayName: String?
+    /**
+     * Load with `Messenger::load_avatar` for this account.
+     */
+    public let avatarUrl: String?
+    /**
+     * Matrix: this device's ID in the account's sessions.
+     */
+    public let deviceId: String?
+    public let state: AccountState
+    public let connection: ConnectionState
+    public let capabilities: AccountCapabilities
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: AccountId, network: Network, 
+        /**
+         * The name the person gave it; empty when they didn't (see `title`).
+         */name: String, 
+        /**
+         * What to call it: `name`, else `display_name`, else `address`.
+         */title: String, color: UInt32, symbol: String, 
+        /**
+         * The category it's in (see `OrganizeSettings`), if any.
+         */categoryId: String?, 
+        /**
+         * "@luke:example.org", "luke@example.org", once known.
+         */address: String?, 
+        /**
+         * The server, like "https://matrix.example.org" or "example.org".
+         */server: String?, 
+        /**
+         * The person's own name on the network.
+         */displayName: String?, 
+        /**
+         * Load with `Messenger::load_avatar` for this account.
+         */avatarUrl: String?, 
+        /**
+         * Matrix: this device's ID in the account's sessions.
+         */deviceId: String?, state: AccountState, connection: ConnectionState, capabilities: AccountCapabilities) {
+        self.id = id
+        self.network = network
+        self.name = name
+        self.title = title
+        self.color = color
+        self.symbol = symbol
+        self.categoryId = categoryId
+        self.address = address
+        self.server = server
+        self.displayName = displayName
+        self.avatarUrl = avatarUrl
+        self.deviceId = deviceId
+        self.state = state
+        self.connection = connection
+        self.capabilities = capabilities
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AccountInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAccountInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountInfo {
+        return
+            try AccountInfo(
+                id: FfiConverterTypeAccountId.read(from: &buf), 
+                network: FfiConverterTypeNetwork.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                color: FfiConverterUInt32.read(from: &buf), 
+                symbol: FfiConverterString.read(from: &buf), 
+                categoryId: FfiConverterOptionString.read(from: &buf), 
+                address: FfiConverterOptionString.read(from: &buf), 
+                server: FfiConverterOptionString.read(from: &buf), 
+                displayName: FfiConverterOptionString.read(from: &buf), 
+                avatarUrl: FfiConverterOptionString.read(from: &buf), 
+                deviceId: FfiConverterOptionString.read(from: &buf), 
+                state: FfiConverterTypeAccountState.read(from: &buf), 
+                connection: FfiConverterTypeConnectionState.read(from: &buf), 
+                capabilities: FfiConverterTypeAccountCapabilities.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AccountInfo, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountId.write(value.id, into: &buf)
+        FfiConverterTypeNetwork.write(value.network, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterUInt32.write(value.color, into: &buf)
+        FfiConverterString.write(value.symbol, into: &buf)
+        FfiConverterOptionString.write(value.categoryId, into: &buf)
+        FfiConverterOptionString.write(value.address, into: &buf)
+        FfiConverterOptionString.write(value.server, into: &buf)
+        FfiConverterOptionString.write(value.displayName, into: &buf)
+        FfiConverterOptionString.write(value.avatarUrl, into: &buf)
+        FfiConverterOptionString.write(value.deviceId, into: &buf)
+        FfiConverterTypeAccountState.write(value.state, into: &buf)
+        FfiConverterTypeConnectionState.write(value.connection, into: &buf)
+        FfiConverterTypeAccountCapabilities.write(value.capabilities, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountInfo_lift(_ buf: RustBuffer) throws -> AccountInfo {
+    return try FfiConverterTypeAccountInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAccountInfo_lower(_ value: AccountInfo) -> RustBuffer {
+    return FfiConverterTypeAccountInfo.lower(value)
+}
+
+
+/**
+ * How an account looks wherever it's named: a tab, a badge on an avatar, a share target.
+ */
+public struct AccountLabel: Equatable, Hashable {
+    public let id: AccountId
+    public let network: Network
+    /**
+     * What to call it: the name the person gave it, else their name on the network, else the
+     * address. Empty only while an address isn't known yet.
+     */
+    public let title: String
+    /**
+     * Into the app's palette of `AVATAR_COLOR_COUNT` colors.
+     */
+    public let color: UInt32
+    /**
+     * The app's own symbol name; empty means the network's default.
+     */
+    public let symbol: String
+    /**
+     * "@luke:example.org", "luke@example.org", once known.
+     */
+    public let address: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: AccountId, network: Network, 
+        /**
+         * What to call it: the name the person gave it, else their name on the network, else the
+         * address. Empty only while an address isn't known yet.
+         */title: String, 
+        /**
+         * Into the app's palette of `AVATAR_COLOR_COUNT` colors.
+         */color: UInt32, 
+        /**
+         * The app's own symbol name; empty means the network's default.
+         */symbol: String, 
+        /**
+         * "@luke:example.org", "luke@example.org", once known.
+         */address: String?) {
+        self.id = id
+        self.network = network
+        self.title = title
+        self.color = color
+        self.symbol = symbol
+        self.address = address
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AccountLabel: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAccountLabel: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountLabel {
+        return
+            try AccountLabel(
+                id: FfiConverterTypeAccountId.read(from: &buf), 
+                network: FfiConverterTypeNetwork.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                color: FfiConverterUInt32.read(from: &buf), 
+                symbol: FfiConverterString.read(from: &buf), 
+                address: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AccountLabel, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountId.write(value.id, into: &buf)
+        FfiConverterTypeNetwork.write(value.network, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterUInt32.write(value.color, into: &buf)
+        FfiConverterString.write(value.symbol, into: &buf)
+        FfiConverterOptionString.write(value.address, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountLabel_lift(_ buf: RustBuffer) throws -> AccountLabel {
+    return try FfiConverterTypeAccountLabel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAccountLabel_lower(_ value: AccountLabel) -> RustBuffer {
+    return FfiConverterTypeAccountLabel.lower(value)
+}
+
+
+/**
+ * One account's list, for its page when organized by account.
+ */
+public struct AccountList: Equatable, Hashable {
+    public let accountId: AccountId
+    /**
+     * Its first full list has arrived: empty now really means no conversations.
+     */
+    public let isLoaded: Bool
+    public let list: ConversationList
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accountId: AccountId, 
+        /**
+         * Its first full list has arrived: empty now really means no conversations.
+         */isLoaded: Bool, list: ConversationList) {
+        self.accountId = accountId
+        self.isLoaded = isLoaded
+        self.list = list
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension AccountList: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAccountList: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountList {
+        return
+            try AccountList(
+                accountId: FfiConverterTypeAccountId.read(from: &buf), 
+                isLoaded: FfiConverterBool.read(from: &buf), 
+                list: FfiConverterTypeConversationList.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AccountList, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountId.write(value.accountId, into: &buf)
+        FfiConverterBool.write(value.isLoaded, into: &buf)
+        FfiConverterTypeConversationList.write(value.list, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountList_lift(_ buf: RustBuffer) throws -> AccountList {
+    return try FfiConverterTypeAccountList.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAccountList_lower(_ value: AccountList) -> RustBuffer {
+    return FfiConverterTypeAccountList.lower(value)
 }
 
 
@@ -5989,6 +7108,146 @@ public func FfiConverterTypeAttachment_lift(_ buf: RustBuffer) throws -> Attachm
 #endif
 @Sendable public func FfiConverterTypeAttachment_lower(_ value: Attachment) -> RustBuffer {
     return FfiConverterTypeAttachment.lower(value)
+}
+
+
+/**
+ * A group of accounts, like Work or Personal.
+ */
+public struct Category: Equatable, Hashable {
+    /**
+     * Made by the core when the category is added; never shown.
+     */
+    public let id: String
+    public let name: String
+    /**
+     * Into the app's palette of `AVATAR_COLOR_COUNT` colors.
+     */
+    public let color: UInt32
+    /**
+     * The app's own symbol name; empty means the app's default.
+     */
+    public let symbol: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Made by the core when the category is added; never shown.
+         */id: String, name: String, 
+        /**
+         * Into the app's palette of `AVATAR_COLOR_COUNT` colors.
+         */color: UInt32, 
+        /**
+         * The app's own symbol name; empty means the app's default.
+         */symbol: String) {
+        self.id = id
+        self.name = name
+        self.color = color
+        self.symbol = symbol
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension Category: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCategory: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Category {
+        return
+            try Category(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                color: FfiConverterUInt32.read(from: &buf), 
+                symbol: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: Category, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterUInt32.write(value.color, into: &buf)
+        FfiConverterString.write(value.symbol, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCategory_lift(_ buf: RustBuffer) throws -> Category {
+    return try FfiConverterTypeCategory.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCategory_lower(_ value: Category) -> RustBuffer {
+    return FfiConverterTypeCategory.lower(value)
+}
+
+
+/**
+ * One category's list: its accounts' conversations together.
+ */
+public struct CategoryList: Equatable, Hashable {
+    public let categoryId: String
+    public let list: ConversationList
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(categoryId: String, list: ConversationList) {
+        self.categoryId = categoryId
+        self.list = list
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CategoryList: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCategoryList: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CategoryList {
+        return
+            try CategoryList(
+                categoryId: FfiConverterString.read(from: &buf), 
+                list: FfiConverterTypeConversationList.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CategoryList, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.categoryId, into: &buf)
+        FfiConverterTypeConversationList.write(value.list, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCategoryList_lift(_ buf: RustBuffer) throws -> CategoryList {
+    return try FfiConverterTypeCategoryList.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCategoryList_lower(_ value: CategoryList) -> RustBuffer {
+    return FfiConverterTypeCategoryList.lower(value)
 }
 
 
@@ -6189,6 +7448,479 @@ public func FfiConverterTypeComposedMessage_lift(_ buf: RustBuffer) throws -> Co
 #endif
 @Sendable public func FfiConverterTypeComposedMessage_lower(_ value: ComposedMessage) -> RustBuffer {
     return FfiConverterTypeComposedMessage.lower(value)
+}
+
+
+/**
+ * One list, ready to draw top to bottom: pins, then rows.
+ */
+public struct ConversationList: Equatable, Hashable {
+    /**
+     * Equal fingerprints mean equal lists: a list whose fingerprint didn't change needn't be
+     * assigned again.
+     */
+    public let fingerprint: UInt64
+    /**
+     * Pinned conversations, above the list in their arranged order (at most `MAX_PINS`). Only
+     * in the plain list: filtering or finding lists every match as a row.
+     */
+    public let pins: [ConversationSummary]
+    /**
+     * Invitations first, then newest activity first, without the pins.
+     */
+    public let rows: [ConversationSummary]
+    /**
+     * The Archived screen: archived conversations of the chosen kind.
+     */
+    public let archived: [ConversationSummary]
+    public let archive: ArchiveSummary
+    /**
+     * The Archived row shows: the plain list, with something archived.
+     */
+    public let showsArchiveRow: Bool
+    public let unread: UnreadCounts
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Equal fingerprints mean equal lists: a list whose fingerprint didn't change needn't be
+         * assigned again.
+         */fingerprint: UInt64, 
+        /**
+         * Pinned conversations, above the list in their arranged order (at most `MAX_PINS`). Only
+         * in the plain list: filtering or finding lists every match as a row.
+         */pins: [ConversationSummary], 
+        /**
+         * Invitations first, then newest activity first, without the pins.
+         */rows: [ConversationSummary], 
+        /**
+         * The Archived screen: archived conversations of the chosen kind.
+         */archived: [ConversationSummary], archive: ArchiveSummary, 
+        /**
+         * The Archived row shows: the plain list, with something archived.
+         */showsArchiveRow: Bool, unread: UnreadCounts) {
+        self.fingerprint = fingerprint
+        self.pins = pins
+        self.rows = rows
+        self.archived = archived
+        self.archive = archive
+        self.showsArchiveRow = showsArchiveRow
+        self.unread = unread
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ConversationList: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeConversationList: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ConversationList {
+        return
+            try ConversationList(
+                fingerprint: FfiConverterUInt64.read(from: &buf), 
+                pins: FfiConverterSequenceTypeConversationSummary.read(from: &buf), 
+                rows: FfiConverterSequenceTypeConversationSummary.read(from: &buf), 
+                archived: FfiConverterSequenceTypeConversationSummary.read(from: &buf), 
+                archive: FfiConverterTypeArchiveSummary.read(from: &buf), 
+                showsArchiveRow: FfiConverterBool.read(from: &buf), 
+                unread: FfiConverterTypeUnreadCounts.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ConversationList, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.fingerprint, into: &buf)
+        FfiConverterSequenceTypeConversationSummary.write(value.pins, into: &buf)
+        FfiConverterSequenceTypeConversationSummary.write(value.rows, into: &buf)
+        FfiConverterSequenceTypeConversationSummary.write(value.archived, into: &buf)
+        FfiConverterTypeArchiveSummary.write(value.archive, into: &buf)
+        FfiConverterBool.write(value.showsArchiveRow, into: &buf)
+        FfiConverterTypeUnreadCounts.write(value.unread, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConversationList_lift(_ buf: RustBuffer) throws -> ConversationList {
+    return try FfiConverterTypeConversationList.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeConversationList_lower(_ value: ConversationList) -> RustBuffer {
+    return FfiConverterTypeConversationList.lower(value)
+}
+
+
+/**
+ * A conversation in one account: every action on a conversation takes one, and every record
+ * that names a conversation carries both halves.
+ *
+ * `id` is the network's own: a Matrix room ID, or an XMPP address (a contact's bare JID for a
+ * chat, a group's for a group chat).
+ */
+public struct ConversationRef: Equatable, Hashable {
+    public let accountId: AccountId
+    public let id: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accountId: AccountId, id: String) {
+        self.accountId = accountId
+        self.id = id
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ConversationRef: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeConversationRef: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ConversationRef {
+        return
+            try ConversationRef(
+                accountId: FfiConverterTypeAccountId.read(from: &buf), 
+                id: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ConversationRef, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountId.write(value.accountId, into: &buf)
+        FfiConverterString.write(value.id, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConversationRef_lift(_ buf: RustBuffer) throws -> ConversationRef {
+    return try FfiConverterTypeConversationRef.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeConversationRef_lower(_ value: ConversationRef) -> RustBuffer {
+    return FfiConverterTypeConversationRef.lower(value)
+}
+
+
+/**
+ * A conversation, as the lists show it.
+ */
+public struct ConversationSummary: Equatable, Hashable {
+    /**
+     * The account it belongs to: with `id`, the conversation's `ConversationRef`.
+     */
+    public let accountId: AccountId
+    /**
+     * The network's own ID for it (a Matrix room ID, an XMPP address).
+     */
+    public let id: String
+    /**
+     * Changes whenever anything in this record does, and never repeats in a process: two
+     * summaries with the same account, ID and version are the same.
+     */
+    public let version: UInt64
+    public let name: String
+    /**
+     * An `mxc://` URL: the room's photo, or for a DM the other person's.
+     */
+    public let avatarUrl: String?
+    /**
+     * Picks the avatar's color and initials when there's no photo: the other person's ID for a
+     * DM, the room's ID otherwise.
+     */
+    public let avatarSeed: String
+    /**
+     * For a DM, the other person's user ID.
+     */
+    public let dmUserId: String?
+    public let scope: Scope
+    public let isDirect: Bool
+    /**
+     * A direct chat with exactly one other person.
+     */
+    public let isDm: Bool
+    public let encryption: EncryptionState
+    /**
+     * Pinned above the list (a Matrix favourite).
+     */
+    public let isPinned: Bool
+    /**
+     * Where the person put this pin among the others, from 0 to 1 (Matrix: the favourite tag's
+     * `order`). Pins without one follow, by name.
+     */
+    public let pinOrder: Double?
+    public let isLowPriority: Bool
+    /**
+     * Put away in Archived, out of the main list and its badges, on every device.
+     */
+    public let isArchived: Bool
+    public let isInvite: Bool
+    public let isPublic: Bool
+    /**
+     * For invitations: who invited me.
+     */
+    public let inviterName: String?
+    public let topic: String?
+    /**
+     * The room's address, like "#design:example.org".
+     */
+    public let alias: String?
+    public let memberCount: UInt64
+    public let unreadCount: UInt64
+    public let mentionCount: UInt64
+    public let isMarkedUnread: Bool
+    public let isMuted: Bool
+    /**
+     * The room's own setting, or `AllMessages` when it has none (see `has_own_notification_mode`).
+     */
+    public let notificationMode: NotificationMode
+    /**
+     * The person chose a mode for this room. Without one, `effective_notification_mode` applies
+     * the app's defaults.
+     */
+    public let hasOwnNotificationMode: Bool
+    /**
+     * Wants attention (counts toward the tab badge and the Unread filter).
+     */
+    public let isUnread: Bool
+    public let unreadKind: UnreadKind
+    public let pinnedEventIds: [String]
+    public let preview: RoomPreview
+    /**
+     * When the latest activity happened, for sorting and the row's time. Zero when unknown.
+     */
+    public let timestampMs: Int64
+    /**
+     * Unsent text in the composer, shown as "Draft" in the list.
+     */
+    public let draft: String?
+    /**
+     * The latest message I sent is still sending, or failed.
+     */
+    public let lastSendState: SendState?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The account it belongs to: with `id`, the conversation's `ConversationRef`.
+         */accountId: AccountId, 
+        /**
+         * The network's own ID for it (a Matrix room ID, an XMPP address).
+         */id: String, 
+        /**
+         * Changes whenever anything in this record does, and never repeats in a process: two
+         * summaries with the same account, ID and version are the same.
+         */version: UInt64, name: String, 
+        /**
+         * An `mxc://` URL: the room's photo, or for a DM the other person's.
+         */avatarUrl: String?, 
+        /**
+         * Picks the avatar's color and initials when there's no photo: the other person's ID for a
+         * DM, the room's ID otherwise.
+         */avatarSeed: String, 
+        /**
+         * For a DM, the other person's user ID.
+         */dmUserId: String?, scope: Scope, isDirect: Bool, 
+        /**
+         * A direct chat with exactly one other person.
+         */isDm: Bool, encryption: EncryptionState, 
+        /**
+         * Pinned above the list (a Matrix favourite).
+         */isPinned: Bool, 
+        /**
+         * Where the person put this pin among the others, from 0 to 1 (Matrix: the favourite tag's
+         * `order`). Pins without one follow, by name.
+         */pinOrder: Double?, isLowPriority: Bool, 
+        /**
+         * Put away in Archived, out of the main list and its badges, on every device.
+         */isArchived: Bool, isInvite: Bool, isPublic: Bool, 
+        /**
+         * For invitations: who invited me.
+         */inviterName: String?, topic: String?, 
+        /**
+         * The room's address, like "#design:example.org".
+         */alias: String?, memberCount: UInt64, unreadCount: UInt64, mentionCount: UInt64, isMarkedUnread: Bool, isMuted: Bool, 
+        /**
+         * The room's own setting, or `AllMessages` when it has none (see `has_own_notification_mode`).
+         */notificationMode: NotificationMode, 
+        /**
+         * The person chose a mode for this room. Without one, `effective_notification_mode` applies
+         * the app's defaults.
+         */hasOwnNotificationMode: Bool, 
+        /**
+         * Wants attention (counts toward the tab badge and the Unread filter).
+         */isUnread: Bool, unreadKind: UnreadKind, pinnedEventIds: [String], preview: RoomPreview, 
+        /**
+         * When the latest activity happened, for sorting and the row's time. Zero when unknown.
+         */timestampMs: Int64, 
+        /**
+         * Unsent text in the composer, shown as "Draft" in the list.
+         */draft: String?, 
+        /**
+         * The latest message I sent is still sending, or failed.
+         */lastSendState: SendState?) {
+        self.accountId = accountId
+        self.id = id
+        self.version = version
+        self.name = name
+        self.avatarUrl = avatarUrl
+        self.avatarSeed = avatarSeed
+        self.dmUserId = dmUserId
+        self.scope = scope
+        self.isDirect = isDirect
+        self.isDm = isDm
+        self.encryption = encryption
+        self.isPinned = isPinned
+        self.pinOrder = pinOrder
+        self.isLowPriority = isLowPriority
+        self.isArchived = isArchived
+        self.isInvite = isInvite
+        self.isPublic = isPublic
+        self.inviterName = inviterName
+        self.topic = topic
+        self.alias = alias
+        self.memberCount = memberCount
+        self.unreadCount = unreadCount
+        self.mentionCount = mentionCount
+        self.isMarkedUnread = isMarkedUnread
+        self.isMuted = isMuted
+        self.notificationMode = notificationMode
+        self.hasOwnNotificationMode = hasOwnNotificationMode
+        self.isUnread = isUnread
+        self.unreadKind = unreadKind
+        self.pinnedEventIds = pinnedEventIds
+        self.preview = preview
+        self.timestampMs = timestampMs
+        self.draft = draft
+        self.lastSendState = lastSendState
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ConversationSummary: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeConversationSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ConversationSummary {
+        return
+            try ConversationSummary(
+                accountId: FfiConverterTypeAccountId.read(from: &buf), 
+                id: FfiConverterString.read(from: &buf), 
+                version: FfiConverterUInt64.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                avatarUrl: FfiConverterOptionString.read(from: &buf), 
+                avatarSeed: FfiConverterString.read(from: &buf), 
+                dmUserId: FfiConverterOptionString.read(from: &buf), 
+                scope: FfiConverterTypeScope.read(from: &buf), 
+                isDirect: FfiConverterBool.read(from: &buf), 
+                isDm: FfiConverterBool.read(from: &buf), 
+                encryption: FfiConverterTypeEncryptionState.read(from: &buf), 
+                isPinned: FfiConverterBool.read(from: &buf), 
+                pinOrder: FfiConverterOptionDouble.read(from: &buf), 
+                isLowPriority: FfiConverterBool.read(from: &buf), 
+                isArchived: FfiConverterBool.read(from: &buf), 
+                isInvite: FfiConverterBool.read(from: &buf), 
+                isPublic: FfiConverterBool.read(from: &buf), 
+                inviterName: FfiConverterOptionString.read(from: &buf), 
+                topic: FfiConverterOptionString.read(from: &buf), 
+                alias: FfiConverterOptionString.read(from: &buf), 
+                memberCount: FfiConverterUInt64.read(from: &buf), 
+                unreadCount: FfiConverterUInt64.read(from: &buf), 
+                mentionCount: FfiConverterUInt64.read(from: &buf), 
+                isMarkedUnread: FfiConverterBool.read(from: &buf), 
+                isMuted: FfiConverterBool.read(from: &buf), 
+                notificationMode: FfiConverterTypeNotificationMode.read(from: &buf), 
+                hasOwnNotificationMode: FfiConverterBool.read(from: &buf), 
+                isUnread: FfiConverterBool.read(from: &buf), 
+                unreadKind: FfiConverterTypeUnreadKind.read(from: &buf), 
+                pinnedEventIds: FfiConverterSequenceString.read(from: &buf), 
+                preview: FfiConverterTypeRoomPreview.read(from: &buf), 
+                timestampMs: FfiConverterInt64.read(from: &buf), 
+                draft: FfiConverterOptionString.read(from: &buf), 
+                lastSendState: FfiConverterOptionTypeSendState.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ConversationSummary, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountId.write(value.accountId, into: &buf)
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterUInt64.write(value.version, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.avatarUrl, into: &buf)
+        FfiConverterString.write(value.avatarSeed, into: &buf)
+        FfiConverterOptionString.write(value.dmUserId, into: &buf)
+        FfiConverterTypeScope.write(value.scope, into: &buf)
+        FfiConverterBool.write(value.isDirect, into: &buf)
+        FfiConverterBool.write(value.isDm, into: &buf)
+        FfiConverterTypeEncryptionState.write(value.encryption, into: &buf)
+        FfiConverterBool.write(value.isPinned, into: &buf)
+        FfiConverterOptionDouble.write(value.pinOrder, into: &buf)
+        FfiConverterBool.write(value.isLowPriority, into: &buf)
+        FfiConverterBool.write(value.isArchived, into: &buf)
+        FfiConverterBool.write(value.isInvite, into: &buf)
+        FfiConverterBool.write(value.isPublic, into: &buf)
+        FfiConverterOptionString.write(value.inviterName, into: &buf)
+        FfiConverterOptionString.write(value.topic, into: &buf)
+        FfiConverterOptionString.write(value.alias, into: &buf)
+        FfiConverterUInt64.write(value.memberCount, into: &buf)
+        FfiConverterUInt64.write(value.unreadCount, into: &buf)
+        FfiConverterUInt64.write(value.mentionCount, into: &buf)
+        FfiConverterBool.write(value.isMarkedUnread, into: &buf)
+        FfiConverterBool.write(value.isMuted, into: &buf)
+        FfiConverterTypeNotificationMode.write(value.notificationMode, into: &buf)
+        FfiConverterBool.write(value.hasOwnNotificationMode, into: &buf)
+        FfiConverterBool.write(value.isUnread, into: &buf)
+        FfiConverterTypeUnreadKind.write(value.unreadKind, into: &buf)
+        FfiConverterSequenceString.write(value.pinnedEventIds, into: &buf)
+        FfiConverterTypeRoomPreview.write(value.preview, into: &buf)
+        FfiConverterInt64.write(value.timestampMs, into: &buf)
+        FfiConverterOptionString.write(value.draft, into: &buf)
+        FfiConverterOptionTypeSendState.write(value.lastSendState, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeConversationSummary_lift(_ buf: RustBuffer) throws -> ConversationSummary {
+    return try FfiConverterTypeConversationSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeConversationSummary_lower(_ value: ConversationSummary) -> RustBuffer {
+    return FfiConverterTypeConversationSummary.lower(value)
 }
 
 
@@ -6405,6 +8137,87 @@ public func FfiConverterTypeEditableText_lift(_ buf: RustBuffer) throws -> Edita
 }
 
 
+/**
+ * A device or key of someone in an encrypted conversation, for checking who can read it.
+ */
+public struct EncryptionIdentity: Equatable, Hashable {
+    /**
+     * Whose it is: a Matrix user ID or an XMPP address.
+     */
+    public let owner: String
+    public let deviceId: String
+    /**
+     * Grouped for reading aloud, like "1A2B 3C4D ...".
+     */
+    public let fingerprint: String
+    public let trust: IdentityTrust
+    public let isMine: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Whose it is: a Matrix user ID or an XMPP address.
+         */owner: String, deviceId: String, 
+        /**
+         * Grouped for reading aloud, like "1A2B 3C4D ...".
+         */fingerprint: String, trust: IdentityTrust, isMine: Bool) {
+        self.owner = owner
+        self.deviceId = deviceId
+        self.fingerprint = fingerprint
+        self.trust = trust
+        self.isMine = isMine
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension EncryptionIdentity: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeEncryptionIdentity: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EncryptionIdentity {
+        return
+            try EncryptionIdentity(
+                owner: FfiConverterString.read(from: &buf), 
+                deviceId: FfiConverterString.read(from: &buf), 
+                fingerprint: FfiConverterString.read(from: &buf), 
+                trust: FfiConverterTypeIdentityTrust.read(from: &buf), 
+                isMine: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: EncryptionIdentity, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.owner, into: &buf)
+        FfiConverterString.write(value.deviceId, into: &buf)
+        FfiConverterString.write(value.fingerprint, into: &buf)
+        FfiConverterTypeIdentityTrust.write(value.trust, into: &buf)
+        FfiConverterBool.write(value.isMine, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeEncryptionIdentity_lift(_ buf: RustBuffer) throws -> EncryptionIdentity {
+    return try FfiConverterTypeEncryptionIdentity.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeEncryptionIdentity_lower(_ value: EncryptionIdentity) -> RustBuffer {
+    return FfiConverterTypeEncryptionIdentity.lower(value)
+}
+
+
 public struct EncryptionStatus: Equatable, Hashable {
     public let backup: BackupStatus
     /**
@@ -6469,6 +8282,10 @@ public func FfiConverterTypeEncryptionStatus_lift(_ buf: RustBuffer) throws -> E
  * A message the app should announce.
  */
 public struct IncomingMessage: Equatable, Hashable {
+    /**
+     * The account it arrived in: with `room_id`, the conversation to open.
+     */
+    public let accountId: AccountId
     public let roomId: String
     public let roomName: String
     public let isDirect: Bool
@@ -6505,7 +8322,10 @@ public struct IncomingMessage: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(roomId: String, roomName: String, isDirect: Bool, 
+    public init(
+        /**
+         * The account it arrived in: with `room_id`, the conversation to open.
+         */accountId: AccountId, roomId: String, roomName: String, isDirect: Bool, 
         /**
          * The sender's first name in groups; `None` in one-to-one chats, where the room's name is
          * the person.
@@ -6525,6 +8345,7 @@ public struct IncomingMessage: Equatable, Hashable {
         /**
          * The message, when known.
          */eventId: String?) {
+        self.accountId = accountId
         self.roomId = roomId
         self.roomName = roomName
         self.isDirect = isDirect
@@ -6557,6 +8378,7 @@ public struct FfiConverterTypeIncomingMessage: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IncomingMessage {
         return
             try IncomingMessage(
+                accountId: FfiConverterTypeAccountId.read(from: &buf), 
                 roomId: FfiConverterString.read(from: &buf), 
                 roomName: FfiConverterString.read(from: &buf), 
                 isDirect: FfiConverterBool.read(from: &buf), 
@@ -6575,6 +8397,7 @@ public struct FfiConverterTypeIncomingMessage: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: IncomingMessage, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountId.write(value.accountId, into: &buf)
         FfiConverterString.write(value.roomId, into: &buf)
         FfiConverterString.write(value.roomName, into: &buf)
         FfiConverterBool.write(value.isDirect, into: &buf)
@@ -6692,25 +8515,88 @@ public func FfiConverterTypeLinkPreview_lift(_ buf: RustBuffer) throws -> LinkPr
 
 
 /**
- * What the list showed: who was signed in and their conversations.
+ * What the lists show: the filter menu's choices and the search field's text.
  */
-public struct ListSnapshot: Equatable, Hashable {
-    public let account: Account?
-    public let rooms: [RoomSummary]
+public struct ListQuery: Equatable, Hashable {
+    public let filter: ListFilter
     /**
-     * The list's "verify this device" card was showing, so it's drawn in place from the start.
+     * Only chats, only rooms, or (`None`) both.
      */
-    public let needsVerification: Bool
+    public let kind: Scope?
+    /**
+     * Find-as-you-type text; blank shows everything.
+     */
+    public let text: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(account: Account?, rooms: [RoomSummary], 
+    public init(filter: ListFilter, 
         /**
-         * The list's "verify this device" card was showing, so it's drawn in place from the start.
-         */needsVerification: Bool) {
-        self.account = account
-        self.rooms = rooms
-        self.needsVerification = needsVerification
+         * Only chats, only rooms, or (`None`) both.
+         */kind: Scope?, 
+        /**
+         * Find-as-you-type text; blank shows everything.
+         */text: String) {
+        self.filter = filter
+        self.kind = kind
+        self.text = text
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ListQuery: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeListQuery: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ListQuery {
+        return
+            try ListQuery(
+                filter: FfiConverterTypeListFilter.read(from: &buf), 
+                kind: FfiConverterOptionTypeScope.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ListQuery, into buf: inout [UInt8]) {
+        FfiConverterTypeListFilter.write(value.filter, into: &buf)
+        FfiConverterOptionTypeScope.write(value.kind, into: &buf)
+        FfiConverterString.write(value.text, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeListQuery_lift(_ buf: RustBuffer) throws -> ListQuery {
+    return try FfiConverterTypeListQuery.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeListQuery_lower(_ value: ListQuery) -> RustBuffer {
+    return FfiConverterTypeListQuery.lower(value)
+}
+
+
+/**
+ * What the lists showed: every account and its conversations, in the accounts' order.
+ */
+public struct ListSnapshot: Equatable, Hashable {
+    public let accounts: [SnapshotAccount]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accounts: [SnapshotAccount]) {
+        self.accounts = accounts
     }
 
     
@@ -6729,16 +8615,12 @@ public struct FfiConverterTypeListSnapshot: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ListSnapshot {
         return
             try ListSnapshot(
-                account: FfiConverterOptionTypeAccount.read(from: &buf), 
-                rooms: FfiConverterSequenceTypeRoomSummary.read(from: &buf), 
-                needsVerification: FfiConverterBool.read(from: &buf)
+                accounts: FfiConverterSequenceTypeSnapshotAccount.read(from: &buf)
         )
     }
 
     public static func write(_ value: ListSnapshot, into buf: inout [UInt8]) {
-        FfiConverterOptionTypeAccount.write(value.account, into: &buf)
-        FfiConverterSequenceTypeRoomSummary.write(value.rooms, into: &buf)
-        FfiConverterBool.write(value.needsVerification, into: &buf)
+        FfiConverterSequenceTypeSnapshotAccount.write(value.accounts, into: &buf)
     }
 }
 
@@ -6755,6 +8637,115 @@ public func FfiConverterTypeListSnapshot_lift(_ buf: RustBuffer) throws -> ListS
 #endif
 @Sendable public func FfiConverterTypeListSnapshot_lower(_ value: ListSnapshot) -> RustBuffer {
     return FfiConverterTypeListSnapshot.lower(value)
+}
+
+
+/**
+ * Every list the app shows, as of one moment.
+ */
+public struct ListState: Equatable, Hashable {
+    /**
+     * Goes up by one with every state sent; never repeats in a process.
+     */
+    public let revision: UInt64
+    /**
+     * Every account's first full list has arrived.
+     */
+    public let isLoaded: Bool
+    /**
+     * The query these lists answer.
+     */
+    public let query: ListQuery
+    /**
+     * All accounts in one list.
+     */
+    public let together: ConversationList
+    /**
+     * Each account's own, in the accounts' order.
+     */
+    public let accounts: [AccountList]
+    /**
+     * Each category's, in the categories' order.
+     */
+    public let categories: [CategoryList]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Goes up by one with every state sent; never repeats in a process.
+         */revision: UInt64, 
+        /**
+         * Every account's first full list has arrived.
+         */isLoaded: Bool, 
+        /**
+         * The query these lists answer.
+         */query: ListQuery, 
+        /**
+         * All accounts in one list.
+         */together: ConversationList, 
+        /**
+         * Each account's own, in the accounts' order.
+         */accounts: [AccountList], 
+        /**
+         * Each category's, in the categories' order.
+         */categories: [CategoryList]) {
+        self.revision = revision
+        self.isLoaded = isLoaded
+        self.query = query
+        self.together = together
+        self.accounts = accounts
+        self.categories = categories
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ListState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeListState: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ListState {
+        return
+            try ListState(
+                revision: FfiConverterUInt64.read(from: &buf), 
+                isLoaded: FfiConverterBool.read(from: &buf), 
+                query: FfiConverterTypeListQuery.read(from: &buf), 
+                together: FfiConverterTypeConversationList.read(from: &buf), 
+                accounts: FfiConverterSequenceTypeAccountList.read(from: &buf), 
+                categories: FfiConverterSequenceTypeCategoryList.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ListState, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.revision, into: &buf)
+        FfiConverterBool.write(value.isLoaded, into: &buf)
+        FfiConverterTypeListQuery.write(value.query, into: &buf)
+        FfiConverterTypeConversationList.write(value.together, into: &buf)
+        FfiConverterSequenceTypeAccountList.write(value.accounts, into: &buf)
+        FfiConverterSequenceTypeCategoryList.write(value.categories, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeListState_lift(_ buf: RustBuffer) throws -> ListState {
+    return try FfiConverterTypeListState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeListState_lower(_ value: ListState) -> RustBuffer {
+    return FfiConverterTypeListState.lower(value)
 }
 
 
@@ -6937,6 +8928,7 @@ public func FfiConverterTypeMember_lift(_ buf: RustBuffer) throws -> Member {
  * A message that mentions me.
  */
 public struct MentionHit: Equatable, Hashable {
+    public let accountId: AccountId
     public let roomId: String
     public let eventId: String
     public let senderId: String
@@ -6956,7 +8948,7 @@ public struct MentionHit: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(roomId: String, eventId: String, senderId: String, senderName: String, senderAvatarUrl: String?, body: Body, 
+    public init(accountId: AccountId, roomId: String, eventId: String, senderId: String, senderName: String, senderAvatarUrl: String?, body: Body, 
         /**
          * The message's words in runs, the mention of me marked. Starts a few words before the
          * mention when it comes late in a long message.
@@ -6964,6 +8956,7 @@ public struct MentionHit: Equatable, Hashable {
         /**
          * The thread it's in, by the message that started it.
          */threadRootId: String?) {
+        self.accountId = accountId
         self.roomId = roomId
         self.eventId = eventId
         self.senderId = senderId
@@ -6991,6 +8984,7 @@ public struct FfiConverterTypeMentionHit: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MentionHit {
         return
             try MentionHit(
+                accountId: FfiConverterTypeAccountId.read(from: &buf), 
                 roomId: FfiConverterString.read(from: &buf), 
                 eventId: FfiConverterString.read(from: &buf), 
                 senderId: FfiConverterString.read(from: &buf), 
@@ -7004,6 +8998,7 @@ public struct FfiConverterTypeMentionHit: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: MentionHit, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountId.write(value.accountId, into: &buf)
         FfiConverterString.write(value.roomId, into: &buf)
         FfiConverterString.write(value.eventId, into: &buf)
         FfiConverterString.write(value.senderId, into: &buf)
@@ -7099,6 +9094,10 @@ public func FfiConverterTypeMentionRef_lift(_ buf: RustBuffer) throws -> Mention
  * A message that matched.
  */
 public struct MessageHit: Equatable, Hashable {
+    /**
+     * The account it's in: with `room_id`, the conversation to open.
+     */
+    public let accountId: AccountId
     public let roomId: String
     public let eventId: String
     public let senderId: String
@@ -7114,10 +9113,14 @@ public struct MessageHit: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(roomId: String, eventId: String, senderId: String, senderName: String, senderAvatarUrl: String?, isOwn: Bool, body: Body, 
+    public init(
+        /**
+         * The account it's in: with `room_id`, the conversation to open.
+         */accountId: AccountId, roomId: String, eventId: String, senderId: String, senderName: String, senderAvatarUrl: String?, isOwn: Bool, body: Body, 
         /**
          * The words that matched against, for snippets and highlighting.
          */text: String, timestampMs: Int64) {
+        self.accountId = accountId
         self.roomId = roomId
         self.eventId = eventId
         self.senderId = senderId
@@ -7145,6 +9148,7 @@ public struct FfiConverterTypeMessageHit: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MessageHit {
         return
             try MessageHit(
+                accountId: FfiConverterTypeAccountId.read(from: &buf), 
                 roomId: FfiConverterString.read(from: &buf), 
                 eventId: FfiConverterString.read(from: &buf), 
                 senderId: FfiConverterString.read(from: &buf), 
@@ -7158,6 +9162,7 @@ public struct FfiConverterTypeMessageHit: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: MessageHit, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountId.write(value.accountId, into: &buf)
         FfiConverterString.write(value.roomId, into: &buf)
         FfiConverterString.write(value.eventId, into: &buf)
         FfiConverterString.write(value.senderId, into: &buf)
@@ -7258,7 +9263,7 @@ public struct NotificationContext: Equatable, Hashable {
     /**
      * The conversation on screen, if any.
      */
-    public let openRoomId: String?
+    public let openConversation: ConversationRef?
     /**
      * Groups notify for everything, or only mentions (direct chats always notify).
      */
@@ -7272,12 +9277,12 @@ public struct NotificationContext: Equatable, Hashable {
          */isActive: Bool, 
         /**
          * The conversation on screen, if any.
-         */openRoomId: String?, 
+         */openConversation: ConversationRef?, 
         /**
          * Groups notify for everything, or only mentions (direct chats always notify).
          */roomsNotifyForAll: Bool) {
         self.isActive = isActive
-        self.openRoomId = openRoomId
+        self.openConversation = openConversation
         self.roomsNotifyForAll = roomsNotifyForAll
     }
 
@@ -7298,14 +9303,14 @@ public struct FfiConverterTypeNotificationContext: FfiConverterRustBuffer {
         return
             try NotificationContext(
                 isActive: FfiConverterBool.read(from: &buf), 
-                openRoomId: FfiConverterOptionString.read(from: &buf), 
+                openConversation: FfiConverterOptionTypeConversationRef.read(from: &buf), 
                 roomsNotifyForAll: FfiConverterBool.read(from: &buf)
         )
     }
 
     public static func write(_ value: NotificationContext, into buf: inout [UInt8]) {
         FfiConverterBool.write(value.isActive, into: &buf)
-        FfiConverterOptionString.write(value.openRoomId, into: &buf)
+        FfiConverterOptionTypeConversationRef.write(value.openConversation, into: &buf)
         FfiConverterBool.write(value.roomsNotifyForAll, into: &buf)
     }
 }
@@ -7406,6 +9411,66 @@ public func FfiConverterTypeNotificationLine_lift(_ buf: RustBuffer) throws -> N
 #endif
 @Sendable public func FfiConverterTypeNotificationLine_lower(_ value: NotificationLine) -> RustBuffer {
     return FfiConverterTypeNotificationLine.lower(value)
+}
+
+
+public struct OrganizeSettings: Equatable, Hashable {
+    public let mode: OrganizeMode
+    /**
+     * In the order the buttons show them. None until the person makes one.
+     */
+    public let categories: [Category]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(mode: OrganizeMode, 
+        /**
+         * In the order the buttons show them. None until the person makes one.
+         */categories: [Category]) {
+        self.mode = mode
+        self.categories = categories
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension OrganizeSettings: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOrganizeSettings: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OrganizeSettings {
+        return
+            try OrganizeSettings(
+                mode: FfiConverterTypeOrganizeMode.read(from: &buf), 
+                categories: FfiConverterSequenceTypeCategory.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OrganizeSettings, into buf: inout [UInt8]) {
+        FfiConverterTypeOrganizeMode.write(value.mode, into: &buf)
+        FfiConverterSequenceTypeCategory.write(value.categories, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOrganizeSettings_lift(_ buf: RustBuffer) throws -> OrganizeSettings {
+    return try FfiConverterTypeOrganizeSettings.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOrganizeSettings_lower(_ value: OrganizeSettings) -> RustBuffer {
+    return FfiConverterTypeOrganizeSettings.lower(value)
 }
 
 
@@ -7559,7 +9624,8 @@ public func FfiConverterTypePollAnswer_lift(_ buf: RustBuffer) throws -> PollAns
 
 
 /**
- * Where this device's pushes go.
+ * Where this device's pushes go. The same for every account: `Messenger::register_push` gives
+ * it to each.
  */
 public struct PushRegistration: Equatable, Hashable {
     /**
@@ -8125,271 +10191,6 @@ public func FfiConverterTypeRichSpan_lift(_ buf: RustBuffer) throws -> RichSpan 
 #endif
 @Sendable public func FfiConverterTypeRichSpan_lower(_ value: RichSpan) -> RustBuffer {
     return FfiConverterTypeRichSpan.lower(value)
-}
-
-
-/**
- * A conversation, as the lists show it.
- */
-public struct RoomSummary: Equatable, Hashable {
-    public let id: String
-    public let name: String
-    /**
-     * An `mxc://` URL: the room's photo, or for a DM the other person's.
-     */
-    public let avatarUrl: String?
-    /**
-     * Picks the avatar's color and initials when there's no photo: the other person's ID for a
-     * DM, the room's ID otherwise.
-     */
-    public let avatarSeed: String
-    /**
-     * For a DM, the other person's user ID.
-     */
-    public let dmUserId: String?
-    public let scope: Scope
-    public let isDirect: Bool
-    /**
-     * A direct chat with exactly one other person.
-     */
-    public let isDm: Bool
-    public let isEncrypted: Bool
-    public let isFavourite: Bool
-    /**
-     * Where the person put this pin among the others: the favourite tag's `order`, from 0 to 1.
-     */
-    public let favouriteOrder: Double?
-    public let isLowPriority: Bool
-    /**
-     * Put away in Archived, out of the main list and its badges, on every device.
-     */
-    public let isArchived: Bool
-    public let isInvite: Bool
-    public let isPublic: Bool
-    /**
-     * For invitations: who invited me.
-     */
-    public let inviterName: String?
-    public let topic: String?
-    /**
-     * The room's address, like "#design:example.org".
-     */
-    public let alias: String?
-    public let memberCount: UInt64
-    public let unreadCount: UInt64
-    public let mentionCount: UInt64
-    public let isMarkedUnread: Bool
-    public let isMuted: Bool
-    /**
-     * The room's own setting, or `AllMessages` when it has none (see `has_own_notification_mode`).
-     */
-    public let notificationMode: NotificationMode
-    /**
-     * The person chose a mode for this room. Without one, `effective_notification_mode` applies
-     * the app's defaults.
-     */
-    public let hasOwnNotificationMode: Bool
-    /**
-     * Wants attention (counts toward the tab badge and the Unread filter).
-     */
-    public let isUnread: Bool
-    public let unreadKind: UnreadKind
-    public let pinnedEventIds: [String]
-    public let preview: RoomPreview
-    /**
-     * When the latest activity happened, for sorting and the row's time. Zero when unknown.
-     */
-    public let timestampMs: Int64
-    /**
-     * Unsent text in the composer, shown as "Draft" in the list.
-     */
-    public let draft: String?
-    /**
-     * The latest message I sent is still sending, or failed.
-     */
-    public let lastSendState: SendState?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, name: String, 
-        /**
-         * An `mxc://` URL: the room's photo, or for a DM the other person's.
-         */avatarUrl: String?, 
-        /**
-         * Picks the avatar's color and initials when there's no photo: the other person's ID for a
-         * DM, the room's ID otherwise.
-         */avatarSeed: String, 
-        /**
-         * For a DM, the other person's user ID.
-         */dmUserId: String?, scope: Scope, isDirect: Bool, 
-        /**
-         * A direct chat with exactly one other person.
-         */isDm: Bool, isEncrypted: Bool, isFavourite: Bool, 
-        /**
-         * Where the person put this pin among the others: the favourite tag's `order`, from 0 to 1.
-         */favouriteOrder: Double?, isLowPriority: Bool, 
-        /**
-         * Put away in Archived, out of the main list and its badges, on every device.
-         */isArchived: Bool, isInvite: Bool, isPublic: Bool, 
-        /**
-         * For invitations: who invited me.
-         */inviterName: String?, topic: String?, 
-        /**
-         * The room's address, like "#design:example.org".
-         */alias: String?, memberCount: UInt64, unreadCount: UInt64, mentionCount: UInt64, isMarkedUnread: Bool, isMuted: Bool, 
-        /**
-         * The room's own setting, or `AllMessages` when it has none (see `has_own_notification_mode`).
-         */notificationMode: NotificationMode, 
-        /**
-         * The person chose a mode for this room. Without one, `effective_notification_mode` applies
-         * the app's defaults.
-         */hasOwnNotificationMode: Bool, 
-        /**
-         * Wants attention (counts toward the tab badge and the Unread filter).
-         */isUnread: Bool, unreadKind: UnreadKind, pinnedEventIds: [String], preview: RoomPreview, 
-        /**
-         * When the latest activity happened, for sorting and the row's time. Zero when unknown.
-         */timestampMs: Int64, 
-        /**
-         * Unsent text in the composer, shown as "Draft" in the list.
-         */draft: String?, 
-        /**
-         * The latest message I sent is still sending, or failed.
-         */lastSendState: SendState?) {
-        self.id = id
-        self.name = name
-        self.avatarUrl = avatarUrl
-        self.avatarSeed = avatarSeed
-        self.dmUserId = dmUserId
-        self.scope = scope
-        self.isDirect = isDirect
-        self.isDm = isDm
-        self.isEncrypted = isEncrypted
-        self.isFavourite = isFavourite
-        self.favouriteOrder = favouriteOrder
-        self.isLowPriority = isLowPriority
-        self.isArchived = isArchived
-        self.isInvite = isInvite
-        self.isPublic = isPublic
-        self.inviterName = inviterName
-        self.topic = topic
-        self.alias = alias
-        self.memberCount = memberCount
-        self.unreadCount = unreadCount
-        self.mentionCount = mentionCount
-        self.isMarkedUnread = isMarkedUnread
-        self.isMuted = isMuted
-        self.notificationMode = notificationMode
-        self.hasOwnNotificationMode = hasOwnNotificationMode
-        self.isUnread = isUnread
-        self.unreadKind = unreadKind
-        self.pinnedEventIds = pinnedEventIds
-        self.preview = preview
-        self.timestampMs = timestampMs
-        self.draft = draft
-        self.lastSendState = lastSendState
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension RoomSummary: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeRoomSummary: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RoomSummary {
-        return
-            try RoomSummary(
-                id: FfiConverterString.read(from: &buf), 
-                name: FfiConverterString.read(from: &buf), 
-                avatarUrl: FfiConverterOptionString.read(from: &buf), 
-                avatarSeed: FfiConverterString.read(from: &buf), 
-                dmUserId: FfiConverterOptionString.read(from: &buf), 
-                scope: FfiConverterTypeScope.read(from: &buf), 
-                isDirect: FfiConverterBool.read(from: &buf), 
-                isDm: FfiConverterBool.read(from: &buf), 
-                isEncrypted: FfiConverterBool.read(from: &buf), 
-                isFavourite: FfiConverterBool.read(from: &buf), 
-                favouriteOrder: FfiConverterOptionDouble.read(from: &buf), 
-                isLowPriority: FfiConverterBool.read(from: &buf), 
-                isArchived: FfiConverterBool.read(from: &buf), 
-                isInvite: FfiConverterBool.read(from: &buf), 
-                isPublic: FfiConverterBool.read(from: &buf), 
-                inviterName: FfiConverterOptionString.read(from: &buf), 
-                topic: FfiConverterOptionString.read(from: &buf), 
-                alias: FfiConverterOptionString.read(from: &buf), 
-                memberCount: FfiConverterUInt64.read(from: &buf), 
-                unreadCount: FfiConverterUInt64.read(from: &buf), 
-                mentionCount: FfiConverterUInt64.read(from: &buf), 
-                isMarkedUnread: FfiConverterBool.read(from: &buf), 
-                isMuted: FfiConverterBool.read(from: &buf), 
-                notificationMode: FfiConverterTypeNotificationMode.read(from: &buf), 
-                hasOwnNotificationMode: FfiConverterBool.read(from: &buf), 
-                isUnread: FfiConverterBool.read(from: &buf), 
-                unreadKind: FfiConverterTypeUnreadKind.read(from: &buf), 
-                pinnedEventIds: FfiConverterSequenceString.read(from: &buf), 
-                preview: FfiConverterTypeRoomPreview.read(from: &buf), 
-                timestampMs: FfiConverterInt64.read(from: &buf), 
-                draft: FfiConverterOptionString.read(from: &buf), 
-                lastSendState: FfiConverterOptionTypeSendState.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: RoomSummary, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.name, into: &buf)
-        FfiConverterOptionString.write(value.avatarUrl, into: &buf)
-        FfiConverterString.write(value.avatarSeed, into: &buf)
-        FfiConverterOptionString.write(value.dmUserId, into: &buf)
-        FfiConverterTypeScope.write(value.scope, into: &buf)
-        FfiConverterBool.write(value.isDirect, into: &buf)
-        FfiConverterBool.write(value.isDm, into: &buf)
-        FfiConverterBool.write(value.isEncrypted, into: &buf)
-        FfiConverterBool.write(value.isFavourite, into: &buf)
-        FfiConverterOptionDouble.write(value.favouriteOrder, into: &buf)
-        FfiConverterBool.write(value.isLowPriority, into: &buf)
-        FfiConverterBool.write(value.isArchived, into: &buf)
-        FfiConverterBool.write(value.isInvite, into: &buf)
-        FfiConverterBool.write(value.isPublic, into: &buf)
-        FfiConverterOptionString.write(value.inviterName, into: &buf)
-        FfiConverterOptionString.write(value.topic, into: &buf)
-        FfiConverterOptionString.write(value.alias, into: &buf)
-        FfiConverterUInt64.write(value.memberCount, into: &buf)
-        FfiConverterUInt64.write(value.unreadCount, into: &buf)
-        FfiConverterUInt64.write(value.mentionCount, into: &buf)
-        FfiConverterBool.write(value.isMarkedUnread, into: &buf)
-        FfiConverterBool.write(value.isMuted, into: &buf)
-        FfiConverterTypeNotificationMode.write(value.notificationMode, into: &buf)
-        FfiConverterBool.write(value.hasOwnNotificationMode, into: &buf)
-        FfiConverterBool.write(value.isUnread, into: &buf)
-        FfiConverterTypeUnreadKind.write(value.unreadKind, into: &buf)
-        FfiConverterSequenceString.write(value.pinnedEventIds, into: &buf)
-        FfiConverterTypeRoomPreview.write(value.preview, into: &buf)
-        FfiConverterInt64.write(value.timestampMs, into: &buf)
-        FfiConverterOptionString.write(value.draft, into: &buf)
-        FfiConverterOptionTypeSendState.write(value.lastSendState, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeRoomSummary_lift(_ buf: RustBuffer) throws -> RoomSummary {
-    return try FfiConverterTypeRoomSummary.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeRoomSummary_lower(_ value: RoomSummary) -> RustBuffer {
-    return FfiConverterTypeRoomSummary.lower(value)
 }
 
 
@@ -8975,6 +10776,10 @@ public func FfiConverterTypeSession_lift(_ buf: RustBuffer) throws -> Session {
  * A conversation to share to.
  */
 public struct ShareTarget: Equatable, Hashable {
+    /**
+     * The account it's in, for its label (see `ShareSession::accounts`).
+     */
+    public let accountId: AccountId
     public let id: String
     public let name: String
     /**
@@ -9000,7 +10805,10 @@ public struct ShareTarget: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, 
+    public init(
+        /**
+         * The account it's in, for its label (see `ShareSession::accounts`).
+         */accountId: AccountId, id: String, name: String, 
         /**
          * An `mxc://` URL: the room's photo, or the other person's for a chat.
          */avatarUrl: String?, 
@@ -9016,6 +10824,7 @@ public struct ShareTarget: Equatable, Hashable {
         /**
          * The latest activity, for ordering (0 when unknown).
          */timestampMs: Int64) {
+        self.accountId = accountId
         self.id = id
         self.name = name
         self.avatarUrl = avatarUrl
@@ -9041,6 +10850,7 @@ public struct FfiConverterTypeShareTarget: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ShareTarget {
         return
             try ShareTarget(
+                accountId: FfiConverterTypeAccountId.read(from: &buf), 
                 id: FfiConverterString.read(from: &buf), 
                 name: FfiConverterString.read(from: &buf), 
                 avatarUrl: FfiConverterOptionString.read(from: &buf), 
@@ -9052,6 +10862,7 @@ public struct FfiConverterTypeShareTarget: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: ShareTarget, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountId.write(value.accountId, into: &buf)
         FfiConverterString.write(value.id, into: &buf)
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterOptionString.write(value.avatarUrl, into: &buf)
@@ -9075,6 +10886,85 @@ public func FfiConverterTypeShareTarget_lift(_ buf: RustBuffer) throws -> ShareT
 #endif
 @Sendable public func FfiConverterTypeShareTarget_lower(_ value: ShareTarget) -> RustBuffer {
     return FfiConverterTypeShareTarget.lower(value)
+}
+
+
+/**
+ * One account in a snapshot.
+ */
+public struct SnapshotAccount: Equatable, Hashable {
+    public let account: AccountLabel
+    /**
+     * The person's photo on the network, drawn before the account opens.
+     */
+    public let avatarUrl: String?
+    public let conversations: [ConversationSummary]
+    /**
+     * Matrix: the list's "verify this device" card was showing, so it's drawn in place from the
+     * start.
+     */
+    public let needsVerification: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(account: AccountLabel, 
+        /**
+         * The person's photo on the network, drawn before the account opens.
+         */avatarUrl: String?, conversations: [ConversationSummary], 
+        /**
+         * Matrix: the list's "verify this device" card was showing, so it's drawn in place from the
+         * start.
+         */needsVerification: Bool) {
+        self.account = account
+        self.avatarUrl = avatarUrl
+        self.conversations = conversations
+        self.needsVerification = needsVerification
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SnapshotAccount: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSnapshotAccount: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SnapshotAccount {
+        return
+            try SnapshotAccount(
+                account: FfiConverterTypeAccountLabel.read(from: &buf), 
+                avatarUrl: FfiConverterOptionString.read(from: &buf), 
+                conversations: FfiConverterSequenceTypeConversationSummary.read(from: &buf), 
+                needsVerification: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SnapshotAccount, into buf: inout [UInt8]) {
+        FfiConverterTypeAccountLabel.write(value.account, into: &buf)
+        FfiConverterOptionString.write(value.avatarUrl, into: &buf)
+        FfiConverterSequenceTypeConversationSummary.write(value.conversations, into: &buf)
+        FfiConverterBool.write(value.needsVerification, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSnapshotAccount_lift(_ buf: RustBuffer) throws -> SnapshotAccount {
+    return try FfiConverterTypeSnapshotAccount.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSnapshotAccount_lower(_ value: SnapshotAccount) -> RustBuffer {
+    return FfiConverterTypeSnapshotAccount.lower(value)
 }
 
 
@@ -9136,6 +11026,60 @@ public func FfiConverterTypeStorageUsage_lift(_ buf: RustBuffer) throws -> Stora
 #endif
 @Sendable public func FfiConverterTypeStorageUsage_lower(_ value: StorageUsage) -> RustBuffer {
     return FfiConverterTypeStorageUsage.lower(value)
+}
+
+
+public struct SuggestedCategory: Equatable, Hashable {
+    public let kind: CategorySuggestion
+    public let color: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: CategorySuggestion, color: UInt32) {
+        self.kind = kind
+        self.color = color
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SuggestedCategory: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSuggestedCategory: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SuggestedCategory {
+        return
+            try SuggestedCategory(
+                kind: FfiConverterTypeCategorySuggestion.read(from: &buf), 
+                color: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SuggestedCategory, into buf: inout [UInt8]) {
+        FfiConverterTypeCategorySuggestion.write(value.kind, into: &buf)
+        FfiConverterUInt32.write(value.color, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSuggestedCategory_lift(_ buf: RustBuffer) throws -> SuggestedCategory {
+    return try FfiConverterTypeSuggestedCategory.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSuggestedCategory_lower(_ value: SuggestedCategory) -> RustBuffer {
+    return FfiConverterTypeSuggestedCategory.lower(value)
 }
 
 
@@ -9769,6 +11713,10 @@ public struct TimelineUpdate: Equatable, Hashable {
      * For a jump to a message: the row to scroll to.
      */
     public let focusedRowId: String?
+    /**
+     * Whether the conversation is end-to-end encrypted, for the header's lock.
+     */
+    public let encryption: EncryptionState
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -9787,7 +11735,10 @@ public struct TimelineUpdate: Equatable, Hashable {
          */isAtEnd: Bool, 
         /**
          * For a jump to a message: the row to scroll to.
-         */focusedRowId: String?) {
+         */focusedRowId: String?, 
+        /**
+         * Whether the conversation is end-to-end encrypted, for the header's lock.
+         */encryption: EncryptionState) {
         self.rows = rows
         self.isReady = isReady
         self.isLoadingOlder = isLoadingOlder
@@ -9795,6 +11746,7 @@ public struct TimelineUpdate: Equatable, Hashable {
         self.historyStartsAtJoin = historyStartsAtJoin
         self.isAtEnd = isAtEnd
         self.focusedRowId = focusedRowId
+        self.encryption = encryption
     }
 
     
@@ -9819,7 +11771,8 @@ public struct FfiConverterTypeTimelineUpdate: FfiConverterRustBuffer {
                 isAtStart: FfiConverterBool.read(from: &buf), 
                 historyStartsAtJoin: FfiConverterBool.read(from: &buf), 
                 isAtEnd: FfiConverterBool.read(from: &buf), 
-                focusedRowId: FfiConverterOptionString.read(from: &buf)
+                focusedRowId: FfiConverterOptionString.read(from: &buf), 
+                encryption: FfiConverterTypeEncryptionState.read(from: &buf)
         )
     }
 
@@ -9831,6 +11784,7 @@ public struct FfiConverterTypeTimelineUpdate: FfiConverterRustBuffer {
         FfiConverterBool.write(value.historyStartsAtJoin, into: &buf)
         FfiConverterBool.write(value.isAtEnd, into: &buf)
         FfiConverterOptionString.write(value.focusedRowId, into: &buf)
+        FfiConverterTypeEncryptionState.write(value.encryption, into: &buf)
     }
 }
 
@@ -9847,6 +11801,73 @@ public func FfiConverterTypeTimelineUpdate_lift(_ buf: RustBuffer) throws -> Tim
 #endif
 @Sendable public func FfiConverterTypeTimelineUpdate_lower(_ value: TimelineUpdate) -> RustBuffer {
     return FfiConverterTypeTimelineUpdate.lower(value)
+}
+
+
+/**
+ * Conversations that want attention, for badges. The same whatever the filter shows.
+ */
+public struct UnreadCounts: Equatable, Hashable {
+    /**
+     * Chats and rooms together.
+     */
+    public let total: UInt32
+    public let chats: UInt32
+    public let rooms: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Chats and rooms together.
+         */total: UInt32, chats: UInt32, rooms: UInt32) {
+        self.total = total
+        self.chats = chats
+        self.rooms = rooms
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension UnreadCounts: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeUnreadCounts: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UnreadCounts {
+        return
+            try UnreadCounts(
+                total: FfiConverterUInt32.read(from: &buf), 
+                chats: FfiConverterUInt32.read(from: &buf), 
+                rooms: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: UnreadCounts, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.total, into: &buf)
+        FfiConverterUInt32.write(value.chats, into: &buf)
+        FfiConverterUInt32.write(value.rooms, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeUnreadCounts_lift(_ buf: RustBuffer) throws -> UnreadCounts {
+    return try FfiConverterTypeUnreadCounts.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeUnreadCounts_lower(_ value: UnreadCounts) -> RustBuffer {
+    return FfiConverterTypeUnreadCounts.lower(value)
 }
 
 
@@ -9929,6 +11950,176 @@ public func FfiConverterTypeVerificationPeer_lift(_ buf: RustBuffer) throws -> V
 @Sendable public func FfiConverterTypeVerificationPeer_lower(_ value: VerificationPeer) -> RustBuffer {
     return FfiConverterTypeVerificationPeer.lower(value)
 }
+
+
+/**
+ * How to sign in to an account. Never logged: its `Debug` leaves the password out.
+ */
+
+public enum AccountCredentials: Equatable, Hashable {
+    
+    /**
+     * A Matrix ID or username on `server` (as typed: "matrix.org", "https://m.example.org").
+     */
+    case matrix(server: String, username: String, password: String
+    )
+    /**
+     * An XMPP address ("luke@example.org"); the server is discovered from it.
+     */
+    case xmpp(address: String, password: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AccountCredentials: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAccountCredentials: FfiConverterRustBuffer {
+    typealias SwiftType = AccountCredentials
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountCredentials {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .matrix(server: try FfiConverterString.read(from: &buf), username: try FfiConverterString.read(from: &buf), password: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .xmpp(address: try FfiConverterString.read(from: &buf), password: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AccountCredentials, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .matrix(server,username,password):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(server, into: &buf)
+            FfiConverterString.write(username, into: &buf)
+            FfiConverterString.write(password, into: &buf)
+            
+        
+        case let .xmpp(address,password):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(address, into: &buf)
+            FfiConverterString.write(password, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountCredentials_lift(_ buf: RustBuffer) throws -> AccountCredentials {
+    return try FfiConverterTypeAccountCredentials.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAccountCredentials_lower(_ value: AccountCredentials) -> RustBuffer {
+    return FfiConverterTypeAccountCredentials.lower(value)
+}
+
+
+
+/**
+ * Where an account's session stands.
+ */
+
+public enum AccountState: Equatable, Hashable {
+    
+    /**
+     * Opening what's saved, at launch.
+     */
+    case restoring
+    case signedIn
+    /**
+     * Not signed in. `reason` says why it ended by itself; the account stays listed so the
+     * person can sign in again (`Messenger::sign_in_again`) or remove it.
+     */
+    case signedOut(reason: SignOutReason?
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension AccountState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAccountState: FfiConverterRustBuffer {
+    typealias SwiftType = AccountState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .restoring
+        
+        case 2: return .signedIn
+        
+        case 3: return .signedOut(reason: try FfiConverterOptionTypeSignOutReason.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AccountState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .restoring:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .signedIn:
+            writeInt(&buf, Int32(2))
+        
+        
+        case let .signedOut(reason):
+            writeInt(&buf, Int32(3))
+            FfiConverterOptionTypeSignOutReason.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountState_lift(_ buf: RustBuffer) throws -> AccountState {
+    return try FfiConverterTypeAccountState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAccountState_lower(_ value: AccountState) -> RustBuffer {
+    return FfiConverterTypeAccountState.lower(value)
+}
+
 
 
 /**
@@ -10237,7 +12428,76 @@ public func FfiConverterTypeBody_lift(_ buf: RustBuffer) throws -> Body {
 
 
 /**
- * The connection to the server, for the "Connecting…" and offline indicators.
+ * A category to offer when the person makes their first: the app words it.
+ */
+
+public enum CategorySuggestion: Equatable, Hashable {
+    
+    case work
+    case personal
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension CategorySuggestion: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCategorySuggestion: FfiConverterRustBuffer {
+    typealias SwiftType = CategorySuggestion
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CategorySuggestion {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .work
+        
+        case 2: return .personal
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CategorySuggestion, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .work:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .personal:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCategorySuggestion_lift(_ buf: RustBuffer) throws -> CategorySuggestion {
+    return try FfiConverterTypeCategorySuggestion.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCategorySuggestion_lower(_ value: CategorySuggestion) -> RustBuffer {
+    return FfiConverterTypeCategorySuggestion.lower(value)
+}
+
+
+
+/**
+ * An account's connection to its server, for the "Connecting…" and offline indicators.
  */
 
 public enum ConnectionState: Equatable, Hashable {
@@ -10329,6 +12589,261 @@ public func FfiConverterTypeConnectionState_lift(_ buf: RustBuffer) throws -> Co
 
 
 /**
+ * The end-to-end encryption a network uses.
+ */
+
+public enum EncryptionProtocol: Equatable, Hashable {
+    
+    /**
+     * Matrix's Olm and Megolm.
+     */
+    case megolm
+    /**
+     * XMPP's OMEMO.
+     */
+    case omemo
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension EncryptionProtocol: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeEncryptionProtocol: FfiConverterRustBuffer {
+    typealias SwiftType = EncryptionProtocol
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EncryptionProtocol {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .megolm
+        
+        case 2: return .omemo
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: EncryptionProtocol, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .megolm:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .omemo:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeEncryptionProtocol_lift(_ buf: RustBuffer) throws -> EncryptionProtocol {
+    return try FfiConverterTypeEncryptionProtocol.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeEncryptionProtocol_lower(_ value: EncryptionProtocol) -> RustBuffer {
+    return FfiConverterTypeEncryptionProtocol.lower(value)
+}
+
+
+
+/**
+ * Whether a conversation is end-to-end encrypted, in any network's terms.
+ */
+
+public enum EncryptionState: Equatable, Hashable {
+    
+    /**
+     * Only the people in it can read it.
+     */
+    case encrypted(`protocol`: EncryptionProtocol
+    )
+    /**
+     * The server can read it; it could be turned on (the header shows an open lock).
+     */
+    case notEncrypted
+    /**
+     * It can't be encrypted here: the other side publishes no keys, or the group is public.
+     */
+    case unavailable
+    /**
+     * Not known yet (a conversation that hasn't finished loading).
+     */
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension EncryptionState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeEncryptionState: FfiConverterRustBuffer {
+    typealias SwiftType = EncryptionState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> EncryptionState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .encrypted(protocol: try FfiConverterTypeEncryptionProtocol.read(from: &buf)
+        )
+        
+        case 2: return .notEncrypted
+        
+        case 3: return .unavailable
+        
+        case 4: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: EncryptionState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .encrypted(`protocol`):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeEncryptionProtocol.write(`protocol`, into: &buf)
+            
+        
+        case .notEncrypted:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unavailable:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeEncryptionState_lift(_ buf: RustBuffer) throws -> EncryptionState {
+    return try FfiConverterTypeEncryptionState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeEncryptionState_lower(_ value: EncryptionState) -> RustBuffer {
+    return FfiConverterTypeEncryptionState.lower(value)
+}
+
+
+
+
+public enum IdentityTrust: Equatable, Hashable {
+    
+    /**
+     * Seen, not yet decided: encrypted to, as OMEMO's blind trust before verification does.
+     */
+    case undecided
+    /**
+     * Checked by comparing fingerprints, or a scanned code.
+     */
+    case verified
+    /**
+     * Refused: nothing is encrypted to it.
+     */
+    case distrusted
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension IdentityTrust: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeIdentityTrust: FfiConverterRustBuffer {
+    typealias SwiftType = IdentityTrust
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IdentityTrust {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .undecided
+        
+        case 2: return .verified
+        
+        case 3: return .distrusted
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: IdentityTrust, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .undecided:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .verified:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .distrusted:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeIdentityTrust_lift(_ buf: RustBuffer) throws -> IdentityTrust {
+    return try FfiConverterTypeIdentityTrust.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeIdentityTrust_lower(_ value: IdentityTrust) -> RustBuffer {
+    return FfiConverterTypeIdentityTrust.lower(value)
+}
+
+
+
+/**
  * A list's filter.
  */
 
@@ -10336,7 +12851,7 @@ public enum ListFilter: Equatable, Hashable {
     
     case all
     case unread
-    case favourites
+    case pinned
     /**
      * Only archived conversations, which every other filter leaves out.
      */
@@ -10366,7 +12881,7 @@ public struct FfiConverterTypeListFilter: FfiConverterRustBuffer {
         
         case 2: return .unread
         
-        case 3: return .favourites
+        case 3: return .pinned
         
         case 4: return .archived
         
@@ -10386,7 +12901,7 @@ public struct FfiConverterTypeListFilter: FfiConverterRustBuffer {
             writeInt(&buf, Int32(2))
         
         
-        case .favourites:
+        case .pinned:
             writeInt(&buf, Int32(3))
         
         
@@ -10931,6 +13446,75 @@ public func FfiConverterTypeMessageKind_lift(_ buf: RustBuffer) throws -> Messag
 
 
 /**
+ * The messaging network an account belongs to.
+ */
+
+public enum Network: Equatable, Hashable {
+    
+    case matrix
+    case xmpp
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension Network: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNetwork: FfiConverterRustBuffer {
+    typealias SwiftType = Network
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Network {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .matrix
+        
+        case 2: return .xmpp
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: Network, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .matrix:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .xmpp:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNetwork_lift(_ buf: RustBuffer) throws -> Network {
+    return try FfiConverterTypeNetwork.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNetwork_lower(_ value: Network) -> RustBuffer {
+    return FfiConverterTypeNetwork.lower(value)
+}
+
+
+
+/**
  * A change to a conversation, shown as a centered line in the timeline.
  */
 
@@ -11224,6 +13808,81 @@ public func FfiConverterTypeNotificationMode_lift(_ buf: RustBuffer) throws -> N
 #endif
 @Sendable public func FfiConverterTypeNotificationMode_lower(_ value: NotificationMode) -> RustBuffer {
     return FfiConverterTypeNotificationMode.lower(value)
+}
+
+
+
+/**
+ * How the conversation list is laid out.
+ */
+
+public enum OrganizeMode: Equatable, Hashable {
+    
+    /**
+     * One list across every account; with categories, buttons at the top filter it to one.
+     */
+    case together
+    /**
+     * A page per account, side by side.
+     */
+    case byAccount
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension OrganizeMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOrganizeMode: FfiConverterRustBuffer {
+    typealias SwiftType = OrganizeMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OrganizeMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .together
+        
+        case 2: return .byAccount
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OrganizeMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .together:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .byAccount:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOrganizeMode_lift(_ buf: RustBuffer) throws -> OrganizeMode {
+    return try FfiConverterTypeOrganizeMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOrganizeMode_lower(_ value: OrganizeMode) -> RustBuffer {
+    return FfiConverterTypeOrganizeMode.lower(value)
 }
 
 
@@ -11782,13 +14441,16 @@ public func FfiConverterTypeScope_lift(_ buf: RustBuffer) throws -> Scope {
 
 public enum SearchScope: Equatable, Hashable {
     
-    case everywhere
-    case chats
-    case rooms
+    /**
+     * Some accounts' conversations, or every account's when `accounts` is empty; only chats or
+     * only rooms when `kind` says so.
+     */
+    case accounts(accounts: [AccountId], kind: Scope?
+    )
     /**
      * One conversation, from its Details.
      */
-    case room(roomId: String
+    case conversation(conversation: ConversationRef
     )
 
 
@@ -11811,13 +14473,10 @@ public struct FfiConverterTypeSearchScope: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .everywhere
+        case 1: return .accounts(accounts: try FfiConverterSequenceTypeAccountId.read(from: &buf), kind: try FfiConverterOptionTypeScope.read(from: &buf)
+        )
         
-        case 2: return .chats
-        
-        case 3: return .rooms
-        
-        case 4: return .room(roomId: try FfiConverterString.read(from: &buf)
+        case 2: return .conversation(conversation: try FfiConverterTypeConversationRef.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -11828,21 +14487,15 @@ public struct FfiConverterTypeSearchScope: FfiConverterRustBuffer {
         switch value {
         
         
-        case .everywhere:
+        case let .accounts(accounts,kind):
             writeInt(&buf, Int32(1))
+            FfiConverterSequenceTypeAccountId.write(accounts, into: &buf)
+            FfiConverterOptionTypeScope.write(kind, into: &buf)
+            
         
-        
-        case .chats:
+        case let .conversation(conversation):
             writeInt(&buf, Int32(2))
-        
-        
-        case .rooms:
-            writeInt(&buf, Int32(3))
-        
-        
-        case let .room(roomId):
-            writeInt(&buf, Int32(4))
-            FfiConverterString.write(roomId, into: &buf)
+            FfiConverterTypeConversationRef.write(conversation, into: &buf)
             
         }
     }
@@ -11937,94 +14590,6 @@ public func FfiConverterTypeSendState_lift(_ buf: RustBuffer) throws -> SendStat
 #endif
 @Sendable public func FfiConverterTypeSendState_lower(_ value: SendState) -> RustBuffer {
     return FfiConverterTypeSendState.lower(value)
-}
-
-
-
-/**
- * Where the session stands.
- */
-
-public enum SessionState: Equatable, Hashable {
-    
-    /**
-     * Reading the saved session at launch.
-     */
-    case restoring
-    /**
-     * No one is signed in. `reason` says why the last session ended, when it ended by itself.
-     */
-    case signedOut(reason: SignOutReason?
-    )
-    case signedIn(account: Account
-    )
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension SessionState: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeSessionState: FfiConverterRustBuffer {
-    typealias SwiftType = SessionState
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SessionState {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .restoring
-        
-        case 2: return .signedOut(reason: try FfiConverterOptionTypeSignOutReason.read(from: &buf)
-        )
-        
-        case 3: return .signedIn(account: try FfiConverterTypeAccount.read(from: &buf)
-        )
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: SessionState, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .restoring:
-            writeInt(&buf, Int32(1))
-        
-        
-        case let .signedOut(reason):
-            writeInt(&buf, Int32(2))
-            FfiConverterOptionTypeSignOutReason.write(reason, into: &buf)
-            
-        
-        case let .signedIn(account):
-            writeInt(&buf, Int32(3))
-            FfiConverterTypeAccount.write(account, into: &buf)
-            
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeSessionState_lift(_ buf: RustBuffer) throws -> SessionState {
-    return try FfiConverterTypeSessionState.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-@Sendable public func FfiConverterTypeSessionState_lower(_ value: SessionState) -> RustBuffer {
-    return FfiConverterTypeSessionState.lower(value)
 }
 
 
@@ -12185,6 +14750,9 @@ public func FfiConverterTypeSharedItem_lift(_ buf: RustBuffer) throws -> SharedI
 
 
 
+/**
+ * Why an account stopped being signed in by itself.
+ */
 
 public enum SignOutReason: Equatable, Hashable {
     
@@ -12884,8 +15452,10 @@ public func FfiConverterTypeVerificationState_lift(_ buf: RustBuffer) throws -> 
 /**
  * What went wrong, in terms an app can put into words.
  *
- * The SDK's errors are detailed debug structures; the apps need to know which sentence to show
- * and whether trying again could help. Each variant maps to one message in each app's strings.
+ * The networks' errors are detailed debug structures; the apps need to know which sentence to
+ * show and whether trying again could help. Each variant maps to one message in each app's
+ * strings. Most cases are shared by every network; the few that only one network can produce
+ * say so, and the app words them knowing which account the call was for.
  */
 public 
 enum XeniaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
@@ -12909,28 +15479,38 @@ enum XeniaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case ServerUnreachable
     /**
-     * The address answered, but not as a Matrix server.
+     * The address answered, but not as a server of the account's network (no Matrix
+     * homeserver there, or no XMPP service for that domain).
      */
-    case NotAMatrixServer
+    case NotAServer
+    /**
+     * The server's certificate isn't valid for its address (expired, self-signed, or for another
+     * name). Never accepted: the connection would not be private.
+     */
+    case CertificateInvalid
     /**
      * The server (or where its address leads) doesn't use https, and isn't on this machine:
      * a password or access token sent there could be read on the way.
      */
     case InsecureServer
     /**
-     * The server doesn't offer the sync Xenia needs (simplified sliding sync).
-     */
-    case SlidingSyncUnsupported
-    /**
      * The server only allows signing in through a web page (OIDC), which this build can't do.
      */
     case PasswordLoginUnsupported
     /**
-     * Something needed a signed-in client and there isn't one.
+     * Something needed a signed-in account and this one isn't.
      */
     case NotSignedIn
     /**
-     * A room, event or person that isn't known here.
+     * No account with that ID on this device (removed meanwhile, say).
+     */
+    case UnknownAccount
+    /**
+     * The account's network can't do this. `AccountCapabilities` says beforehand.
+     */
+    case Unsupported
+    /**
+     * A conversation, message or person that isn't known here.
      */
     case NotFound
     /**
@@ -12942,10 +15522,6 @@ enum XeniaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      * The server wants the account password before it does this (signing out another device).
      */
     case PasswordRequired
-    /**
-     * The recovery key didn't unlock the backup.
-     */
-    case InvalidRecoveryKey
     /**
      * The server (or a proxy in front of it) refused something for its size (`M_TOO_LARGE`,
      * HTTP 413).
@@ -12961,6 +15537,30 @@ enum XeniaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case PhotoNotAccepted(message: String
     )
+    /**
+     * The server doesn't let new accounts be created from an app.
+     */
+    case RegistrationClosed
+    /**
+     * Someone already has that username on that server.
+     */
+    case UsernameTaken
+    /**
+     * The server wants a stronger password.
+     */
+    case WeakPassword
+    /**
+     * The invitation (a link or a scanned code) is malformed, used up or expired.
+     */
+    case InviteInvalid
+    /**
+     * The server doesn't offer the sync Xenia needs (simplified sliding sync).
+     */
+    case SlidingSyncUnsupported
+    /**
+     * The recovery key didn't unlock the backup.
+     */
+    case InvalidRecoveryKey
     /**
      * Anything else. `message` is for logs, not for people.
      */
@@ -12999,25 +15599,32 @@ public struct FfiConverterTypeXeniaError: FfiConverterRustBuffer {
         case 2: return .UserDeactivated
         case 3: return .RateLimited
         case 4: return .ServerUnreachable
-        case 5: return .NotAMatrixServer
-        case 6: return .InsecureServer
-        case 7: return .SlidingSyncUnsupported
+        case 5: return .NotAServer
+        case 6: return .CertificateInvalid
+        case 7: return .InsecureServer
         case 8: return .PasswordLoginUnsupported
         case 9: return .NotSignedIn
-        case 10: return .NotFound
-        case 11: return .Forbidden(
+        case 10: return .UnknownAccount
+        case 11: return .Unsupported
+        case 12: return .NotFound
+        case 13: return .Forbidden(
             message: try FfiConverterString.read(from: &buf)
             )
-        case 12: return .PasswordRequired
-        case 13: return .InvalidRecoveryKey
-        case 14: return .TooLarge
-        case 15: return .ProfileChangeDisabled(
+        case 14: return .PasswordRequired
+        case 15: return .TooLarge
+        case 16: return .ProfileChangeDisabled(
             message: try FfiConverterString.read(from: &buf)
             )
-        case 16: return .PhotoNotAccepted(
+        case 17: return .PhotoNotAccepted(
             message: try FfiConverterString.read(from: &buf)
             )
-        case 17: return .Generic(
+        case 18: return .RegistrationClosed
+        case 19: return .UsernameTaken
+        case 20: return .WeakPassword
+        case 21: return .InviteInvalid
+        case 22: return .SlidingSyncUnsupported
+        case 23: return .InvalidRecoveryKey
+        case 24: return .Generic(
             message: try FfiConverterString.read(from: &buf)
             )
 
@@ -13048,15 +15655,15 @@ public struct FfiConverterTypeXeniaError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(4))
         
         
-        case .NotAMatrixServer:
+        case .NotAServer:
             writeInt(&buf, Int32(5))
         
         
-        case .InsecureServer:
+        case .CertificateInvalid:
             writeInt(&buf, Int32(6))
         
         
-        case .SlidingSyncUnsupported:
+        case .InsecureServer:
             writeInt(&buf, Int32(7))
         
         
@@ -13068,39 +15675,67 @@ public struct FfiConverterTypeXeniaError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(9))
         
         
-        case .NotFound:
+        case .UnknownAccount:
             writeInt(&buf, Int32(10))
         
         
-        case let .Forbidden(message):
+        case .Unsupported:
             writeInt(&buf, Int32(11))
+        
+        
+        case .NotFound:
+            writeInt(&buf, Int32(12))
+        
+        
+        case let .Forbidden(message):
+            writeInt(&buf, Int32(13))
             FfiConverterString.write(message, into: &buf)
             
         
         case .PasswordRequired:
-            writeInt(&buf, Int32(12))
-        
-        
-        case .InvalidRecoveryKey:
-            writeInt(&buf, Int32(13))
-        
-        
-        case .TooLarge:
             writeInt(&buf, Int32(14))
         
         
-        case let .ProfileChangeDisabled(message):
+        case .TooLarge:
             writeInt(&buf, Int32(15))
-            FfiConverterString.write(message, into: &buf)
-            
         
-        case let .PhotoNotAccepted(message):
+        
+        case let .ProfileChangeDisabled(message):
             writeInt(&buf, Int32(16))
             FfiConverterString.write(message, into: &buf)
             
         
-        case let .Generic(message):
+        case let .PhotoNotAccepted(message):
             writeInt(&buf, Int32(17))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case .RegistrationClosed:
+            writeInt(&buf, Int32(18))
+        
+        
+        case .UsernameTaken:
+            writeInt(&buf, Int32(19))
+        
+        
+        case .WeakPassword:
+            writeInt(&buf, Int32(20))
+        
+        
+        case .InviteInvalid:
+            writeInt(&buf, Int32(21))
+        
+        
+        case .SlidingSyncUnsupported:
+            writeInt(&buf, Int32(22))
+        
+        
+        case .InvalidRecoveryKey:
+            writeInt(&buf, Int32(23))
+        
+        
+        case let .Generic(message):
+            writeInt(&buf, Int32(24))
             FfiConverterString.write(message, into: &buf)
             
         }
@@ -13245,6 +15880,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeMatrixAccount: FfiConverterRustBuffer {
+    typealias SwiftType = MatrixAccount?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMatrixAccount.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMatrixAccount.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypePushDecoder: FfiConverterRustBuffer {
     typealias SwiftType = PushDecoder?
 
@@ -13293,8 +15952,8 @@ fileprivate struct FfiConverterOptionTypeShareSession: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeAccount: FfiConverterRustBuffer {
-    typealias SwiftType = Account?
+fileprivate struct FfiConverterOptionTypeAccountLabel: FfiConverterRustBuffer {
+    typealias SwiftType = AccountLabel?
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
         guard let value = value else {
@@ -13302,13 +15961,37 @@ fileprivate struct FfiConverterOptionTypeAccount: FfiConverterRustBuffer {
             return
         }
         writeInt(&buf, Int8(1))
-        FfiConverterTypeAccount.write(value, into: &buf)
+        FfiConverterTypeAccountLabel.write(value, into: &buf)
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
-        case 1: return try FfiConverterTypeAccount.read(from: &buf)
+        case 1: return try FfiConverterTypeAccountLabel.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeConversationRef: FfiConverterRustBuffer {
+    typealias SwiftType = ConversationRef?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeConversationRef.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeConversationRef.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -13557,6 +16240,30 @@ fileprivate struct FfiConverterOptionTypeBody: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeEncryptionProtocol: FfiConverterRustBuffer {
+    typealias SwiftType = EncryptionProtocol?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeEncryptionProtocol.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeEncryptionProtocol.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeMatrixLink: FfiConverterRustBuffer {
     typealias SwiftType = MatrixLink?
 
@@ -13701,6 +16408,30 @@ fileprivate struct FfiConverterOptionSequenceTypeMessageHit: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeAccountId: FfiConverterRustBuffer {
+    typealias SwiftType = AccountId?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAccountId.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAccountId.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceUInt16: FfiConverterRustBuffer {
     typealias SwiftType = [UInt16]
 
@@ -13751,6 +16482,181 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeAccountInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [AccountInfo]
+
+    public static func write(_ value: [AccountInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAccountInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AccountInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AccountInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAccountInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeAccountLabel: FfiConverterRustBuffer {
+    typealias SwiftType = [AccountLabel]
+
+    public static func write(_ value: [AccountLabel], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAccountLabel.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AccountLabel] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AccountLabel]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAccountLabel.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeAccountList: FfiConverterRustBuffer {
+    typealias SwiftType = [AccountList]
+
+    public static func write(_ value: [AccountList], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAccountList.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AccountList] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AccountList]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAccountList.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCategory: FfiConverterRustBuffer {
+    typealias SwiftType = [Category]
+
+    public static func write(_ value: [Category], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCategory.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Category] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Category]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCategory.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCategoryList: FfiConverterRustBuffer {
+    typealias SwiftType = [CategoryList]
+
+    public static func write(_ value: [CategoryList], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCategoryList.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CategoryList] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CategoryList]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCategoryList.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeConversationRef: FfiConverterRustBuffer {
+    typealias SwiftType = [ConversationRef]
+
+    public static func write(_ value: [ConversationRef], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeConversationRef.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ConversationRef] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ConversationRef]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeConversationRef.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeConversationSummary: FfiConverterRustBuffer {
+    typealias SwiftType = [ConversationSummary]
+
+    public static func write(_ value: [ConversationSummary], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeConversationSummary.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ConversationSummary] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ConversationSummary]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeConversationSummary.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeDirectoryRoom: FfiConverterRustBuffer {
     typealias SwiftType = [DirectoryRoom]
 
@@ -13768,6 +16674,31 @@ fileprivate struct FfiConverterSequenceTypeDirectoryRoom: FfiConverterRustBuffer
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeDirectoryRoom.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeEncryptionIdentity: FfiConverterRustBuffer {
+    typealias SwiftType = [EncryptionIdentity]
+
+    public static func write(_ value: [EncryptionIdentity], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeEncryptionIdentity.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [EncryptionIdentity] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [EncryptionIdentity]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeEncryptionIdentity.read(from: &buf))
         }
         return seq
     }
@@ -14076,31 +17007,6 @@ fileprivate struct FfiConverterSequenceTypeRichSpan: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeRoomSummary: FfiConverterRustBuffer {
-    typealias SwiftType = [RoomSummary]
-
-    public static func write(_ value: [RoomSummary], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeRoomSummary.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RoomSummary] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [RoomSummary]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeRoomSummary.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeSasEmoji: FfiConverterRustBuffer {
     typealias SwiftType = [SasEmoji]
 
@@ -14168,6 +17074,56 @@ fileprivate struct FfiConverterSequenceTypeShareTarget: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeShareTarget.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeSnapshotAccount: FfiConverterRustBuffer {
+    typealias SwiftType = [SnapshotAccount]
+
+    public static func write(_ value: [SnapshotAccount], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeSnapshotAccount.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SnapshotAccount] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [SnapshotAccount]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeSnapshotAccount.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeSuggestedCategory: FfiConverterRustBuffer {
+    typealias SwiftType = [SuggestedCategory]
+
+    public static func write(_ value: [SuggestedCategory], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeSuggestedCategory.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SuggestedCategory] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [SuggestedCategory]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeSuggestedCategory.read(from: &buf))
         }
         return seq
     }
@@ -14347,6 +17303,71 @@ fileprivate struct FfiConverterSequenceTypeTimelineRow: FfiConverterRustBuffer {
         return seq
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeAccountId: FfiConverterRustBuffer {
+    typealias SwiftType = [AccountId]
+
+    public static func write(_ value: [AccountId], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAccountId.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AccountId] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AccountId]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAccountId.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+
+public typealias AccountId = String
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAccountId: FfiConverter {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountId {
+        return try FfiConverterString.read(from: &buf)
+    }
+
+    public static func write(_ value: AccountId, into buf: inout [UInt8]) {
+        return FfiConverterString.write(value, into: &buf)
+    }
+
+    public static func lift(_ value: RustBuffer) throws -> AccountId {
+        return try FfiConverterString.lift(value)
+    }
+
+    public static func lower(_ value: AccountId) -> RustBuffer {
+        return FfiConverterString.lower(value)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountId_lift(_ value: RustBuffer) throws -> AccountId {
+    return try FfiConverterTypeAccountId.lift(value)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeAccountId_lower(_ value: AccountId) -> RustBuffer {
+    return FfiConverterTypeAccountId.lower(value)
+}
+
 private let UNIFFI_RUST_FUTURE_POLL_READY: Int8 = 0
 private let UNIFFI_RUST_FUTURE_POLL_WAKE: Int8 = 1
 
@@ -14396,6 +17417,19 @@ fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: In
     }
 }
 /**
+ * The accounts saved on this device, in the app's order, for the extensions: read only, and
+ * never written, since only the app migrates or repairs the registry. Before the app has run
+ * the migration, the one session from before accounts shows as the account it will become.
+ */
+public func savedAccounts(secrets: SecretStore) -> [AccountLabel]  {
+    return try!  FfiConverterSequenceTypeAccountLabel.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_func_saved_accounts(
+        FfiConverterTypeSecretStore_lower(secrets),uniffiCallStatus
+    )
+})
+}
+/**
  * Reads a matrix.to or `matrix:` link; `None` for any other address.
  */
 public func parseMatrixLink(url: String) -> MatrixLink?  {
@@ -14407,26 +17441,38 @@ public func parseMatrixLink(url: String) -> MatrixLink?  {
 })
 }
 /**
+ * What a network's accounts can do once signed in, for the Add Account screen.
+ */
+public func networkCapabilities(network: Network) -> AccountCapabilities  {
+    return try!  FfiConverterTypeAccountCapabilities_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_func_network_capabilities(
+        FfiConverterTypeNetwork_lower(network),uniffiCallStatus
+    )
+})
+}
+/**
  * How `room` notifies this device, for showing in its settings.
  */
-public func effectiveNotificationMode(room: RoomSummary, roomsNotifyForAll: Bool) -> NotificationMode  {
+public func effectiveNotificationMode(room: ConversationSummary, roomsNotifyForAll: Bool) -> NotificationMode  {
     return try!  FfiConverterTypeNotificationMode_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_xenia_core_fn_func_effective_notification_mode(
-        FfiConverterTypeRoomSummary_lower(room),
+        FfiConverterTypeConversationSummary_lower(room),
         FfiConverterBool.lower(roomsNotifyForAll),uniffiCallStatus
     )
 })
 }
 /**
- * Opens the signed-in session for a notification extension, or `None` when no one is signed in
- * (a push that arrived after signing out).
+ * Opens one account's session for a notification extension, or `None` when that account isn't
+ * signed in here (a push that arrived after removing it). `account_id` is the push's account
+ * (see `push_account`); `None` opens the first Matrix account.
  */
-public func openPushDecoder(config: ClientConfig, secrets: SecretStore, `extension`: NotificationExtension)async throws  -> PushDecoder?  {
+public func openPushDecoder(config: ClientConfig, secrets: SecretStore, `extension`: NotificationExtension, accountId: AccountId?)async throws  -> PushDecoder?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_xenia_core_fn_func_open_push_decoder(FfiConverterTypeClientConfig_lower(config),FfiConverterTypeSecretStore_lower(secrets),FfiConverterTypeNotificationExtension_lower(`extension`)
+                uniffi_xenia_core_fn_func_open_push_decoder(FfiConverterTypeClientConfig_lower(config),FfiConverterTypeSecretStore_lower(secrets),FfiConverterTypeNotificationExtension_lower(`extension`),FfiConverterOptionTypeAccountId.lower(accountId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -14435,6 +17481,20 @@ public func openPushDecoder(config: ClientConfig, secrets: SecretStore, `extensi
             liftFunc: FfiConverterOptionTypePushDecoder.lift,
             errorHandler: FfiConverterTypeXeniaError_lift
         )
+}
+/**
+ * The account a push is for: the `account_id` its payload carries, when it carries one.
+ * Pushes from pushers registered before Xenia had accounts carry none; they belong to the first
+ * Matrix account, the one the migration made.
+ */
+public func pushAccount(secrets: SecretStore, payloadAccountId: String?) -> AccountLabel?  {
+    return try!  FfiConverterOptionTypeAccountLabel.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_func_push_account(
+        FfiConverterTypeSecretStore_lower(secrets),
+        FfiConverterOptionString.lower(payloadAccountId),uniffiCallStatus
+    )
+})
 }
 /**
  * Conversations whose name, address or other person matches `query`, in the order given.
@@ -14449,7 +17509,9 @@ public func filterShareTargets(targets: [ShareTarget], query: String) -> [ShareT
 })
 }
 /**
- * Opens the signed-in session for the share extension, or `None` when no one is signed in.
+ * Opens every signed-in account for the share extension, or `None` when none is signed in. An
+ * account whose stores won't open just now is left out; if none opens, the first failure is
+ * the answer.
  */
 public func openShareSession(config: ClientConfig, secrets: SecretStore)async throws  -> ShareSession?  {
     return
@@ -14635,19 +17697,28 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_xenia_core_checksum_func_saved_accounts() != 52034) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_xenia_core_checksum_func_parse_matrix_link() != 21655) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_effective_notification_mode() != 20854) {
+    if (uniffi_xenia_core_checksum_func_network_capabilities() != 18052) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_open_push_decoder() != 56167) {
+    if (uniffi_xenia_core_checksum_func_effective_notification_mode() != 25710) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_func_open_push_decoder() != 37009) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_func_push_account() != 64856) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_func_filter_share_targets() != 13469) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_open_share_session() != 17859) {
+    if (uniffi_xenia_core_checksum_func_open_share_session() != 56910) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_func_shares_from_extension() != 18559) {
@@ -14689,262 +17760,298 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_func_linkify() != 29411) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_session_changed() != 10562) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_add_notification_keyword() != 5506) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_account_changed() != 5196) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_notification_keywords() != 49803) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_connection_changed() != 33424) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_remove_notification_keyword() != 35297) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_rooms_changed() != 50429) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_account_id() != 4924) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_incoming_message() != 55940) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_public_rooms() != 47923) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_encryption_changed() != 48957) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_enable_backup() != 8350) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_verification_request() != 56811) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_encryption_status() != 36469) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_add_notification_keyword() != 40990) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_recover() != 17305) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_block() != 16782) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_reset_recovery_key() != 54628) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_blocked_people() != 64487) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_join_link() != 38169) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_blocked_user_ids() != 50368) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_joined_room() != 33241) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_clear_media_cache() != 30373) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_thread_list() != 53796) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_notification_keywords() != 19207) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_check_password() != 63530) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_remove_avatar() != 15272) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_incoming_verification() != 23778) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_remove_notification_keyword() != 10471) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_person_trust() != 19119) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_avatar() != 4562) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_rename_session() != 12864) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_storage_usage() != 48572) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_reset_encryption_identity() != 49553) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_unblock() != 12613) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_sessions() != 64171) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_accept_invite() != 53752) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_sign_out_sessions() != 16687) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_account() != 26107) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_verify_person() != 55127) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_archive_summary() != 4736) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_verify_session() != 4350) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_check_server() != 53070) {
+    if (uniffi_xenia_core_checksum_method_matrixaccount_verify_this_device() != 53024) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_count_unread() != 48095) {
+    if (uniffi_xenia_core_checksum_method_messenger_accounts() != 38770) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_create_group() != 7583) {
+    if (uniffi_xenia_core_checksum_method_messenger_add_account() != 57020) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_decline_invite() != 52927) {
+    if (uniffi_xenia_core_checksum_method_messenger_check_matrix_server() != 21508) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_default_server() != 9763) {
+    if (uniffi_xenia_core_checksum_method_messenger_default_server() != 16004) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_filter_all_rooms() != 42281) {
+    if (uniffi_xenia_core_checksum_method_messenger_matrix() != 57495) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_filter_rooms() != 26292) {
+    if (uniffi_xenia_core_checksum_method_messenger_network_changed() != 42189) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_invite() != 54713) {
+    if (uniffi_xenia_core_checksum_method_messenger_pause() != 14304) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_join() != 55484) {
+    if (uniffi_xenia_core_checksum_method_messenger_remove_account() != 56880) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_leave() != 22392) {
+    if (uniffi_xenia_core_checksum_method_messenger_reorder_accounts() != 57776) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_load_draft() != 24498) {
+    if (uniffi_xenia_core_checksum_method_messenger_resume() != 64649) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_mark_all_read() != 44685) {
+    if (uniffi_xenia_core_checksum_method_messenger_sign_in_again() != 8492) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_mark_read() != 8150) {
+    if (uniffi_xenia_core_checksum_method_messenger_start() != 51074) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_members() != 11747) {
+    if (uniffi_xenia_core_checksum_method_messenger_update_account() != 65460) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_pause() != 27203) {
+    if (uniffi_xenia_core_checksum_method_messenger_accept_invite() != 13218) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_profile() != 47037) {
+    if (uniffi_xenia_core_checksum_method_messenger_arrange_pins() != 32961) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_public_rooms() != 3914) {
+    if (uniffi_xenia_core_checksum_method_messenger_block() != 30482) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_restore() != 1986) {
+    if (uniffi_xenia_core_checksum_method_messenger_blocked_people() != 14206) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_resume() != 52024) {
+    if (uniffi_xenia_core_checksum_method_messenger_blocked_user_ids() != 25251) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_rooms() != 54015) {
+    if (uniffi_xenia_core_checksum_method_messenger_clear_media_cache() != 25801) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_save_draft() != 60639) {
+    if (uniffi_xenia_core_checksum_method_messenger_create_group() != 5639) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_search_people() != 20283) {
+    if (uniffi_xenia_core_checksum_method_messenger_decline_invite() != 17902) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_archived() != 34150) {
+    if (uniffi_xenia_core_checksum_method_messenger_encryption_identities() != 20002) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_display_name() != 5549) {
+    if (uniffi_xenia_core_checksum_method_messenger_invite() != 10914) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_favourite() != 11812) {
+    if (uniffi_xenia_core_checksum_method_messenger_join() != 22150) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_favourite_order() != 17762) {
+    if (uniffi_xenia_core_checksum_method_messenger_leave() != 47229) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_marked_unread() != 56468) {
+    if (uniffi_xenia_core_checksum_method_messenger_link_preview() != 47614) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_notification_context() != 55749) {
+    if (uniffi_xenia_core_checksum_method_messenger_load_avatar() != 64811) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_notification_mode() != 18761) {
+    if (uniffi_xenia_core_checksum_method_messenger_load_draft() != 15316) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_room_name() != 12467) {
+    if (uniffi_xenia_core_checksum_method_messenger_load_media() != 31834) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_room_topic() != 26421) {
+    if (uniffi_xenia_core_checksum_method_messenger_load_thumbnail() != 50031) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_send_read_receipts() != 11583) {
+    if (uniffi_xenia_core_checksum_method_messenger_mark_all_read() != 13279) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_show_membership_changes() != 60101) {
+    if (uniffi_xenia_core_checksum_method_messenger_mark_read() != 43601) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_sign_in() != 4523) {
+    if (uniffi_xenia_core_checksum_method_messenger_members() != 60328) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_sign_out() != 19979) {
+    if (uniffi_xenia_core_checksum_method_messenger_mentions() != 52706) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_start_direct_chat() != 32399) {
+    if (uniffi_xenia_core_checksum_method_messenger_profile() != 38675) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_unread_total() != 8827) {
+    if (uniffi_xenia_core_checksum_method_messenger_register_push() != 48686) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_enable_backup() != 44450) {
+    if (uniffi_xenia_core_checksum_method_messenger_remove_avatar() != 35276) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_encryption_status() != 37082) {
+    if (uniffi_xenia_core_checksum_method_messenger_save_draft() != 46376) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_recover() != 24976) {
+    if (uniffi_xenia_core_checksum_method_messenger_save_media() != 24404) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_reset_recovery_key() != 51856) {
+    if (uniffi_xenia_core_checksum_method_messenger_search_messages() != 56445) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_join_link() != 19459) {
+    if (uniffi_xenia_core_checksum_method_messenger_search_people() != 34259) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_joined_room() != 41341) {
+    if (uniffi_xenia_core_checksum_method_messenger_send_message() != 38771) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_link_preview() != 45295) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_archived() != 9288) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_load_avatar() != 10045) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_avatar() != 47911) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_load_media() != 47573) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_conversation_encryption() != 9877) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_load_thumbnail() != 39445) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_conversation_name() != 54279) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_save_media() != 9472) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_conversation_topic() != 29309) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_mentions() != 29901) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_display_name() != 44215) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_register_pusher() != 43050) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_identity_trust() != 53240) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_unregister_pusher() != 39978) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_marked_unread() != 3434) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_search_messages() != 33397) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_notification_mode() != 14127) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_thread_list() != 37548) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_pinned() != 52136) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_send_message() != 1928) {
+    if (uniffi_xenia_core_checksum_method_messenger_start_direct_chat() != 32604) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_timeline() != 11100) {
+    if (uniffi_xenia_core_checksum_method_messenger_storage_usage() != 8396) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_check_password() != 9728) {
+    if (uniffi_xenia_core_checksum_method_messenger_timeline() != 46232) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_incoming_verification() != 43952) {
+    if (uniffi_xenia_core_checksum_method_messenger_unblock() != 57022) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_person_trust() != 46885) {
+    if (uniffi_xenia_core_checksum_method_messenger_unregister_push() != 560) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_rename_session() != 41765) {
+    if (uniffi_xenia_core_checksum_method_messenger_add_category() != 27354) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_reset_encryption_identity() != 13533) {
+    if (uniffi_xenia_core_checksum_method_messenger_list_state() != 42171) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_sessions() != 32609) {
+    if (uniffi_xenia_core_checksum_method_messenger_organize_settings() != 36469) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_sign_out_sessions() != 26662) {
+    if (uniffi_xenia_core_checksum_method_messenger_remove_category() != 16749) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_verify_person() != 27080) {
+    if (uniffi_xenia_core_checksum_method_messenger_reorder_categories() != 42700) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_verify_session() != 22750) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_account_category() != 20382) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_verify_this_device() != 17139) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_list_query() != 62697) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messenger_set_notification_context() != 2928) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messenger_set_organize_mode() != 33426) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messenger_set_organize_settings() != 43952) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messenger_set_send_read_receipts() != 57751) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messenger_set_show_membership_changes() != 7490) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messenger_suggested_categories() != 2305) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messenger_update_category() != 22306) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messengerlistener_on_accounts_changed() != 37603) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messengerlistener_on_list_changed() != 58060) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messengerlistener_on_incoming_message() != 44421) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messengerlistener_on_encryption_changed() != 64096) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messengerlistener_on_verification_request() != 20344) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_secretstore_load() != 52781) {
@@ -14954,6 +18061,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_secretstore_delete() != 45942) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_pushdecoder_account() != 8997) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_pushdecoder_describe() != 25924) {
@@ -14977,10 +18087,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_messagesearch_cancel() != 11964) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_messagesearch_coverage() != 32039) {
+    if (uniffi_xenia_core_checksum_method_messagesearch_coverage() != 49895) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_messagesearch_next_batch() != 35509) {
+    if (uniffi_xenia_core_checksum_method_messagesearch_next_batch() != 18650) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_pendingshare_hand_off() != 55904) {
@@ -14995,13 +18105,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_pendingshare_send() != 28115) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_sharesession_conversations() != 37325) {
+    if (uniffi_xenia_core_checksum_method_sharesession_accounts() != 6249) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_sharesession_load_avatar() != 32330) {
+    if (uniffi_xenia_core_checksum_method_sharesession_conversations() != 42369) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_sharesession_prepare() != 60392) {
+    if (uniffi_xenia_core_checksum_method_sharesession_load_avatar() != 34015) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_sharesession_prepare() != 36419) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_threadlist_load_more() != 36402) {
@@ -15010,70 +18123,73 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_threadlistlistener_on_update() != 26694) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_create_poll() != 5936) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_delete() != 53549) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_edit() != 60031) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_editable_text() != 46420) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_end_poll() != 43256) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_expand_notes() != 23127) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_forward() != 61570) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_load_newer() != 63179) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_load_older() != 48147) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_mark_read() != 25893) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_permalink() != 39002) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_read_receipts() != 18050) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_report() != 28095) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_retry() != 57971) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_send() != 60228) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_send_attachment() != 37547) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_set_pinned() != 26907) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_set_typing() != 16531) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_toggle_reaction() != 35707) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_vote() != 28361) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_xenia_core_checksum_method_timelinelistener_on_update() != 20809) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_timelinelistener_on_typing() != 58652) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_conversation() != 10536) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_create_poll() != 60644) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_delete() != 54389) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_edit() != 38495) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_editable_text() != 16671) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_end_poll() != 40497) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_expand_notes() != 6882) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_forward() != 4229) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_load_newer() != 58610) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_load_older() != 14752) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_mark_read() != 2640) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_permalink() != 55658) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_read_receipts() != 2713) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_report() != 52370) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_retry() != 32770) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_send() != 40060) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_send_attachment() != 44756) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_set_pinned() != 53584) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_set_typing() != 17929) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_toggle_reaction() != 3439) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_vote() != 9270) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_verification_accept() != 61653) {
@@ -15094,11 +18210,11 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_verificationlistener_on_state() != 31469) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_constructor_xeniaclient_new() != 48705) {
+    if (uniffi_xenia_core_checksum_constructor_messenger_new() != 6107) {
         return InitializationResult.apiChecksumMismatch
     }
 
-    uniffiCallbackInitClientListener()
+    uniffiCallbackInitMessengerListener()
     uniffiCallbackInitSecretStore()
     uniffiCallbackInitThreadListListener()
     uniffiCallbackInitTimelineListener()
