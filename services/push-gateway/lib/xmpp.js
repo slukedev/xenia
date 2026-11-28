@@ -95,9 +95,11 @@ export function replayCache(limit = MAX_SEEN) {
   };
 }
 
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
 /** Field types before anything else is believed: strings without line breaks, integers. */
 function wellFormed(body) {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  if (!isObject(body)) return false;
   if (Object.keys(body).some((k) => !FIELDS.has(k))) return false;
   const text = (v) => typeof v === 'string' && v.length <= 4096 && !/[\r\n]/.test(v);
   const optionalText = (v) => v == null || text(v);
@@ -152,6 +154,8 @@ export function apnsWake(body) {
 export async function relay(request, { relays, seen, throttle, send, now = Date.now(), log = console }) {
   if (!(request.size <= MAX_BODY_BYTES)) return { status: 413, body: { error: 'Too large' } };
   const body = request.body;
+  // Not a 4xx: Quark forgets a device over those, and a newer format is no fault of the device.
+  if (isObject(body) && body.v !== 1) return { status: 501, body: { error: 'Unsupported wake-up version' } };
   if (!wellFormed(body)) return { status: 400, body: { error: 'Malformed wake-up' } };
   const secret = relays.get(body.key);
   // One answer for an unknown relay and a bad signature, so neither can be probed for.

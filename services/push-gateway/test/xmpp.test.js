@@ -142,7 +142,8 @@ test('oversized, malformed and unservable requests never reach Apple', async () 
   assert.equal((await relay(signed({ ...wake(), extra: 'field' }), deps(send))).status, 400);
   assert.equal((await relay(signed(wake({ account: 'line\nbreak' })), deps(send))).status, 400);
   assert.equal((await relay(signed(wake({ count: -1 })), deps(send))).status, 400);
-  assert.equal((await relay(signed(wake({ v: 2 })), deps(send))).status, 400);
+  assert.equal((await relay(signed(wake({ v: 2 })), deps(send))).status, 501, 'a newer format is retried, never a reason to forget the device');
+  assert.equal((await relay(signed(wake({ v: undefined })), deps(send))).status, 501);
   assert.equal((await relay(signed(wake({ platform: 'fcm', token: 'eeDX:APA91b' })), deps(send))).status, 422);
   assert.equal((await relay(signed(wake({ token: '../../3/device/x' })), deps(send))).status, 400);
   assert.equal((await relay(signed(wake({ topic: 'im.vector.app' })), deps(send))).status, 400);
