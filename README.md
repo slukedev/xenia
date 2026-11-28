@@ -24,6 +24,8 @@
   <img src="docs/images/iphone-settings.png" width="200" alt="Settings on iPhone">
 </p>
 
+<p align="center">These screenshots predate the multi-account redesign: they show Xenia with a single Matrix account.</p>
+
 Add your Matrix and XMPP accounts, as many as you have, and read them as one list or one
 account at a time. More networks can follow on the same design. Xenia works with any modern XMPP
 server, and especially well with [Quark](https://github.com/slukedev/quark), a Rust XMPP server.
@@ -52,8 +54,11 @@ Windows and Linux can follow on the same core (see [docs/PLATFORMS.md](docs/PLAT
 - **XMPP**, through Xenia's own engine: stream management with resumption, carbons, message
   archives (MAM), group chats (MUC) with bookmarks, HTTP upload, reactions, replies, corrections,
   retraction and moderation, delivery receipts and read markers, typing, avatars, blocking and
-  message styling. Sign in with an address and password; the server is found from the address.
-  The full list of XEPs is in [crates/xenia-xmpp](crates/xenia-xmpp/README.md).
+  message styling. Sign in with an address and password (the server is found from the
+  address), or create an account on a server that allows it, by hand or from an invitation
+  link or QR code. Scan Code on iPhone, or Use Invitation on the Mac, also reads contact codes,
+  and each account has its own contact code to share. `xmpp:` links open in Xenia. The full
+  list of XEPs is in [crates/xenia-xmpp](crates/xenia-xmpp/README.md).
 - **Quark.** Xenia's XMPP tests run against Quark, and Quark's push app server (on
   `push.<domain>`) relays wake-ups to Xenia's gateway, so Xenia can notify you while it's
   closed.
@@ -115,9 +120,12 @@ Windows and Linux can follow on the same core (see [docs/PLATFORMS.md](docs/PLAT
   conversation isn't sent in the clear. It's built on Signal's libsignal v0.74.1, vendored with small
   patches, and tested against Gajim's OMEMO implementation. Files in encrypted chats are
   encrypted with AES-256-GCM as they upload and shared as `aesgcm://` links.
-- **Encrypted or not.** An open lock on the name at the top says a conversation isn't end-to-end
-  encrypted, and its details say which protocol protects it (Megolm or OMEMO) and, with several
-  accounts, which account it's sent from.
+- **Encrypted or not.** A lock on the name at the top, closed or open, says whether a
+  conversation is end-to-end encrypted, and opens its encryption: which protocol protects it
+  (Megolm or OMEMO), with several accounts which account it's sent from, and on XMPP every
+  device of the people in it and of yours, with its fingerprint. Accept, verify or refuse each
+  device there. A new device holds up a send until you decide on it, and an XMPP chat's
+  encryption can be turned off and on.
 
 ### Notifications
 
@@ -125,16 +133,17 @@ Windows and Linux can follow on the same core (see [docs/PLATFORMS.md](docs/PLAT
   count of every account, and follow your settings. On Matrix they also follow your keywords and
   clear once a conversation is read on another device.
 - **Push while Xenia is closed**, with no message text in the push: a Matrix server pushes IDs
-  only, and an XMPP push server only says that something arrived. For Matrix, a Notification
-  Service Extension fetches the message and decrypts it on the device, and on iPhone, pulling a
-  notification down shows the conversation and lets you reply there.
+  only, and an XMPP push server only says that something arrived. A Notification Service
+  Extension fetches what arrived and decrypts it on the device, for Matrix and XMPP alike, and
+  on iPhone, pulling a notification down shows the conversation and lets you reply there.
 
 ### iPhone and Mac extras
 
 - **Share** (iPhone): Xenia is in the share sheet. Send text, links, photos, videos and files to
   a conversation in any account, with a message, and the conversations you write to most are
-  suggested in the sheet's top row. Anything too large to upload from the share sheet is sent
-  the next time you open Xenia.
+  suggested in the sheet's top row. Anything too large to upload from the share sheet, or for
+  an XMPP account Xenia is running, is handed to Xenia, which sends it at once if it's running
+  and otherwise the next time you open it.
 - **iCloud** keeps settings the same on every device. With Sign In on Your Other Devices, a new
   Mac or iPhone signs in to your Matrix accounts by itself and unlocks with the recovery key from
   iCloud Keychain.
@@ -235,8 +244,8 @@ done
 ```
 
 In Xenia, choose XMPP on the welcome screen (or Settings > Accounts > Add Account) and sign in
-as `luke@localhost` with that password.
-`invite.create` (`{"host":"localhost","role":"member","days":1}`) makes an invite link, and
+as `luke@localhost` with that password. With `sign_up = "open"`, Create Account makes new
+accounts there too. `invite.create` (`{"host":"localhost","role":"member","days":1}`) makes an invite link, and
 Quark's [docs/config.md](https://github.com/slukedev/quark/blob/main/docs/config.md) covers the
 rest of its settings, including its push app server.
 
@@ -331,38 +340,39 @@ test.
 
 ## Known limits
 
-- **Push gateway:** Xenia's builds push through Xenia's gateway (`services/push-gateway`, on
+- Push gateway: Xenia's builds push through Xenia's gateway (`services/push-gateway`, on
   Vercel), which holds the APNs key. A fork that ships under its own bundle ID needs its own
   gateway and key; see [its README](services/push-gateway/README.md).
-- **XMPP push** needs the account's server to offer a push app server that relays to Xenia's
+- XMPP push needs the account's server to offer a push app server that relays to Xenia's
   gateway, as Quark's does once the gateway has its relay secret (see
   [the gateway's README](services/push-gateway/README.md#xmpp)). An account on a server without
   one gets no pushes, so Xenia notifies for it only while it runs.
-  XMPP pushes say only "New Message" for now: the core can fetch and decrypt what arrived
-  (`fetch_new_messages`), but the notification extension doesn't call it yet.
-- **XMPP sign-up:** the engine can create accounts (in-band registration, invite links and QR
-  codes), but the app's Create Account and Scan Code aren't switched on yet. Sign in with an
-  account you already have.
-- **OMEMO:** only version 0.3 for now, not OMEMO 2 (`urn:xmpp:omemo:2`). The app doesn't list
-  a contact's OMEMO devices or their fingerprints yet, so new devices are trusted as they appear
-  (Blind Trust Before Verification).
-- **Silencing pushes:** without Apple's notification filtering entitlement, a pushed message the
+- OMEMO: only version 0.3, not OMEMO 2 (`urn:xmpp:omemo:2`).
+- Forwarding stays within the message's account: a message can't be forwarded to a conversation
+  in another account.
+- XMPP read state: with Send Read Receipts off, Xenia sends no read markers, so what you've read
+  isn't synced to your other XMPP devices either.
+- XMPP group names: only a group's owners can rename it for everyone (XEP-0045). Anyone else's
+  rename changes only the name they see, and Details says so.
+- Vendored libsignal: its post-quantum code (Kyber and SPQR) pulls in `libcrux-sha3`, which
+  has open security advisories. OMEMO 0.3 never reaches those code paths.
+- Silencing pushes: without Apple's notification filtering entitlement, a pushed message the
   device's settings keep quiet still lands in Notification Center, silently. See
   [docs/notification-filtering-request.md](docs/notification-filtering-request.md).
-- **Mac push** needs a team-signed build. Local Mac debug builds notify only while Xenia runs
+- Mac push needs a team-signed build. Local Mac debug builds notify only while Xenia runs
   (Open at Login in Settings keeps it running after a restart).
-- **Mac notifications while Xenia is quit** say only "New Message". macOS 27.2 kills notification
+- Mac notifications while Xenia is quit say only "New Message". macOS 27.2 kills notification
   service extensions in native Mac apps for "sluggish startup" before their code runs (one built
   with Mac Catalyst works). This is a macOS bug, and I've reported it to Apple through Feedback
   Assistant. While Xenia runs, even with its windows closed, notifications show the full message.
-- **Sharing on the Mac:** Xenia isn't in the Mac's share menu yet; the share extension is
+- Sharing on the Mac: Xenia isn't in the Mac's share menu yet; the share extension is
   iPhone only.
-- **Web sign-in:** Matrix servers that only allow signing in through their website (OIDC-only)
+- Web sign-in: Matrix servers that only allow signing in through their website (OIDC-only)
   aren't supported yet. Xenia says so on the sign-in screen before you try.
-- **Search history:** Search Everything's message index fills as this device receives and
+- Search history: Search Everything's message index fills as this device receives and
   decrypts messages; on Matrix, Search in Conversation reads further back by walking the
   conversation's history, which takes longer in very long encrypted conversations.
-- **Mac debug builds** are signed to run locally, so they keep the session in a file in the app's
+- Mac debug builds are signed to run locally, so they keep the session in a file in the app's
   container instead of the Keychain, and settings sync and iCloud sign-in work in release builds
   only.
 

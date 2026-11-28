@@ -45,9 +45,11 @@ xenia-xmpp). On Android it trusts the system's certificates only once it's initi
 app's context from JNI and its Android component is in the Gradle build (the Matrix SDK's FFI
 crate shows how).
 
-XMPP finds servers through SRV records with hickory, which reads the system's resolver
-configuration. Where it can't, Xenia connects to the domain itself on ports 5223 and 5222, so
-check that servers which rely on SRV records are found on the new platform.
+XMPP finds servers through SRV records. A platform can pass its own lookup as
+`ClientConfig.srv_resolver` (the Apple apps use dnssd, since iOS doesn't let the core read the
+system's DNS settings); without one, the core uses hickory, which reads the system's resolver
+configuration. Where neither finds records, Xenia connects to the domain itself on ports 5223
+and 5222, so check that servers which rely on SRV records are found on the new platform.
 
 ## Windows (WinUI 3)
 
@@ -70,7 +72,8 @@ are). Use `libsecret` for the `SecretStore`.
 
 - [ ] Secret store, listener bridge, and the words for every enum.
 - [ ] Add Account for each network (Matrix with the live server check, XMPP with an address and
-      password), restore, sign in again, remove with its warning.
+      password, Create Account and invitation links or QR codes), restore, sign in again, remove
+      with its warning.
 - [ ] Settings > Accounts (name, color, symbol, category, order) and Organize: Together with the
       category buttons, and By Account with a page per account.
 - [ ] The lists: filters (All, Unread, Pinned; Chats, Rooms or both), find, archive, invites,
@@ -78,7 +81,12 @@ are). Use `libsecret` for the `SecretStore`.
 - [ ] Conversation: rows, composer with mentions, replies, edits, reactions, attachments.
 - [ ] Threads, search, new message and group, browse rooms, details.
 - [ ] Settings: accounts, notifications, privacy, and for Matrix chat backup and devices.
+- [ ] For XMPP: each conversation's devices with their fingerprints and trust, the New Devices
+      question when `XeniaError::UndecidedDevices` holds up a send, and the account's contact
+      code.
 - [ ] Notifications from `on_incoming_message`, with reply and mark as read.
 - [ ] Sharing into Xenia from other apps: the platform's share target opens the session with
-      `open_share_session` and sends through `ShareSession::prepare` and `PendingShare::send`;
-      the app sends what was handed over by itself (the core does this when a session starts).
+      `open_share_session` and sends through `ShareSession::prepare` and `PendingShare::send`.
+      What comes back `HandedOff` goes out when the app's accounts connect; a running app sends
+      it at once when told, through `Messenger::send_handed_off` (Apple uses the Darwin
+      notification `dev.xenia.outbox`).
