@@ -25,7 +25,7 @@ extension ConversationSummary {
             isMarkedUnread: false, isMuted: muted, notificationMode: muted ? .mute : .allMessages, hasOwnNotificationMode: muted,
             isUnread: unread != .none || invite, unreadKind: invite ? .unread : unread, pinnedEventIds: [],
             preview: invite ? .invite(inviter: "Maya Okafor") : preview,
-            timestampMs: timestampMs, draft: draft, lastSendState: nil
+            timestampMs: timestampMs, draft: draft, lastSendState: nil, renamesOnlyForMe: false
         )
     }
 }

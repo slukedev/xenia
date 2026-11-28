@@ -18,7 +18,7 @@ private func summary(
         isMarkedUnread: false, isMuted: false, notificationMode: .allMessages, hasOwnNotificationMode: false,
         isUnread: unread, unreadKind: unread ? .unread : .none, pinnedEventIds: [],
         preview: .message(sender: nil, body: .text(text: ""), mentionsMe: false, isOwn: false),
-        timestampMs: timestamp, draft: nil, lastSendState: nil
+        timestampMs: timestamp, draft: nil, lastSendState: nil, renamesOnlyForMe: false
     )
 }
 
