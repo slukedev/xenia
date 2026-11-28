@@ -14,17 +14,18 @@ use crate::{
     account::Inner,
     error::{Result, XmppError},
     models::{DeviceTrust, EncryptionError, MessageEncryption, UndecidedDevice},
-    payloads::StoreHint,
+    payloads::{NS_FALLBACK, NS_REPLY, NS_RETRACT, StoreHint},
 };
 
 /// The namespace of OMEMO 0.3 payloads.
 pub(crate) const NS_OMEMO: &str = "eu.siacs.conversations.axolotl";
 
 /// What an incoming `<encrypted/>` element held.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Decoded {
-    /// The text, and who sent it.
-    Text { text: String, encryption: MessageEncryption },
+    /// The text, and who sent it. An OMEMO 2 message also brings the elements its envelope
+    /// protects ([`PROTECTED`]): only those count for it, never the copies beside it.
+    Text { text: Option<String>, encryption: MessageEncryption, content: Option<Vec<Element>> },
     /// A key-transport or empty message: it moved a session along and has nothing to show.
     KeyTransport,
     /// Already decrypted once (an archive replay of a live message, or the other way round).
@@ -33,8 +34,26 @@ pub(crate) enum Decoded {
     /// Our own message, sent from this device: we don't encrypt for ourselves, the stored copy
     /// has the text.
     FromThisDevice,
+    /// Encrypted for other devices only: this one wasn't among them.
+    NotForThisDevice,
     /// Couldn't be read here; shown as such.
     Failed,
+}
+
+/// The elements an OMEMO 2 message carries inside its SCE envelope rather than beside it, so
+/// that whoever relays it can't change or point elsewhere what was encrypted: corrections,
+/// replies and their fallbacks, retractions and reactions. Other elements in an envelope are
+/// ignored.
+pub(crate) const PROTECTED: &[(&str, &str)] = &[
+    ("replace", xmpp_parsers::ns::MESSAGE_CORRECT),
+    ("reply", NS_REPLY),
+    ("fallback", NS_FALLBACK),
+    ("retract", NS_RETRACT),
+    ("reactions", xmpp_parsers::ns::REACTIONS),
+];
+
+fn is_protected(element: &Element) -> bool {
+    PROTECTED.iter().any(|(name, ns)| element.is(*name, *ns))
 }
 
 /// Who a message was addressed to, which an OMEMO 2 envelope must agree with: the room for
@@ -53,7 +72,27 @@ pub(crate) fn is_encrypted(message: &Message) -> bool {
 /// Decrypts a message's OMEMO element from `sender` (their bare address; ours for copies of
 /// what our other devices sent). A message can carry both versions, each for some of the
 /// devices; the one with a key for this device is read, OMEMO 2 first.
-pub(crate) async fn decrypt(inner: &Arc<Inner>, sender: &BareJid, message: &Message, to: &Addressing) -> Decoded {
+///
+/// Also says whether the message has an OMEMO 2 element for (or from) this device: then what
+/// it protects counts only from inside the envelope, even when that can't be read (again).
+pub(crate) async fn decrypt(
+    inner: &Arc<Inner>,
+    sender: &BareJid,
+    message: &Message,
+    to: &Addressing,
+) -> (Decoded, bool) {
+    let own_id = inner.omemo.device_id();
+    let enveloped = message
+        .payloads
+        .iter()
+        .find(|p| p.is("encrypted", v2::NS))
+        .filter(|_| inner.config.omemo2)
+        .and_then(|element| v2::Encrypted::try_from(element.clone()).ok())
+        .is_some_and(|e| e.key_for(inner.me(), own_id).is_some() || (sender == inner.me() && e.sid == own_id));
+    (decode(inner, sender, message, to).await, enveloped)
+}
+
+async fn decode(inner: &Arc<Inner>, sender: &BareJid, message: &Message, to: &Addressing) -> Decoded {
     let own_id = inner.omemo.device_id();
     let current = message
         .payloads
@@ -61,47 +100,42 @@ pub(crate) async fn decrypt(inner: &Arc<Inner>, sender: &BareJid, message: &Mess
         .find(|p| p.is("encrypted", v2::NS))
         .filter(|_| inner.config.omemo2)
         .map(|element| v2::Encrypted::try_from(element.clone()));
-    if let Some(Ok(encrypted)) = &current {
-        if sender == inner.me() && encrypted.sid == own_id {
-            return Decoded::FromThisDevice;
-        }
-        if encrypted.key_for(inner.me(), own_id).is_some() {
-            return decrypt_v2(inner, sender, encrypted, to).await;
-        }
-    }
-    let legacy = message.payloads.iter().find(|p| p.is("encrypted", NS_OMEMO));
-    // A message without payload for other devices (an empty message answering a session, seen
-    // as a carbon or in the archive) has nothing for this one.
-    let no_payload = current.as_ref().is_none_or(|parsed| matches!(parsed, Ok(e) if e.payload.is_none()))
-        && legacy.is_none_or(|element| element.get_child("payload", NS_OMEMO).is_none());
-    let legacy_for_us = legacy.is_some_and(|element| {
-        parse_encrypted(element.clone(), inner.omemo.config())
-            .is_ok_and(|encrypted| encrypted.header.keys.iter().any(|key| key.rid == own_id))
-    });
-    if no_payload && !legacy_for_us {
-        return Decoded::KeyTransport;
-    }
-    match legacy {
-        Some(element) => decrypt_v03(inner, sender, element).await,
-        None => {
-            if matches!(current, Some(Err(_))) {
-                tracing::info!("dropping a malformed OMEMO 2 element");
-            }
-            Decoded::Failed
-        }
-    }
-}
-
-async fn decrypt_v03(inner: &Arc<Inner>, sender: &BareJid, element: &Element) -> Decoded {
-    let omemo = &inner.omemo;
-    let Ok(encrypted) = parse_encrypted(element.clone(), omemo.config()) else {
-        tracing::info!("dropping a malformed OMEMO element");
-        return Decoded::Failed;
-    };
-    if sender == inner.me() && encrypted.header.sid == omemo.device_id() {
+    let legacy = message
+        .payloads
+        .iter()
+        .find(|p| p.is("encrypted", NS_OMEMO))
+        .map(|element| parse_encrypted(element.clone(), inner.omemo.config()));
+    let from_this_device = sender == inner.me()
+        && (matches!(&current, Some(Ok(e)) if e.sid == own_id)
+            || matches!(&legacy, Some(Ok(e)) if e.header.sid == own_id));
+    if from_this_device {
         return Decoded::FromThisDevice;
     }
-    let decrypted = omemo.decrypt(sender, &encrypted).await;
+    if let Some(Ok(encrypted)) = &current
+        && encrypted.key_for(inner.me(), own_id).is_some()
+    {
+        return decrypt_v2(inner, sender, encrypted, to).await;
+    }
+    if let Some(Ok(encrypted)) = &legacy
+        && encrypted.header.keys.iter().any(|key| key.rid == own_id)
+    {
+        return decrypt_v03(inner, sender, encrypted).await;
+    }
+    if matches!(current, Some(Err(_))) || matches!(legacy, Some(Err(_))) {
+        tracing::info!("dropping a malformed OMEMO element");
+        return Decoded::Failed;
+    }
+    // A message without payload for other devices (an empty message answering a session, seen
+    // as a carbon or in the archive) has nothing for this one.
+    // An OMEMO 2 element counts here even when this device doesn't speak OMEMO 2.
+    let payload =
+        message.payloads.iter().any(|p| p.is("encrypted", v2::NS) && p.get_child("payload", v2::NS).is_some())
+            || matches!(&legacy, Some(Ok(e)) if e.payload.is_some());
+    if payload { Decoded::NotForThisDevice } else { Decoded::KeyTransport }
+}
+
+async fn decrypt_v03(inner: &Arc<Inner>, sender: &BareJid, encrypted: &xenia_omemo::Encrypted) -> Decoded {
+    let decrypted = inner.omemo.decrypt(sender, encrypted).await;
     match after_decryption(inner, sender, encrypted.header.sid, Version::V03, decrypted) {
         Ok((plaintext, info)) => text(plaintext, info),
         Err(decoded) => decoded,
@@ -124,11 +158,13 @@ async fn decrypt_v2(inner: &Arc<Inner>, sender: &BareJid, encrypted: &v2::Encryp
             return Decoded::Failed;
         }
     };
-    match envelope.body_text() {
-        Some(body) => text(body.into_bytes(), info),
-        // An envelope without a body (XEP-0384's empty SCE payload) shows nothing.
-        None => Decoded::KeyTransport,
+    let body = envelope.body_text();
+    let content: Vec<Element> = envelope.content.into_iter().filter(is_protected).collect();
+    // An envelope with neither (XEP-0384's empty SCE payload) shows nothing.
+    if body.is_none() && content.is_empty() {
+        return Decoded::KeyTransport;
     }
+    Decoded::Text { text: body, encryption: encryption(info), content: Some(content) }
 }
 
 /// What a successful decryption said about the sender, for the message's marks.
@@ -138,16 +174,13 @@ struct DecryptedInfo {
     trust: DeviceTrust,
 }
 
+fn encryption(info: DecryptedInfo) -> MessageEncryption {
+    MessageEncryption { sender_device: Some(info.sender_device), sender_trust: Some(info.trust), failed: false }
+}
+
 fn text(plaintext: Vec<u8>, info: DecryptedInfo) -> Decoded {
     match String::from_utf8(plaintext) {
-        Ok(text) => Decoded::Text {
-            text,
-            encryption: MessageEncryption {
-                sender_device: Some(info.sender_device),
-                sender_trust: Some(info.trust),
-                failed: false,
-            },
-        },
+        Ok(text) => Decoded::Text { text: Some(text), encryption: encryption(info), content: None },
         Err(_) => Decoded::Failed,
     }
 }
@@ -275,16 +308,41 @@ pub(crate) fn conversation_version(accounts: &[(BareJid, Devices)]) -> Version {
     if recipients.v03.is_empty() && !recipients.v2.is_empty() { Version::V2 } else { Version::V03 }
 }
 
-/// Encrypts `text` for every device of `recipients` and our own other devices; `addressee` is
-/// the account or room the message goes to. Returns the `<encrypted/>` elements (one per
-/// version used) and the version for the hint. Fails rather than leave anyone out silently:
-/// no devices, only unusable ones, or new devices waiting for the person's decision.
+/// Who an encrypted stanza is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Every device: a message, whose OMEMO 0.3 payload is its body.
+    Everyone,
+    /// OMEMO 2 devices only: a stanza without a body of its own (a retraction, reactions),
+    /// which OMEMO 0.3 devices read from the copies of its elements beside the encryption.
+    Omemo2Only,
+}
+
+/// An encrypted stanza's OMEMO elements.
+#[derive(Debug)]
+pub(crate) struct Sealed {
+    /// The `<encrypted/>` elements, one per version used.
+    pub elements: Vec<Element>,
+    /// The version for the hint.
+    pub version: Version,
+    /// Some devices read the stanza through OMEMO 0.3 (or, for [`Reach::Omemo2Only`], not
+    /// encrypted at all): the protected elements must go beside the encryption too.
+    pub legacy: bool,
+}
+
+/// Encrypts `body` and `content` (elements from [`PROTECTED`]) for every device of
+/// `recipients` and our own other devices; `addressee` is the account or room the message goes
+/// to. OMEMO 2 devices get both in the SCE envelope; OMEMO 0.3 devices get the body. `None`
+/// for [`Reach::Omemo2Only`] when no device has OMEMO 2. Fails rather than leave anyone out
+/// silently: no devices, only unusable ones, or new devices waiting for the person's decision.
 pub(crate) async fn encrypt(
     inner: &Arc<Inner>,
     recipients: &[BareJid],
-    text: &str,
+    body: Option<&str>,
+    content: &[Element],
     addressee: &BareJid,
-) -> Result<(Vec<Element>, Version)> {
+    reach: Reach,
+) -> Result<Option<Sealed>> {
     let mut targets = Vec::with_capacity(recipients.len() + 1);
     for jid in recipients {
         let mut devices = device_list(inner, jid, false).await.map_err(|error| unavailable(jid, error))?;
@@ -301,8 +359,26 @@ pub(crate) async fn encrypt(
     if !own.is_empty() {
         targets.push((inner.me().clone(), own));
     }
-    let plan = choose_versions(&targets);
-    let envelope = Envelope::body(text, inner.me(), addressee).seal();
+    let mut plan = choose_versions(&targets);
+    let mut legacy_elsewhere = false;
+    if reach == Reach::Omemo2Only {
+        legacy_elsewhere = !plan.v03.is_empty();
+        plan.v03.clear();
+        if plan.v2.is_empty() {
+            return Ok(None);
+        }
+    }
+    let mut envelope = match body {
+        Some(text) => Envelope::body(text, inner.me(), addressee),
+        None => Envelope {
+            content: Vec::new(),
+            from: Some(Jid::from(inner.me().clone())),
+            to: Some(Jid::from(addressee.clone())),
+        },
+    };
+    envelope.content.extend(content.iter().cloned());
+    let envelope = envelope.seal();
+    let text = body.unwrap_or_default();
     let fetcher = PepBundles { inner: inner.clone() };
     let connected = inner.link.state().is_connected();
     let outcome = inner.omemo.encrypt_message(&plan, text.as_bytes(), &envelope, &fetcher).await.map_err(|error| {
@@ -356,6 +432,7 @@ pub(crate) async fn encrypt(
             tracing::debug!(device = skipped.device.device_id, "an OMEMO device can't get this message");
         }
     }
+    let legacy = legacy_elsewhere || outcome.v03.is_some();
     let version = if outcome.v03.is_some() { Version::V03 } else { Version::V2 };
     let mut elements = Vec::with_capacity(2);
     if let Some(encrypted) = outcome.v03 {
@@ -364,7 +441,7 @@ pub(crate) async fn encrypt(
     if let Some(encrypted) = outcome.v2 {
         elements.push(encrypted.into());
     }
-    Ok((elements, version))
+    Ok(Some(Sealed { elements, version, legacy }))
 }
 
 fn unavailable(jid: &BareJid, error: XmppError) -> XmppError {

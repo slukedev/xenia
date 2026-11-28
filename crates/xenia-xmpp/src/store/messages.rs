@@ -101,6 +101,7 @@ struct RefRow {
     occupant_id: Option<String>,
     retracted: bool,
     timestamp_ms: i64,
+    encrypted: bool,
 }
 
 pub(crate) fn conversation_id(c: &Connection, jid: &str) -> rusqlite::Result<Option<i64>> {
@@ -326,11 +327,11 @@ pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusql
 fn find_ref(c: &Connection, conv: i64, kind: RefKind, id: &str) -> rusqlite::Result<Option<RefRow>> {
     let sql = match kind {
         RefKind::StanzaId => {
-            "SELECT id, outgoing, sender_jid, sender_nick, occupant_id, retracted, timestamp_ms FROM messages
+            "SELECT id, outgoing, sender_jid, sender_nick, occupant_id, retracted, timestamp_ms, encrypted FROM messages
              WHERE conversation_id = ?1 AND stanza_id = ?2 ORDER BY id DESC LIMIT 1"
         }
         RefKind::SenderId => {
-            "SELECT id, outgoing, sender_jid, sender_nick, occupant_id, retracted, timestamp_ms FROM messages
+            "SELECT id, outgoing, sender_jid, sender_nick, occupant_id, retracted, timestamp_ms, encrypted FROM messages
              WHERE conversation_id = ?1 AND (message_id = ?2 OR origin_id = ?2) ORDER BY id DESC LIMIT 1"
         }
     };
@@ -343,6 +344,7 @@ fn find_ref(c: &Connection, conv: i64, kind: RefKind, id: &str) -> rusqlite::Res
             occupant_id: r.get(4)?,
             retracted: r.get(5)?,
             timestamp_ms: r.get(6)?,
+            encrypted: r.get(7)?,
         })
     })
     .optional()
@@ -379,7 +381,8 @@ fn authored(
     Ok(same.then_some(row))
 }
 
-/// Applies a correction (XEP-0308) from the original author. Returns the message changed.
+/// Applies a correction (XEP-0308) from the original author. Returns the message changed. A
+/// correction in the clear never replaces an encrypted message's text.
 pub(crate) fn apply_correction(
     c: &Connection,
     conv: i64,
@@ -387,9 +390,10 @@ pub(crate) fn apply_correction(
     original_id: &str,
     author: &Author,
     body: &str,
+    encrypted: bool,
 ) -> rusqlite::Result<Option<MessageId>> {
     let Some(row) = authored(c, conv, kind, original_id, author)? else { return Ok(None) };
-    if row.retracted {
+    if row.retracted || (row.encrypted && !encrypted) {
         return Ok(None);
     }
     c.execute("UPDATE messages SET body = ?2, edited = 1 WHERE id = ?1", params![row.id, body])?;
@@ -1070,9 +1074,12 @@ mod tests {
         let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
         let id = stored_id(insert_message(&c, conv, &incoming("bob@example.org", "m1", None, "teh", 10)));
         let mallory = Author { jid: Some("mallory@example.org".into()), ..Default::default() };
-        assert_eq!(apply_correction(&c, conv, ConversationKind::Chat, "m1", &mallory, "evil").expect("ok"), None);
+        assert_eq!(
+            apply_correction(&c, conv, ConversationKind::Chat, "m1", &mallory, "evil", false).expect("ok"),
+            None
+        );
         let bob = Author { jid: Some("bob@example.org".into()), ..Default::default() };
-        assert_eq!(apply_correction(&c, conv, ConversationKind::Chat, "m1", &bob, "the").expect("ok"), Some(id));
+        assert_eq!(apply_correction(&c, conv, ConversationKind::Chat, "m1", &bob, "the", false).expect("ok"), Some(id));
         let stored = message(&c, id).expect("read").expect("exists");
         assert_eq!(stored.body.as_deref(), Some("the"));
         assert!(stored.is_edited);
@@ -1084,7 +1091,24 @@ mod tests {
         let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
         insert_message(&c, conv, &incoming("bob@example.org", "m1", None, "hi", 10)).expect("insert");
         let me = Author { outgoing: true, ..Default::default() };
-        assert_eq!(apply_correction(&c, conv, ConversationKind::Chat, "m1", &me, "x").expect("ok"), None);
+        assert_eq!(apply_correction(&c, conv, ConversationKind::Chat, "m1", &me, "x", false).expect("ok"), None);
+    }
+
+    // Anyone on the path can add a correction in the clear naming an encrypted message.
+    #[test]
+    fn a_correction_in_the_clear_cannot_replace_encrypted_text() {
+        let c = db();
+        let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
+        let mut secret = incoming("bob@example.org", "m1", None, "the secret", 10);
+        secret.encrypted = true;
+        let id = stored_id(insert_message(&c, conv, &secret));
+        let bob = Author { jid: Some("bob@example.org".into()), ..Default::default() };
+        assert_eq!(apply_correction(&c, conv, ConversationKind::Chat, "m1", &bob, "forged", false).expect("ok"), None);
+        assert_eq!(message(&c, id).expect("read").expect("exists").body.as_deref(), Some("the secret"));
+        assert_eq!(
+            apply_correction(&c, conv, ConversationKind::Chat, "m1", &bob, "fixed", true).expect("ok"),
+            Some(id)
+        );
     }
 
     #[test]

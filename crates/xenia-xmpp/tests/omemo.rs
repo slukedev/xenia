@@ -578,3 +578,81 @@ async fn an_omemo_2_session_that_stops_decrypting_waits_for_a_reset() {
     bob.account.send_message(&alice.jid(), "all good", SendOptions::default()).await.expect("sends");
     wait_encrypted(&mut alice, &bob.jid(), "all good").await;
 }
+
+/// Bob's stanza for alice with elements added beside its encryption, as a server could.
+async fn tampered(bob: &Client, alice: &Client, body: &str, correcting: Option<&str>, added: &str) -> minidom::Element {
+    let mut stanza = bob.account.compose_for_tests(&alice.jid(), body, correcting).await.expect("composes");
+    for element in format!("<x xmlns='jabber:client'>{added}</x>").parse::<minidom::Element>().expect("xml").children()
+    {
+        stanza.append_child(element.clone());
+    }
+    stanza
+}
+
+// The copies beside the encryption used to decide what an OMEMO 2 message corrected, answered
+// and how much of its text was a quote, so whoever relays it could change or redirect it.
+#[tokio::test(flavor = "multi_thread")]
+async fn elements_beside_an_omemo_2_message_change_nothing_about_it() {
+    let server = quark_or_skip!();
+    let (mut alice, bob) = pair(&server).await;
+    let original = bob.account.send_message(&alice.jid(), "the original", SendOptions::default()).await.expect("sends");
+    let received = wait_encrypted(&mut alice, &bob.jid(), "the original").await;
+    let wire_id = original.message_id.clone().expect("id");
+
+    let added = format!(
+        "<replace xmlns='urn:xmpp:message-correct:0' id='{wire_id}'/>\
+         <reply xmlns='urn:xmpp:reply:0' id='{wire_id}'/>\
+         <fallback xmlns='urn:xmpp:fallback:0' for='urn:xmpp:reply:0'><body start='0' end='6'/></fallback>"
+    );
+    let stanza = tampered(&bob, &alice, "a new message", None, &added).await;
+    bob.account.send_raw_for_tests(stanza).await.expect("sends");
+    let new = wait_encrypted(&mut alice, &bob.jid(), "a new message").await;
+    assert!(new.reply_to.is_none(), "not made an answer to the original");
+    let kept = alice.account.message(received.id).await.expect("ok").expect("exists");
+    assert_eq!((kept.body.as_deref(), kept.is_edited), (Some("the original"), false));
+
+    // A genuine correction travels inside the envelope only, and applies.
+    let correction =
+        bob.account.compose_for_tests(&alice.jid(), "the corrected one", Some(&wire_id)).await.expect("composes");
+    assert!(correction.get_child("replace", "urn:xmpp:message-correct:0").is_none(), "nothing in the clear");
+    bob.account.send_raw_for_tests(correction).await.expect("sends");
+    alice.wait_for_update("the correction", received.id, |m| m.body.as_deref() == Some("the corrected one")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_reactions_and_retractions_reach_devices_of_both_versions() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair(&server).await;
+    let old_dir = tempfile::tempdir().expect("tempdir");
+    let mut bob_old = server.connect_with("bob", old_dir.path(), |config| config.omemo2 = false).await;
+    let old_id = bob_old.account.own_device_id();
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    while !devices(&alice, &bob.jid()).await.contains(&old_id) || !devices(&bob, &bob.jid()).await.contains(&old_id) {
+        assert!(tokio::time::Instant::now() < deadline, "bob's old device never showed up");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let first =
+        bob.account.send_message(&alice.jid(), "what do you think?", SendOptions::default()).await.expect("sends");
+    let at_alice = wait_encrypted(&mut alice, &bob.jid(), "what do you think?").await;
+    let options = SendOptions { reply_to: Some(at_alice.id), ..SendOptions::default() };
+    alice.account.send_message(&bob.jid(), "yes", options).await.expect("sends");
+    for client in [&mut bob, &mut bob_old] {
+        let answer = wait_encrypted(client, &alice.jid(), "yes").await;
+        assert!(answer.reply_to.is_some(), "the answer knows what it answers");
+    }
+
+    alice.account.react(at_alice.id, &["👍".to_owned()]).await.expect("reacts");
+    bob.wait_for_update("the reaction", first.id, |m| m.reactions.iter().any(|r| r.emoji == "👍")).await;
+    let at_old = bob_old.account.messages(&alice.jid(), None, 10).await.expect("page").messages;
+    let at_old =
+        at_old.iter().find(|m| m.body.as_deref() == Some("what do you think?")).expect("bob's old device has it");
+    bob_old.wait_for_update("the reaction", at_old.id, |m| m.reactions.iter().any(|r| r.emoji == "👍")).await;
+
+    let mine = alice.account.send_message(&bob.jid(), "oops", SendOptions::default()).await.expect("sends");
+    let at_bob = wait_encrypted(&mut bob, &alice.jid(), "oops").await;
+    let at_bob_old = wait_encrypted(&mut bob_old, &alice.jid(), "oops").await;
+    alice.account.retract_message(mine.id).await.expect("retracts");
+    bob.wait_for_update("the retraction", at_bob.id, |m| m.retraction.is_some()).await;
+    bob_old.wait_for_update("the retraction", at_bob_old.id, |m| m.retraction.is_some()).await;
+}

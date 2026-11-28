@@ -311,6 +311,27 @@ struct Body {
     encryption: Option<MessageEncryption>,
     /// A second copy of an encrypted message: fold into the stored one, never store anew.
     merge_only: bool,
+    /// What an OMEMO 2 envelope for this device protects (`omemo::PROTECTED`): those elements
+    /// count only from there, never from beside the encryption. Empty when the envelope
+    /// couldn't be read (again).
+    protected: Option<Vec<Element>>,
+}
+
+impl Body {
+    fn failed(&self) -> bool {
+        self.encryption.is_some_and(|e| e.failed)
+    }
+
+    /// Where the elements that change what a message says (corrections, replies, retractions,
+    /// reactions) are read from: the envelope for OMEMO 2, the stanza otherwise, and nowhere
+    /// for a message that didn't decrypt.
+    fn elements<'a>(&'a self, stanza: &'a [Element]) -> &'a [Element] {
+        match &self.protected {
+            _ if self.failed() => &[],
+            Some(protected) => protected,
+            None => stanza,
+        }
+    }
 }
 
 /// What reading a message's body gave.
@@ -330,23 +351,39 @@ async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context) -> B
         let group = cx.kind == ConversationKind::Group;
         let to = if group || cx.author.outgoing { cx.conversation.to_bare() } else { inner.me().clone() };
         let addressing = omemo::Addressing { to, group };
-        let decoded = match &cx.sender_account {
+        let (decoded, enveloped) = match &cx.sender_account {
             Some(sender) => omemo::decrypt(inner, sender, message, &addressing).await,
-            None => Decoded::Failed,
+            None => (Decoded::Failed, false),
         };
+        if enveloped {
+            body.protected = Some(Vec::new());
+        }
+        let failed = MessageEncryption { sender_device: None, sender_trust: None, failed: true };
         match decoded {
-            Decoded::Text { text, encryption } => {
-                message.bodies = BTreeMap::from([(Lang::new(), text)]);
+            Decoded::Text { text, encryption, content } => {
+                message.bodies = text.map(|text| BTreeMap::from([(Lang::new(), text)])).unwrap_or_default();
                 body.encryption = Some(encryption);
+                if let Some(content) = content {
+                    body.protected = Some(content);
+                }
             }
             Decoded::KeyTransport => return BodyOutcome::Nothing,
             Decoded::Duplicate | Decoded::FromThisDevice => {
                 body.merge_only = true;
                 message.bodies.clear();
             }
-            Decoded::Failed => {
+            // Retractions and reactions go to devices without OMEMO 2 beside the encryption,
+            // which is only for OMEMO 2 devices: read them as the stanza says, like plaintext.
+            Decoded::NotForThisDevice
+                if has_payload(&message.payloads, "retract", NS_RETRACT)
+                    || has_payload(&message.payloads, "reactions", ns::REACTIONS) =>
+            {
+                body.encrypted = false;
                 message.bodies.clear();
-                body.encryption = Some(MessageEncryption { sender_device: None, sender_trust: None, failed: true });
+            }
+            Decoded::NotForThisDevice | Decoded::Failed => {
+                message.bodies.clear();
+                body.encryption = Some(failed);
             }
         }
     }
@@ -354,8 +391,8 @@ async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context) -> B
     if raw.len() > crate::limits::MAX_BODY_BYTES {
         return BodyOutcome::Refused;
     }
-    let ranges: Vec<(usize, usize)> = message
-        .payloads
+    let ranges: Vec<(usize, usize)> = body
+        .elements(&message.payloads)
         .iter()
         .filter(|p| p.is("fallback", NS_FALLBACK))
         .filter_map(|p| Fallback::try_from(p.clone()).ok())
@@ -438,12 +475,13 @@ pub(crate) async fn process(
             return;
         }
     };
-    let failed = read.encryption.is_some_and(|e| e.failed);
-    let body = read.text;
+    let failed = read.failed();
+    let body = read.text.clone();
+    let elements = read.elements(&message.payloads);
     let conversation = cx.conversation.to_string();
     let kind = cx.kind;
 
-    if let Some(replace) = payload::<Replace>(&message.payloads, "replace", ns::MESSAGE_CORRECT) {
+    if let Some(replace) = payload::<Replace>(elements, "replace", ns::MESSAGE_CORRECT) {
         // A correction we can't read (again) changes nothing.
         if read.merge_only || failed {
             return;
@@ -451,11 +489,12 @@ pub(crate) async fn process(
         let (Some(body), Some(original)) = (body, clean_id(&replace.id.0)) else { return };
         let author = cx.author.clone();
         let key = conversation.clone();
+        let encrypted = read.encrypted;
         let changed = inner
             .store
             .call(move |c| {
                 let Some(conv) = store::conversation_id(c, &key)? else { return Ok(None) };
-                store::apply_correction(c, conv, kind, &original, &author, &body)
+                store::apply_correction(c, conv, kind, &original, &author, &body, encrypted)
             })
             .await;
         if let Ok(Some(id)) = changed {
@@ -465,7 +504,7 @@ pub(crate) async fn process(
         return;
     }
 
-    if let Some(retract) = payload::<Retract>(&message.payloads, "retract", NS_RETRACT) {
+    if let Some(retract) = payload::<Retract>(elements, "retract", NS_RETRACT) {
         let Some(target) = clean_id(&retract.id) else { return };
         let from_room = message.from.as_ref().is_some_and(|f| f.resource().is_none());
         let moderated = retract.moderated.is_some();
@@ -493,7 +532,7 @@ pub(crate) async fn process(
         return;
     }
 
-    if let Some(reactions) = payload::<Reactions>(&message.payloads, "reactions", ns::REACTIONS) {
+    if let Some(reactions) = payload::<Reactions>(elements, "reactions", ns::REACTIONS) {
         let Some(target) = clean_id(&reactions.id) else { return };
         let mut emojis: Vec<String> = reactions.reactions.iter().filter_map(|r| clean_reaction(&r.emoji)).collect();
         emojis.sort();
@@ -617,7 +656,7 @@ pub(crate) async fn process(
                 .and_then(|s| clean_id(&s.id))
         }
     };
-    let reply = payload::<Reply>(&message.payloads, "reply", NS_REPLY)
+    let reply = payload::<Reply>(elements, "reply", NS_REPLY)
         .and_then(|r| Some((clean_id(&r.id)?, r.to.map(|t| t.to_string()))));
     let new = NewMessage {
         outgoing: cx.author.outgoing,
@@ -825,8 +864,11 @@ async fn compose(inner: &Arc<Inner>, draft: &Draft) -> Result<(Message, bool)> {
         // devices, which aren't in the room (XEP-0280 §6).
         message.payloads.push(MucUser::new().into());
     }
+    // What changes what the message says: inside the encryption for OMEMO 2, beside it for
+    // OMEMO 0.3 and in the clear.
+    let mut protected: Vec<Element> = Vec::new();
     if let Some(original) = &draft.replaces {
-        message.payloads.push(Replace { id: Id(original.clone()) }.into());
+        protected.push(Replace { id: Id(original.clone()) }.into());
     } else {
         message.payloads.push(Markable.into());
         if draft.kind == ConversationKind::Chat {
@@ -842,7 +884,7 @@ async fn compose(inner: &Arc<Inner>, draft: &Draft) -> Result<(Message, bool)> {
         if !quote.is_empty() {
             let len = quote.chars().count();
             wire_body = format!("{quote}{wire_body}");
-            message.payloads.push(
+            protected.push(
                 Fallback {
                     for_: Some(NS_REPLY.to_owned()),
                     bodies: vec![FallbackRange { start: Some(0), end: Some(len) }],
@@ -850,7 +892,7 @@ async fn compose(inner: &Arc<Inner>, draft: &Draft) -> Result<(Message, bool)> {
                 .into(),
             );
         }
-        message.payloads.push(Reply { to: reply_to.clone(), id: ref_id.clone() }.into());
+        protected.push(Reply { to: reply_to.clone(), id: ref_id.clone() }.into());
     }
 
     let recipients = omemo::recipients(inner, &draft.to, draft.kind).await?;
@@ -878,13 +920,22 @@ async fn compose(inner: &Arc<Inner>, draft: &Draft) -> Result<(Message, bool)> {
     }
     let encrypted = match recipients {
         Some(recipients) => {
-            let (elements, version) = omemo::encrypt(inner, &recipients, &wire_body, &draft.to.to_bare()).await?;
-            message.payloads.extend(elements);
-            message.payloads.push(omemo::eme_hint(version));
+            let to = draft.to.to_bare();
+            let sealed = omemo::encrypt(inner, &recipients, Some(&wire_body), &protected, &to, omemo::Reach::Everyone)
+                .await?
+                .ok_or(XmppError::Encryption(crate::models::EncryptionError::NoDevices { jid: to }))?;
+            message.payloads.extend(sealed.elements);
+            message.payloads.push(omemo::eme_hint(sealed.version));
+            if sealed.legacy {
+                message.payloads.extend(protected);
+            }
             wire_body = ENCRYPTED_FALLBACK.to_owned();
             true
         }
-        None => false,
+        None => {
+            message.payloads.extend(protected);
+            false
+        }
     };
     message.bodies.insert(Lang::new(), wire_body);
     message.payloads.push(StoreHint.into());
@@ -1150,6 +1201,48 @@ impl XmppAccount {
         message
     }
 
+    /// In an encrypted conversation, encrypts `protected` (with `body`, for clients that don't
+    /// know them) for the OMEMO 2 devices into `message`. Returns whether they also have to go
+    /// in the clear beside it, as before OMEMO 2: for devices with OMEMO 0.3 only (which can
+    /// carry nothing but a body), or when the conversation isn't encrypted.
+    async fn seal_for_omemo_2(
+        &self,
+        message: &mut Message,
+        conversation: &Jid,
+        kind: ConversationKind,
+        body: Option<&str>,
+        protected: &[Element],
+    ) -> Result<bool> {
+        let Some(recipients) = omemo::recipients(&self.inner, conversation, kind).await? else { return Ok(true) };
+        let to = conversation.to_bare();
+        let sealed = omemo::encrypt(&self.inner, &recipients, body, protected, &to, omemo::Reach::Omemo2Only).await?;
+        let Some(sealed) = sealed else { return Ok(true) };
+        message.payloads.extend(sealed.elements);
+        message.payloads.push(omemo::eme_hint(sealed.version));
+        if !sealed.legacy && body.is_some() {
+            message.bodies.insert(Lang::new(), ENCRYPTED_FALLBACK.to_owned());
+        }
+        Ok(sealed.legacy)
+    }
+
+    /// The stanza [`XmppAccount::send_message`] (or, with `correcting`, a correction) would send,
+    /// encrypted as the conversation is, without storing or sending it. For tests that play a
+    /// server altering what passes through it.
+    #[doc(hidden)]
+    pub async fn compose_for_tests(&self, to: &BareJid, body: &str, correcting: Option<&str>) -> Result<Element> {
+        let (to, kind) = self.resolve_conversation(&Jid::from(to.clone())).await?;
+        let draft = Draft {
+            to,
+            kind,
+            id: new_id(),
+            text: clean_body(body),
+            attachment: None,
+            reply: None,
+            replaces: correcting.map(str::to_owned),
+        };
+        Ok(compose(&self.inner, &draft).await?.0.into())
+    }
+
     /// Replaces the text of one of my messages (XEP-0308), encrypted when the conversation is.
     pub async fn correct_message(&self, id: MessageId, body: &str) -> Result<Record> {
         let (original, kind) = self.own_message(id).await?;
@@ -1174,7 +1267,7 @@ impl XmppAccount {
             .store
             .call(move |c| {
                 let Some(conv) = store::conversation_id(c, &key)? else { return Ok(None) };
-                store::apply_correction(c, conv, kind, &target, &me, &text)
+                store::apply_correction(c, conv, kind, &target, &me, &text, true)
             })
             .await?;
         send_reliably(&self.inner, message, None).await?;
@@ -1203,9 +1296,17 @@ impl XmppAccount {
         }
         .ok_or(XmppError::NotFound)?;
         let mut message = self.base_message(&original.conversation, kind);
-        message.bodies.insert(Lang::new(), RETRACT_FALLBACK.to_owned());
-        message.payloads.push(Retract { id: target.clone(), moderated: None, reason: None }.into());
-        message.payloads.push(Fallback { for_: Some(NS_RETRACT.to_owned()), bodies: Vec::new() }.into());
+        let protected: Vec<Element> = vec![
+            Retract { id: target.clone(), moderated: None, reason: None }.into(),
+            Fallback { for_: Some(NS_RETRACT.to_owned()), bodies: Vec::new() }.into(),
+        ];
+        let in_clear = self
+            .seal_for_omemo_2(&mut message, &original.conversation, kind, Some(RETRACT_FALLBACK), &protected)
+            .await?;
+        if in_clear {
+            message.bodies.insert(Lang::new(), RETRACT_FALLBACK.to_owned());
+            message.payloads.extend(protected);
+        }
         message.payloads.push(StoreHint.into());
         let key = original.conversation.to_string();
         let me = Author { outgoing: true, jid: Some(self.jid().to_string()), ..Default::default() };
@@ -1241,10 +1342,13 @@ impl XmppAccount {
         }
         .ok_or(XmppError::NotFound)?;
         let mut message = self.base_message(&target.conversation, kind);
-        message.payloads.push(
+        let protected: Vec<Element> = vec![
             Reactions { id: ref_id.clone(), reactions: emojis.iter().map(|e| Reaction { emoji: e.clone() }).collect() }
                 .into(),
-        );
+        ];
+        if self.seal_for_omemo_2(&mut message, &target.conversation, kind, None, &protected).await? {
+            message.payloads.extend(protected);
+        }
         message.payloads.push(StoreHint.into());
         let sender = match kind {
             ConversationKind::Chat | ConversationKind::Private => self.jid().to_string(),

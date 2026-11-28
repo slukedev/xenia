@@ -15,6 +15,11 @@
 //!   or heard speaking it, never gets 0.3 again, and once heard its 0.3 messages are refused: a
 //!   server that edits device lists can't take OMEMO 2 away. OMEMO 2 encrypts an SCE envelope
 //!   (XEP-0420) whose `from` and `to` affixes are checked on receipt.
+//! - **Protected elements.** What changes what a message says (corrections, replies and their
+//!   fallbacks, retractions, reactions) goes inside the OMEMO 2 envelope, and also beside the
+//!   encryption only when a device reads it through OMEMO 0.3 or not at all. For a message
+//!   decrypted through OMEMO 2 those elements count only from the envelope; copies beside it
+//!   are ignored. A correction in the clear never replaces an encrypted message's text.
 //! - **Policy.** A one-to-one chat is encrypted by default once the contact has published
 //!   devices (and stays encrypted after the first encrypted message, unless the person turns it
 //!   off); members-only rooms that show real addresses encrypt for every member's and
@@ -40,7 +45,7 @@ use std::sync::Arc;
 use jid::{BareJid, Jid};
 
 pub(crate) use devices::{list_version, maintain, on_device_list_event, publish_own};
-pub(crate) use messages::{Addressing, Decoded, decrypt, eme_hint, encrypt, is_encrypted};
+pub(crate) use messages::{Addressing, Decoded, Reach, decrypt, eme_hint, encrypt, is_encrypted};
 pub use xenia_omemo::{DEVICE_LIST_NODE, Fingerprint, Version as OmemoVersion};
 
 use crate::{
