@@ -514,6 +514,9 @@ impl Store {
         .collect()
     }
 
+    /// Records a new device's identity. An account keeps at most `max` devices: past that the
+    /// oldest one that is neither verified nor distrusted goes, with its sessions (one without
+    /// a session first), and when every one is a decision the new device is refused.
     pub fn insert_identity(
         &self,
         jid: &str,
@@ -521,7 +524,29 @@ impl Store {
         identity_key: &[u8],
         trust: Trust,
         now: i64,
+        max: usize,
     ) -> Result<()> {
+        let count: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM identities WHERE jid = ?1", [jid], |row| row.get(0))?;
+        if usize::try_from(count).unwrap_or(usize::MAX) >= max {
+            let oldest: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT device_id FROM identities i WHERE jid = ?1 AND trust IN (?2, ?3)
+                     ORDER BY EXISTS (SELECT 1 FROM sessions s WHERE s.jid = i.jid AND s.device_id = i.device_id)
+                           OR EXISTS (SELECT 1 FROM sessions_v2 s WHERE s.jid = i.jid AND s.device_id = i.device_id),
+                              first_seen, device_id
+                     LIMIT 1",
+                    params![jid, Trust::Undecided.to_db(), Trust::BlindlyTrusted.to_db()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(oldest) = oldest else { return Err(OmemoError::TooLarge("devices of one account")) };
+            for table in ["identities", "sessions", "sessions_v2"] {
+                self.conn
+                    .execute(&format!("DELETE FROM {table} WHERE jid = ?1 AND device_id = ?2"), params![jid, oldest])?;
+            }
+        }
         self.conn.execute(
             "INSERT INTO identities (jid, device_id, identity_key, trust, first_seen)
              VALUES (?1, ?2, ?3, ?4, ?5)",

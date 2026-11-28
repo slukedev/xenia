@@ -61,6 +61,9 @@ pub(crate) struct Runtime {
     pub in_flight: HashSet<i64>,
     /// Read positions are about to be sent (`displayed::send_soon`).
     pub displayed_sending: bool,
+    /// The OMEMO versions whose bundle is about to be published again
+    /// (`omemo::republish_bundle_soon`).
+    pub bundles_pending: HashSet<xenia_omemo::Version>,
 }
 
 pub(crate) struct Inner {

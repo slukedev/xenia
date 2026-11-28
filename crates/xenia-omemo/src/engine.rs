@@ -4,7 +4,8 @@
 //! OMEMO 0.3 goes through libsignal; OMEMO 2's sessions are in [`crate::v2`]. Both share
 //! the account's identity key, device id and trust store.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant, SystemTime};
 
 use libsignal_protocol::{
@@ -12,6 +13,7 @@ use libsignal_protocol::{
     PreKeySignalMessage, ProtocolAddress, SessionRecord, SignalMessage, SignalProtocolError, SignedPreKeyRecord,
     Timestamp, UsePQRatchet, message_decrypt_prekey, message_decrypt_signal, message_encrypt, process_prekey_bundle,
 };
+use lru::LruCache;
 use rand::rngs::OsRng;
 use rand::{Rng, TryRngCore, rand_core::UnwrapErr};
 use tokio::sync::oneshot;
@@ -40,6 +42,35 @@ const MAX_REGISTRATION_ID: u32 = 16380;
 /// message back, so the sender's ratchet moves on (XEP-0384 v0.9 §6.3). OMEMO 0.3 sessions
 /// get the same.
 pub(crate) const HEARTBEAT_COUNTER: u32 = 53;
+/// How many devices and accounts the engine remembers recent rebuilds, heartbeats and new
+/// sessions of. Older ones are forgotten first.
+const RECENT: NonZeroUsize = NonZeroUsize::new(1024).expect("not zero");
+
+/// How often something happened for one account in the current window.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    start: Instant,
+    count: u32,
+}
+
+/// Counts one more event for `key` and says whether it is within `limit` per `window`.
+fn within_limit<K: std::hash::Hash + Eq>(
+    windows: &mut LruCache<K, Window>,
+    key: K,
+    limit: u32,
+    window: Duration,
+    now: Instant,
+) -> bool {
+    let current = windows.get_or_insert_mut(key, || Window { start: now, count: 0 });
+    if now.duration_since(current.start) >= window {
+        *current = Window { start: now, count: 0 };
+    }
+    if current.count >= limit {
+        return false;
+    }
+    current.count += 1;
+    true
+}
 
 /// The devices an outgoing message is for, sorted out before bundles are fetched.
 #[derive(Debug)]
@@ -94,9 +125,11 @@ pub(crate) struct Engine {
     pub(crate) own: OwnIdentity,
     pub(crate) config: OmemoConfig,
     pub(crate) rng: UnwrapErr<OsRng>,
-    last_rebuild: HashMap<(DeviceAddress, Version), Instant>,
+    last_rebuild: LruCache<(DeviceAddress, Version), Instant>,
     /// The ratchet key each device's last heartbeat answered, so one is sent per chain.
-    heartbeats: HashMap<(DeviceAddress, Version), Vec<u8>>,
+    heartbeats: LruCache<(DeviceAddress, Version), Vec<u8>>,
+    new_sessions: LruCache<BareJid, Window>,
+    rebuilds: LruCache<BareJid, Window>,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
@@ -147,8 +180,10 @@ impl Engine {
             own,
             config,
             rng,
-            last_rebuild: HashMap::new(),
-            heartbeats: HashMap::new(),
+            last_rebuild: LruCache::new(RECENT),
+            heartbeats: LruCache::new(RECENT),
+            new_sessions: LruCache::new(RECENT),
+            rebuilds: LruCache::new(RECENT),
             shutdown: None,
         };
         engine.maintain()?;
@@ -500,7 +535,12 @@ impl Engine {
             key_and_tag,
             &address(device),
             &mut Sessions(&self.store),
-            &mut Identities { store: &self.store, key_pair: &self.key_pair, registration_id: self.registration_id },
+            &mut Identities {
+                store: &self.store,
+                key_pair: &self.key_pair,
+                registration_id: self.registration_id,
+                max_devices: self.config.max_devices_per_account,
+            },
             now,
             &mut self.rng,
         )
@@ -536,7 +576,12 @@ impl Engine {
         let built = process_prekey_bundle(
             &address(device),
             &mut Sessions(&self.store),
-            &mut Identities { store: &self.store, key_pair: &self.key_pair, registration_id: self.registration_id },
+            &mut Identities {
+                store: &self.store,
+                key_pair: &self.key_pair,
+                registration_id: self.registration_id,
+                max_devices: self.config.max_devices_per_account,
+            },
             &prekey_bundle,
             now,
             &mut self.rng,
@@ -568,11 +613,16 @@ impl Engine {
         {
             return Ok(false);
         }
+        let (limit, window) = (self.config.max_rebuilds_per_account, self.config.rate_window);
+        if !within_limit(&mut self.rebuilds, device.jid.clone(), limit, window, now) {
+            tracing::info!(device = device.device_id, "too many OMEMO session rebuilds for one account");
+            return Ok(false);
+        }
         match version {
             Version::V03 => self.store.delete_session(device.jid.as_str(), device.device_id)?,
             Version::V2 => self.store.delete_session_v2(device.jid.as_str(), device.device_id)?,
         }
-        self.last_rebuild.insert(key, now);
+        self.last_rebuild.put(key, now);
         Ok(true)
     }
 
@@ -592,8 +642,19 @@ impl Engine {
         if self.heartbeats.get(&key).is_some_and(|answered| answered.as_slice() == ratchet) {
             return false;
         }
-        self.heartbeats.insert(key, ratchet.to_vec());
+        self.heartbeats.put(key, ratchet.to_vec());
         true
+    }
+
+    /// Counts a session a device of `jid` just started with us. Fails when that account started
+    /// too many lately: the key exchange is refused, and its transaction rolled back.
+    pub(crate) fn admit_new_session(&mut self, jid: &BareJid) -> Result<()> {
+        let (limit, window) = (self.config.max_new_sessions_per_account, self.config.rate_window);
+        if within_limit(&mut self.new_sessions, jid.clone(), limit, window, Instant::now()) {
+            Ok(())
+        } else {
+            Err(OmemoError::RateLimited { jid: jid.clone() })
+        }
     }
 
     // Receiving
@@ -630,12 +691,18 @@ impl Engine {
             Incoming::Signal(message) => (message.counter(), message.sender_ratchet_key()),
         };
         let ratchet = ratchet.serialize().to_vec();
+        let mut new_device = false;
         let (key_material, prekey_consumed) = match incoming {
             Incoming::PreKey(message) => {
-                if let Some(stored) = self.store.identity(device.jid.as_str(), device.device_id)?
-                    && stored.identity_key.as_slice() != message.identity_key().serialize().as_ref()
-                {
-                    return Err(OmemoError::IdentityChanged { jid: device.jid.clone(), device_id: device.device_id });
+                match self.store.identity(device.jid.as_str(), device.device_id)? {
+                    Some(stored) if stored.identity_key.as_slice() != message.identity_key().serialize().as_ref() => {
+                        return Err(OmemoError::IdentityChanged {
+                            jid: device.jid.clone(),
+                            device_id: device.device_id,
+                        });
+                    }
+                    Some(_) => {}
+                    None => new_device = true,
                 }
                 let base_key = message.base_key().serialize();
                 let mut prekeys = PreKeys::new(&self.store, Some((&remote, &base_key)));
@@ -647,6 +714,7 @@ impl Engine {
                         store: &self.store,
                         key_pair: &self.key_pair,
                         registration_id: self.registration_id,
+                        max_devices: self.config.max_devices_per_account,
                     },
                     &mut prekeys,
                     &SignedPreKeys(&self.store),
@@ -667,6 +735,7 @@ impl Engine {
                         store: &self.store,
                         key_pair: &self.key_pair,
                         registration_id: self.registration_id,
+                        max_devices: self.config.max_devices_per_account,
                     },
                     &mut self.rng,
                 )
@@ -685,6 +754,9 @@ impl Engine {
             None => return Err(OmemoError::Malformed("key material length")),
         };
 
+        if prekey_consumed || new_device {
+            self.admit_new_session(&device.jid)?;
+        }
         let (trust, fingerprint) =
             self.trust_of(device)?.ok_or(OmemoError::CorruptStore("identity missing after decryption"))?;
         if prekey_consumed {
@@ -878,6 +950,19 @@ mod tests {
         let outcome = engine.encrypt(plan, Vec::new(), Some(plaintexts)).await;
         assert!(matches!(outcome, Err(OmemoError::NoUsableDevices { .. })), "{outcome:?}");
         assert_eq!(engine.store().session_v2("bob@example.net", 6).expect("reads"), None);
+    }
+
+    #[test]
+    fn what_the_engine_remembers_per_device_stays_bounded() {
+        let mut engine = engine(OmemoConfig::default());
+        for n in 0..3000u32 {
+            let device = DeviceAddress { jid: jid(&format!("user{n}@example.net")), device_id: n + 1 };
+            assert!(engine.prepare_rebuild(&device, Version::V2).expect("prepares"));
+            assert!(engine.heartbeat_due(&device, Version::V2, HEARTBEAT_COUNTER, &n.to_be_bytes()));
+        }
+        assert_eq!(engine.last_rebuild.len(), RECENT.get());
+        assert_eq!(engine.heartbeats.len(), RECENT.get());
+        assert_eq!(engine.rebuilds.len(), RECENT.get());
     }
 
     #[test]

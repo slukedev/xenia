@@ -6855,6 +6855,7 @@ dependencies = [
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "libsignal-protocol",
+ "lru",
  "prost 0.13.5",
  "rand 0.9.5",
  "rusqlite",

@@ -88,6 +88,14 @@ pub enum OmemoError {
         device_id: u32,
     },
 
+    /// The account's devices started more sessions with us than
+    /// [`crate::OmemoConfig::max_new_sessions_per_account`] allows for now; this one was
+    /// refused unread.
+    #[error("{jid} started too many OMEMO sessions; try again later")]
+    RateLimited {
+        /// The account.
+        jid: BareJid,
+    },
     /// The payload did not authenticate: it, its IV or its tag was altered.
     #[error("the message payload failed authentication")]
     PayloadAuthentication,

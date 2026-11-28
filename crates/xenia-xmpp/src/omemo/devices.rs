@@ -240,6 +240,25 @@ pub(crate) async fn publish_bundle(inner: &Inner, version: Version) -> Result<()
     }
 }
 
+/// How long a bundle republish waits for more: a burst of new sessions (an archive catch-up,
+/// or someone making up devices) publishes once.
+const REPUBLISH_GATHER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Publishes our bundle again soon, once for any number of calls in the meantime.
+pub(crate) fn republish_bundle_soon(inner: &Arc<Inner>, version: Version) {
+    if !inner.rt().bundles_pending.insert(version) {
+        return;
+    }
+    let inner = inner.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(REPUBLISH_GATHER).await;
+        inner.rt().bundles_pending.remove(&version);
+        if let Err(error) = publish_bundle(&inner, version).await {
+            tracing::info!(%error, "couldn't republish our OMEMO bundle");
+        }
+    });
+}
+
 async fn publish_list(inner: &Inner, version: Version) -> Result<()> {
     let current = fetch_list(inner, None, version).await?;
     let listed = current.clone().unwrap_or(Listed { ids: Vec::new(), complete: true });

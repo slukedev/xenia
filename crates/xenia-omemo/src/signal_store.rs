@@ -67,6 +67,7 @@ pub(crate) struct Identities<'a> {
     pub store: &'a Store,
     pub key_pair: &'a IdentityKeyPair,
     pub registration_id: u32,
+    pub max_devices: usize,
 }
 
 impl Identities<'_> {
@@ -103,7 +104,7 @@ impl IdentityKeyStore for Identities<'_> {
             None => {
                 let trust = Identities::initial_trust(self.store, jid).map_err(storage)?;
                 self.store
-                    .insert_identity(jid, device_id, &identity.serialize(), trust, unix_now())
+                    .insert_identity(jid, device_id, &identity.serialize(), trust, unix_now(), self.max_devices)
                     .map_err(storage)?;
                 Ok(IdentityChange::NewOrUnchanged)
             }

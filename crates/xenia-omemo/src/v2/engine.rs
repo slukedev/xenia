@@ -65,7 +65,8 @@ impl Engine {
         match self.store.identity(jid, device.device_id)? {
             None => {
                 let trust = Identities::initial_trust(&self.store, jid)?;
-                self.store.insert_identity(jid, device.device_id, &curve, trust, unix_now())?;
+                let max = self.config.max_devices_per_account;
+                self.store.insert_identity(jid, device.device_id, &curve, trust, unix_now(), max)?;
                 self.store.set_identity_ed25519(jid, device.device_id, &identity.ed25519)?;
                 Ok(true)
             }
@@ -217,6 +218,9 @@ impl Engine {
         };
         self.store.store_session_v2(jid, device.device_id, &session.serialize())?;
 
+        if new_session {
+            self.admit_new_session(&device.jid)?;
+        }
         let (trust, fingerprint) =
             self.trust_of(device)?.ok_or(OmemoError::CorruptStore("identity missing after decryption"))?;
         if new_session {

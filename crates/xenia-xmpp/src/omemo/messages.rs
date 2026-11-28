@@ -170,12 +170,7 @@ fn after_decryption(
                 inner.emit(crate::models::XmppEvent::DevicesChanged { jid: sender.clone() });
             }
             if decrypted.republish_bundle {
-                let inner = inner.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = super::devices::publish_bundle(&inner, version).await {
-                        tracing::info!(%error, "couldn't republish our OMEMO bundle");
-                    }
-                });
+                super::devices::republish_bundle_soon(inner, version);
             }
             if decrypted.needs_reply {
                 let (inner, jid) = (inner.clone(), sender.clone());
@@ -189,7 +184,13 @@ fn after_decryption(
         Err(OmemoError::BrokenSession { jid, device_id }) => {
             tracing::info!(device_id, ?version, "OMEMO session broken; rebuilding it");
             let inner = inner.clone();
-            tokio::spawn(async move { repair(&inner, &jid, device_id, version).await });
+            tokio::spawn(async move {
+                // Only for devices the account lists: anyone can send under made-up ids.
+                match device_list(&inner, &jid, false).await {
+                    Ok(listed) if listed.contains(device_id) => repair(&inner, &jid, device_id, version).await,
+                    _ => tracing::info!(device_id, "not rebuilding a session with an unlisted device"),
+                }
+            });
             Err(Decoded::Failed)
         }
         Err(error @ OmemoError::Undecryptable { .. }) => {

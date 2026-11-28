@@ -246,3 +246,76 @@ async fn bad_bundles_rule_out_only_their_device() {
     let known: Vec<u32> = alice.devices(&bob_jid).await.expect("lists").iter().map(|info| info.device_id).collect();
     assert_eq!(known, vec![bob.device_id()], "nothing is stored for the bad bundles");
 }
+
+// Any account can make up device ids at will: each new one used to get a session, an
+// identity, one of our prekeys and a bundle republish.
+#[tokio::test]
+async fn one_account_can_only_start_so_many_sessions_at_a_time() {
+    let directory = Directory::default();
+    let mut config = OmemoConfig::default();
+    config.max_new_sessions_per_account = 4;
+    let bob = common::device_with("bob@example.net", &directory, config).await;
+    let carol = device("carol@example.com", &directory).await;
+    for round in 0..2 {
+        let mallory = device("mallory@evil.example", &directory).await;
+        read(&bob, &mallory, &send(&mallory, &[&bob], &[], "hi", &directory).await).await;
+        directory.publish(&bob).await;
+        let mallory = device("mallory@evil.example", &directory).await;
+        assert_eq!(
+            common::read_v2(&bob, &mallory, &common::send_v2(&mallory, &[&bob], &[], "hi", &directory).await).await,
+            "hi",
+            "{round}"
+        );
+        directory.publish(&bob).await;
+    }
+    let prekeys = bob.own_bundle_v2().await.expect("bundle").prekeys;
+    let mallory = device("mallory@evil.example", &directory).await;
+    let refused = common::send_v2(&mallory, &[&bob], &[], "one more", &directory).await;
+    assert!(matches!(bob.decrypt_v2(mallory.own_jid(), &refused).await, Err(OmemoError::RateLimited { .. })));
+    assert_eq!(bob.own_bundle_v2().await.expect("bundle").prekeys, prekeys, "no prekey was used up");
+    assert!(bob.devices(mallory.own_jid()).await.expect("devices").iter().all(|d| d.device_id != mallory.device_id()));
+    let refused = send(&mallory, &[&bob], &[], "the old way", &directory).await;
+    assert!(matches!(bob.decrypt(mallory.own_jid(), &refused).await, Err(OmemoError::RateLimited { .. })));
+    // Others are not affected.
+    assert_eq!(read(&bob, &carol, &send(&carol, &[&bob], &[], "hello", &directory).await).await, "hello");
+}
+
+#[tokio::test]
+async fn one_account_can_only_have_so_many_sessions_rebuilt_at_a_time() {
+    let directory = Directory::default();
+    let bob = device("bob@example.net", &directory).await;
+    let mallory = xmpp_parsers::jid::BareJid::new("mallory@evil.example").expect("jid");
+    let limit = OmemoConfig::default().max_rebuilds_per_account;
+    for device_id in 1..=limit {
+        let rebuilt = bob.rebuild(&mallory, device_id, xenia_omemo::Version::V2, &directory).await;
+        assert!(!matches!(rebuilt, Ok(None)), "rebuild {device_id} went ahead");
+    }
+    let rebuilt = bob.rebuild(&mallory, limit + 1, xenia_omemo::Version::V2, &directory).await;
+    assert!(matches!(rebuilt, Ok(None)), "{rebuilt:?}");
+}
+
+#[tokio::test]
+async fn an_account_keeps_a_bounded_number_of_devices_and_its_decisions() {
+    let directory = Directory::default();
+    let mut config = OmemoConfig::default();
+    config.max_devices_per_account = 2;
+    let bob = common::device_with("bob@example.net", &directory, config).await;
+    let first = device("mallory@evil.example", &directory).await;
+    read(&bob, &first, &send(&first, &[&bob], &[], "1", &directory).await).await;
+    directory.publish(&bob).await;
+    bob.distrust_device(first.own_jid(), first.device_id()).await.expect("distrusts");
+    let second = device("mallory@evil.example", &directory).await;
+    read(&bob, &second, &send(&second, &[&bob], &[], "2", &directory).await).await;
+    directory.publish(&bob).await;
+    let third = device("mallory@evil.example", &directory).await;
+    read(&bob, &third, &send(&third, &[&bob], &[], "3", &directory).await).await;
+    directory.publish(&bob).await;
+    let known: std::collections::BTreeSet<u32> =
+        bob.devices(first.own_jid()).await.expect("devices").iter().map(|d| d.device_id).collect();
+    assert_eq!(known, [first.device_id(), third.device_id()].into(), "the distrusted one stays, the oldest other goes");
+
+    bob.distrust_device(third.own_jid(), third.device_id()).await.expect("distrusts");
+    let fourth = device("mallory@evil.example", &directory).await;
+    let refused = send(&fourth, &[&bob], &[], "4", &directory).await;
+    assert!(bob.decrypt(fourth.own_jid(), &refused).await.is_err(), "no decision is forgotten to make room");
+}

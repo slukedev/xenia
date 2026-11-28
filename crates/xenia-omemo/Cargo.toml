@@ -23,6 +23,7 @@ ed25519-dalek = "3.0.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 hkdf = "0.13.0"
 hmac = "0.13.0"
+lru = { version = "0.18.5", default-features = false }
 libsignal-protocol = { path = "../../third_party/libsignal/protocol" }
 # The same prost libsignal uses; only its derive is needed for OMEMO 2's three messages.
 prost = { version = "0.13.5", default-features = false, features = ["derive", "std"] }
