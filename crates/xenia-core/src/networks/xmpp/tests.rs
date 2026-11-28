@@ -256,6 +256,8 @@ async fn contacts(app: &App, alice: &AccountInfo, bob: &AccountInfo) {
     app.messenger.accept_invite(chat(bob, "alice")).await.expect("accepts");
     // Alice asked first, so bob's request back is accepted on its own: no invitation stays.
     app.conversation_until(&alice.id, &address("bob"), "bob in alice's list", |r| !r.is_invite).await;
+    // Bob's device publishes its keys just after signing in; the chat shows encrypted once it has.
+    app.conversation_until(&alice.id, &address("bob"), "bob's device", |r| r.encryption == OMEMO).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -520,7 +522,7 @@ async fn pushes_go_through_the_app_server_and_the_extension_fetches_them() {
     phone.messenger.start_direct_chat(alice.id.clone(), address("bob")).await.expect("chat");
     elsewhere.conversation_until(&bob.id, &address("alice"), "the request", |r| r.is_invite).await;
     elsewhere.messenger.accept_invite(chat(&bob, "alice")).await.expect("accepts");
-    phone.conversation_until(&alice.id, &address("bob"), "bob", |r| !r.is_invite).await;
+    phone.conversation_until(&alice.id, &address("bob"), "bob", |r| !r.is_invite && r.encryption == OMEMO).await;
 
     let registration = PushRegistration {
         push_key: TOKEN.into(),
@@ -810,12 +812,20 @@ async fn group_invitations_survive_a_relaunch_and_owners_rename_for_everyone() {
     let invited = app.conversation_until(&bob.id, &group.id, "the invitation, still", |r| r.is_invite).await;
     assert_eq!(invited.inviter_name.as_deref(), Some("alice"));
     let at_bob = ConversationRef::new(&bob.id, group.id.clone());
+    eventually("bob connected again", || {
+        app.messenger
+            .accounts()
+            .iter()
+            .any(|a| a.id == bob.id && a.connection == crate::models::ConnectionState::Connected)
+    })
+    .await;
     app.messenger.accept_invite(at_bob.clone()).await.expect("accepts after the relaunch");
     app.conversation_until(&bob.id, &group.id, "joined", |r| !r.is_invite && r.renames_only_for_me).await;
     app.conversation_until(&alice.id, &group.id, "owned", |r| !r.renames_only_for_me).await;
     assert!(!owned.is_invite);
 
-    // The owner renames the group for everyone in it.
+    // The owner renames the group for everyone in it, once bob is in the room to hear it.
+    app.conversation_until(&alice.id, &group.id, "bob in the room", |r| r.member_count == 2).await;
     app.messenger.set_conversation_name(group.clone(), "Readers".into()).await.expect("renames");
     app.conversation_until(&alice.id, &group.id, "renamed", |r| r.name == "Readers").await;
     app.conversation_until(&bob.id, &group.id, "renamed for bob", |r| r.name == "Readers").await;
@@ -851,15 +861,16 @@ async fn pins_their_order_and_marked_unread_follow_the_account_to_its_other_devi
     phone.messenger.set_pinned(chat(&at_phone, "bob"), true).await.expect("pins");
     phone.messenger.set_pinned(chat(&at_phone, "carol"), true).await.expect("pins");
     phone.messenger.arrange_pins(vec![chat(&at_phone, "carol"), chat(&at_phone, "bob")]).await.expect("arranges");
-    let state = laptop
-        .list_until("both pins on the laptop, in order", |s| {
+    // The two places arrive one at a time: carol's alone already puts her first.
+    laptop
+        .list_until("both pins on the laptop, in order, each with its place", |s| {
             let pins = s.accounts.iter().find(|a| a.account_id == at_laptop.id).map(|a| &a.list.pins);
             pins.is_some_and(|p| {
-                p.iter().map(|r| r.id.as_str()).eq([address("carol"), address("bob")].iter().map(String::as_str))
+                p.iter().all(|r| r.pin_order.is_some())
+                    && p.iter().map(|r| r.id.as_str()).eq([address("carol"), address("bob")].iter().map(String::as_str))
             })
         })
         .await;
-    assert!(state.accounts.iter().all(|a| a.list.pins.iter().all(|p| p.pin_order.is_some())));
 
     phone.messenger.set_marked_unread(chat(&at_phone, "bob"), true).await.expect("marks unread");
     laptop
