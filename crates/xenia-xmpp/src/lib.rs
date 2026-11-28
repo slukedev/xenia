@@ -34,7 +34,9 @@ mod util;
 
 pub use account::XmppAccount;
 pub use chat::SendOptions;
-pub use config::{AccountConfig, SecretStore, ServerAddress, Timeouts, Transport, TrustPolicy, UserAgent};
+pub use config::{
+    AccountConfig, SecretStore, ServerAddress, SrvRecord, SrvResolver, Timeouts, Transport, TrustPolicy, UserAgent,
+};
 pub use error::{Result, XmppError};
 pub use jid::{BareJid, FullJid, Jid};
 pub use models::*;

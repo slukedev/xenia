@@ -150,6 +150,10 @@ impl XmppAccount {
             connect_timeout: config.timeouts.connect,
             kill: CancellationToken::new(),
             nonzas: NonzaQueue::default(),
+            resolver: config
+                .srv_resolver
+                .clone()
+                .unwrap_or_else(|| std::sync::Arc::new(crate::transport::HickoryResolver)),
         };
         let timeouts =
             StreamTimeouts { read_timeout: config.timeouts.request, response_timeout: config.timeouts.request };

@@ -36,7 +36,7 @@ use tokio_xmpp::{
 };
 
 use crate::{
-    config::{ServerAddress, Transport},
+    config::{ServerAddress, SrvRecord, SrvResolver, Transport},
     error::XmppError,
     limits::is_loopback_host,
     tls::{TlsConfigs, classify_handshake_error},
@@ -281,7 +281,13 @@ pub(crate) struct Target {
     pub transport: Transport,
     priority: u16,
     weight: u16,
+    /// A guess rather than an advertised service (5223 without SRV records): a firewall that
+    /// drops it must not hold up the next target for a whole connect timeout.
+    probe: bool,
 }
+
+/// How long a guessed target may take to accept TCP.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Orders SRV targets: lowest priority first, heavier first within one, and direct TLS before
 /// STARTTLS when they tie (it saves a round trip and never shows plain bytes).
@@ -291,48 +297,101 @@ pub(crate) fn order_targets(mut targets: Vec<Target>) -> Vec<Target> {
     targets
 }
 
-async fn srv_targets(domain: &str) -> Vec<Target> {
-    // The system resolver can be missing in sandboxes (no resolv.conf on iOS); then only the
-    // fallback port is tried.
-    let resolver = match hickory_resolver::TokioResolver::builder_tokio().and_then(|b| b.build()) {
-        Ok(resolver) => resolver,
-        Err(error) => {
-            tracing::debug!(%error, "no DNS resolver for SRV lookups");
-            return Vec::new();
-        }
-    };
-    let lookups = [("_xmpps-client._tcp", Transport::DirectTls), ("_xmpp-client._tcp", Transport::StartTls)];
-    let results = futures_util::future::join_all(lookups.iter().map(|(service, transport)| {
-        let name = format!("{service}.{domain}.");
-        let resolver = resolver.clone();
-        async move { (*transport, resolver.srv_lookup(name).await) }
-    }))
-    .await;
+/// The default SRV resolver: hickory with the system's DNS configuration.
+pub(crate) struct HickoryResolver;
+
+impl SrvResolver for HickoryResolver {
+    fn lookup_srv<'a>(&'a self, name: &'a str) -> futures_util::future::BoxFuture<'a, io::Result<Vec<SrvRecord>>> {
+        Box::pin(async move {
+            // The system resolver can be missing in sandboxes (no resolv.conf on iOS); then
+            // the domain itself is tried.
+            let resolver = hickory_resolver::TokioResolver::builder_tokio()
+                .and_then(|b| b.build())
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let lookup = resolver.srv_lookup(name).await.map_err(|e| io::Error::other(e.to_string()))?;
+            Ok(lookup
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    hickory_resolver::proto::rr::RData::SRV(srv) => Some(SrvRecord {
+                        target: srv.target.to_ascii(),
+                        port: srv.port,
+                        priority: srv.priority,
+                        weight: srv.weight,
+                    }),
+                    _ => None,
+                })
+                .collect())
+        })
+    }
+}
+
+/// At most this many records per service are tried, however many the DNS answer holds.
+const MAX_SRV_RECORDS: usize = 16;
+
+fn targets_from_records(records: Vec<(Transport, Vec<SrvRecord>)>) -> Vec<Target> {
     let mut targets = Vec::new();
-    for (transport, result) in results {
-        let Ok(lookup) = result else { continue };
-        for record in lookup.answers() {
-            let hickory_resolver::proto::rr::RData::SRV(srv) = &record.data else { continue };
-            let host = srv.target.to_ascii();
-            let host = host.trim_end_matches('.');
+    for (transport, found) in records {
+        for record in found.into_iter().take(MAX_SRV_RECORDS) {
+            let host = record.target.trim_end_matches('.');
             // "." means the service is decidedly not available (RFC 2782).
-            if host.is_empty() {
+            if host.is_empty() || record.port == 0 {
                 continue;
             }
             targets.push(Target {
                 host: host.to_owned(),
-                port: srv.port,
+                port: record.port,
                 transport,
-                priority: srv.priority,
-                weight: srv.weight,
+                priority: record.priority,
+                weight: record.weight,
+                probe: false,
             });
         }
     }
     order_targets(targets)
 }
 
+async fn srv_targets(domain: &str, resolver: &dyn SrvResolver) -> Vec<Target> {
+    let lookups = [("_xmpps-client._tcp", Transport::DirectTls), ("_xmpp-client._tcp", Transport::StartTls)];
+    let results = futures_util::future::join_all(lookups.iter().map(|(service, transport)| async move {
+        let name = format!("{service}.{domain}.");
+        match resolver.lookup_srv(&name).await {
+            Ok(records) => (*transport, records),
+            Err(error) => {
+                tracing::debug!(%error, service, "SRV lookup failed");
+                (*transport, Vec::new())
+            }
+        }
+    }))
+    .await;
+    targets_from_records(results)
+}
+
+/// Without SRV records: the domain itself, direct TLS on 5223 first (XEP-0368 prefers it on a
+/// tie), then STARTTLS on the standard port.
+fn fallback_targets(domain: &str) -> Vec<Target> {
+    vec![
+        Target {
+            host: domain.to_owned(),
+            port: 5223,
+            transport: Transport::DirectTls,
+            priority: 0,
+            weight: 0,
+            probe: true,
+        },
+        Target {
+            host: domain.to_owned(),
+            port: 5222,
+            transport: Transport::StartTls,
+            priority: 0,
+            weight: 0,
+            probe: false,
+        },
+    ]
+}
+
 /// Where to connect for `domain`, in order.
-pub(crate) async fn targets(domain: &str, fixed: Option<&ServerAddress>) -> Vec<Target> {
+pub(crate) async fn targets(domain: &str, fixed: Option<&ServerAddress>, resolver: &dyn SrvResolver) -> Vec<Target> {
     if let Some(fixed) = fixed {
         return vec![Target {
             host: fixed.host.clone(),
@@ -340,19 +399,11 @@ pub(crate) async fn targets(domain: &str, fixed: Option<&ServerAddress>) -> Vec<
             transport: fixed.transport,
             priority: 0,
             weight: 0,
+            probe: false,
         }];
     }
-    let mut found = srv_targets(domain).await;
-    if found.is_empty() {
-        found.push(Target {
-            host: domain.to_owned(),
-            port: 5222,
-            transport: Transport::StartTls,
-            priority: 0,
-            weight: 0,
-        });
-    }
-    found
+    let found = srv_targets(domain, resolver).await;
+    if found.is_empty() { fallback_targets(domain) } else { found }
 }
 
 async fn tcp_connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
@@ -403,6 +454,8 @@ pub(crate) struct SecureConnector {
     pub kill: CancellationToken,
     /// Nonzas for the connection this connector makes next.
     pub nonzas: NonzaQueue,
+    /// SRV lookups.
+    pub resolver: Arc<dyn SrvResolver>,
 }
 
 impl fmt::Debug for SecureConnector {
@@ -419,7 +472,8 @@ impl SecureConnector {
         timeouts: StreamTimeouts,
     ) -> Result<(PendingFeaturesRecv<BoxedStream>, ChannelBinding, bool), XmppError> {
         let domain = jid.domain().as_str();
-        let tcp = tcp_connect(&target.host, target.port, self.connect_timeout).await.map_err(XmppError::unreachable)?;
+        let timeout = if target.probe { self.connect_timeout.min(PROBE_TIMEOUT) } else { self.connect_timeout };
+        let tcp = tcp_connect(&target.host, target.port, timeout).await.map_err(XmppError::unreachable)?;
         let tcp = Killable::new(tcp, self.kill.clone());
         let header = || StreamHeader {
             to: Some(Cow::Borrowed(domain)),
@@ -492,7 +546,7 @@ impl SecureConnector {
         timeouts: StreamTimeouts,
     ) -> Result<(PendingFeaturesRecv<BoxedStream>, ChannelBinding, bool), XmppError> {
         let mut last = XmppError::unreachable("no server address");
-        for target in targets(jid.domain().as_str(), self.server.as_ref()).await {
+        for target in targets(jid.domain().as_str(), self.server.as_ref(), self.resolver.as_ref()).await {
             match self.open(&target, jid, timeouts).await {
                 Ok(open) => return Ok(open),
                 Err(error @ (XmppError::CertificateInvalid { .. } | XmppError::InsecureServer { .. })) => {
@@ -655,8 +709,50 @@ mod tests {
         assert_eq!(chosen, None);
     }
 
+    struct FixedResolver(io::Result<Vec<SrvRecord>>, io::Result<Vec<SrvRecord>>);
+
+    impl SrvResolver for FixedResolver {
+        fn lookup_srv<'a>(&'a self, name: &'a str) -> futures_util::future::BoxFuture<'a, io::Result<Vec<SrvRecord>>> {
+            let answer = if name.starts_with("_xmpps-client") { &self.0 } else { &self.1 };
+            let answer = match answer {
+                Ok(records) => Ok(records.clone()),
+                Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+            };
+            Box::pin(async move { answer })
+        }
+    }
+
+    fn record(target: &str, port: u16) -> SrvRecord {
+        SrvRecord { target: target.into(), port, priority: 0, weight: 0 }
+    }
+
+    #[tokio::test]
+    async fn without_srv_records_both_ports_are_tried_direct_tls_first() {
+        let failing = FixedResolver(Err(io::ErrorKind::NotFound.into()), Err(io::ErrorKind::NotFound.into()));
+        let found = targets("example.org", None, &failing).await;
+        let tried: Vec<(u16, Transport)> = found.iter().map(|t| (t.port, t.transport)).collect();
+        assert_eq!(tried, vec![(5223, Transport::DirectTls), (5222, Transport::StartTls)]);
+        assert!(found.iter().all(|t| t.host == "example.org"));
+    }
+
+    #[tokio::test]
+    async fn an_injected_resolver_decides_the_targets() {
+        let resolver =
+            FixedResolver(Ok(vec![record("tls.example.org.", 443)]), Ok(vec![record("xmpp.example.org", 5222)]));
+        let found = targets("example.org", None, &resolver).await;
+        let tried: Vec<(&str, u16)> = found.iter().map(|t| (t.host.as_str(), t.port)).collect();
+        assert_eq!(tried, vec![("tls.example.org", 443), ("xmpp.example.org", 5222)]);
+    }
+
+    #[tokio::test]
+    async fn a_dot_target_means_no_service() {
+        let resolver = FixedResolver(Ok(vec![record(".", 0)]), Ok(vec![record(".", 0)]));
+        let found = targets("example.org", None, &resolver).await;
+        assert_eq!(found.len(), 2, "falls back to the domain: {found:?}");
+    }
+
     fn target(port: u16, priority: u16, weight: u16, transport: Transport) -> Target {
-        Target { host: "h".into(), port, transport, priority, weight }
+        Target { host: "h".into(), port, transport, priority, weight, probe: false }
     }
 
     #[test]

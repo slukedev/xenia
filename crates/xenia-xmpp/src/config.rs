@@ -1,9 +1,30 @@
 //! How an account is set up: where it keeps its files, who it is, and what the host app provides.
 
-use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
+use futures_util::future::BoxFuture;
 use jid::BareJid;
 use rustls::client::danger::ServerCertVerifier;
+
+/// One DNS SRV record (RFC 2782).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrvRecord {
+    /// The host to connect to, without a trailing dot. `"."` (or empty) means the service is
+    /// decidedly not offered.
+    pub target: String,
+    pub port: u16,
+    pub priority: u16,
+    pub weight: u16,
+}
+
+/// Looks up SRV records. The default uses hickory-resolver with the system's DNS settings; on
+/// iOS, where there's no resolv.conf for it to read, the host app supplies one backed by the
+/// OS (dnssd's `DNSServiceQueryRecord`, or `nw_resolver`).
+pub trait SrvResolver: Send + Sync {
+    /// The records for `name`, such as `_xmpps-client._tcp.example.org.`. An error, or no
+    /// records, means connecting falls back to the domain itself (ports 5223 and 5222).
+    fn lookup_srv<'a>(&'a self, name: &'a str) -> BoxFuture<'a, io::Result<Vec<SrvRecord>>>;
+}
 
 /// Where the app keeps secrets (the Keychain on Apple platforms). Mirrors xenia-core's
 /// `SecretStore`, so the same platform implementation can back both.
@@ -123,6 +144,8 @@ pub struct AccountConfig {
     /// Fixed addresses for HTTP hosts (upload services), like DNS overrides.
     pub http_resolve: Vec<(String, SocketAddr)>,
     pub timeouts: Timeouts,
+    /// SRV lookups for finding the server; `None` uses hickory-resolver.
+    pub srv_resolver: Option<Arc<dyn SrvResolver>>,
 }
 
 impl fmt::Debug for AccountConfig {
@@ -135,6 +158,7 @@ impl fmt::Debug for AccountConfig {
             .field("trust", &self.trust)
             .field("server", &self.server)
             .field("allow_plaintext_loopback", &self.allow_plaintext_loopback)
+            .field("srv_resolver", &self.srv_resolver.as_ref().map(|_| "custom"))
             .finish_non_exhaustive()
     }
 }
@@ -153,6 +177,7 @@ impl AccountConfig {
             allow_plaintext_loopback: false,
             http_resolve: Vec::new(),
             timeouts: Timeouts::default(),
+            srv_resolver: None,
         }
     }
 

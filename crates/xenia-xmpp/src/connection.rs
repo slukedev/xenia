@@ -498,6 +498,7 @@ async fn reconnect(shared: Weak<Shared>, mut slot: oneshot::Sender<tokio_xmpp::s
             allow_plaintext_loopback: link.0.config.allow_plaintext_loopback,
             connect_timeout: link.0.config.timeouts.connect,
             kill,
+            resolver: link.0.config.srv_resolver.clone().unwrap_or_else(|| Arc::new(crate::transport::HickoryResolver)),
         };
         let password = link.0.config.secrets.load(&link.0.config.password_key());
         let timeouts = StreamTimeouts {
