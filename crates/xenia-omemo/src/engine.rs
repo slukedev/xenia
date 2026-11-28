@@ -361,7 +361,12 @@ impl Engine {
         let Some(bytes) = self.store.session(device.jid.as_str(), device.device_id)? else {
             return Ok(false);
         };
-        let record = SessionRecord::deserialize(&bytes).map_err(|_| OmemoError::CorruptStore("session"))?;
+        let Ok(record) = SessionRecord::deserialize(&bytes) else {
+            // Unreadable: a fresh session replaces it, rather than every message failing on it.
+            tracing::warn!(device = device.device_id, "dropping an unreadable OMEMO session");
+            self.store.delete_session(device.jid.as_str(), device.device_id)?;
+            return Ok(false);
+        };
         // An unacknowledged session older than libsignal's limit can no longer send.
         Ok(record.has_usable_sender_chain(now).unwrap_or(false))
     }
@@ -858,6 +863,21 @@ mod tests {
         assert!(engine.maintain().expect("maintains").is_empty());
         assert_eq!(engine.store().prekey_count(Version::V03).expect("counts"), 100);
         assert_eq!(engine.store().prekey_count(Version::V2).expect("counts"), 100);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_session_is_dropped_instead_of_failing_every_message() {
+        let mut engine = engine(OmemoConfig::default());
+        let bob = jid("bob@example.net");
+        engine.store().store_session("bob@example.net", 5, b"not a session").expect("stores");
+        engine.store().store_session_v2("bob@example.net", 6, b"not a session").expect("stores");
+        let recipients = Recipients { v03: vec![(bob.clone(), vec![5])], v2: vec![(bob.clone(), vec![6])] };
+        let plan = engine.plan(recipients).expect("plans around the broken 0.3 session");
+        assert_eq!(engine.store().session("bob@example.net", 5).expect("reads"), None);
+        let plaintexts = (Zeroizing::new(b"hi".to_vec()), Zeroizing::new(b"hi".to_vec()));
+        let outcome = engine.encrypt(plan, Vec::new(), Some(plaintexts)).await;
+        assert!(matches!(outcome, Err(OmemoError::NoUsableDevices { .. })), "{outcome:?}");
+        assert_eq!(engine.store().session_v2("bob@example.net", 6).expect("reads"), None);
     }
 
     #[test]

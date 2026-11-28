@@ -116,12 +116,23 @@ impl Engine {
         Ok(Ok(()))
     }
 
+    /// The stored session with a device. One that doesn't deserialize is deleted, so a fresh
+    /// one replaces it instead of every message failing on it.
+    fn stored_session_v2(&self, device: &DeviceAddress) -> Result<Option<Session>> {
+        let Some(bytes) = self.store.session_v2(device.jid.as_str(), device.device_id)? else { return Ok(None) };
+        match Session::deserialize(&Zeroizing::new(bytes)) {
+            Ok(session) => Ok(Some(session)),
+            Err(error) => {
+                tracing::warn!(device = device.device_id, %error, "dropping an unreadable OMEMO 2 session");
+                self.store.delete_session_v2(device.jid.as_str(), device.device_id)?;
+                Ok(None)
+            }
+        }
+    }
+
     pub(crate) fn encrypt_key_v2(&mut self, device: &DeviceAddress, key_material: &[u8]) -> Result<Key> {
-        let bytes = self
-            .store
-            .session_v2(device.jid.as_str(), device.device_id)?
-            .ok_or_else(|| OmemoError::Protocol("no OMEMO 2 session".to_owned()))?;
-        let mut session = Session::deserialize(&Zeroizing::new(bytes))?;
+        let mut session =
+            self.stored_session_v2(device)?.ok_or_else(|| OmemoError::Protocol("no OMEMO 2 session".to_owned()))?;
         let (kex, data) = session.encrypt_key(key_material)?;
         self.store.store_session_v2(device.jid.as_str(), device.device_id, &session.serialize())?;
         Ok(Key { rid: device.device_id, kex, data })
@@ -160,9 +171,7 @@ impl Engine {
     ) -> Result<Decrypted> {
         let undecryptable = || OmemoError::Undecryptable { jid: device.jid.clone(), device_id: device.device_id };
         let jid = device.jid.as_str();
-        let stored =
-            self.store.session_v2(jid, device.device_id)?.map(|bytes| Session::deserialize(&Zeroizing::new(bytes)));
-        let stored = stored.transpose()?;
+        let stored = self.stored_session_v2(device)?;
 
         let (session, incoming, key_material, new_session) = if key.kex {
             let exchange =
