@@ -251,7 +251,8 @@ pub(crate) enum LookBack {
 pub(crate) async fn look_further_back(room: &Room, stopped: &AtomicBool) -> LookBack {
     let is_stopped = || stopped.load(Ordering::Relaxed);
     let client = room.client();
-    let mut latest = match client.latest_events().await.listen_and_subscribe_to_room(room.room_id()).await {
+    let Some(latest_events) = client.latest_events().await else { return LookBack::Done { refresh: false } };
+    let mut latest = match latest_events.listen_and_subscribe_to_room(room.room_id()).await {
         Ok(Some(latest)) => latest,
         // Not a room the SDK follows: nothing to look for.
         Ok(None) => return LookBack::Done { refresh: false },
@@ -264,7 +265,7 @@ pub(crate) async fn look_further_back(room: &Room, stopped: &AtomicBool) -> Look
     if settled_value(&mut latest).await.is_some() {
         return LookBack::Done { refresh: false };
     }
-    let Ok((cache, _handles)) = room.event_cache().await else { return LookBack::Failed };
+    let Some((cache, _handles)) = super::event_cache(room).await else { return LookBack::Failed };
     let pagination = cache.pagination();
     for _ in 0..LOOK_BACK_PAGES {
         if is_stopped() {

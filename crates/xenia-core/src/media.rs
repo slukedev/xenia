@@ -14,7 +14,7 @@ use matrix_sdk::{
 
 use crate::{
     client::XeniaClient,
-    error::{XeniaError, Result},
+    error::{Result, XeniaError},
     runtime::run,
 };
 use tracing::warn;

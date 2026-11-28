@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::{
     client::XeniaClient,
-    error::{XeniaError, Result},
+    error::{Result, XeniaError},
     models::Person,
     runtime::run,
 };
@@ -89,7 +89,7 @@ impl XeniaClient {
     /// The IDs of people I've blocked, from what this device already knows (no request).
     pub async fn blocked_user_ids(&self) -> Vec<String> {
         let Ok(core) = self.core().await else { return Vec::new() };
-        core.client.subscribe_to_ignore_user_list_changes().get()
+        core.client.subscribe_to_ignore_user_list_changes().get().into_iter().map(String::from).collect()
     }
 
     pub async fn block(&self, user_id: String) -> Result<()> {

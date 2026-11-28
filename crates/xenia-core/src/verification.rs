@@ -30,7 +30,7 @@ use tracing::warn;
 
 use crate::{
     client::{ClientListener, XeniaClient},
-    error::{XeniaError, Result},
+    error::{Result, XeniaError},
     runtime::{TaskGuard, run},
     sync::MutexExt,
 };
@@ -121,7 +121,7 @@ pub enum PersonTrust {
     Unknown,
 }
 
-#[uniffi::export(with_foreign)]
+#[uniffi::export(rust, foreign)]
 pub trait VerificationListener: Send + Sync {
     fn on_state(&self, state: VerificationState);
 }
@@ -619,11 +619,11 @@ impl XeniaClient {
             let recovery = client.encryption().recovery();
             if let Some(handle) = recovery.reset_identity().await.map_err(XeniaError::generic)? {
                 let session = match handle.auth_type() {
-                    CrossSigningResetAuthType::Uiaa(info) => info.session.clone(),
+                    CrossSigningResetAuthType::Uiaa(info) => info.session().to_owned(),
                     CrossSigningResetAuthType::OAuth(_) => return Err(XeniaError::PasswordLoginUnsupported),
                 };
-                let auth = password_auth(client, Some(password), session)?;
-                handle.reset(Some(auth)).await.map_err(|error| {
+                let auth = password_auth(client, Some(password), Some(session))?;
+                handle.reset(auth).await.map_err(|error| {
                     let text = error.to_string().to_lowercase();
                     if text.contains("password") || text.contains("forbidden") || text.contains("uiaa") {
                         XeniaError::InvalidCredentials

@@ -108,9 +108,9 @@ pub(crate) async fn build_client(
     // all (support was confirmed at sign-in), so Xenia opens offline too.
     let (builder, sliding_sync) = match server {
         Server::Typed(typed) => {
-            (builder.server_name_or_homeserver_url(normalize_server(typed)), VersionBuilder::DiscoverNative)
+            (builder.server_name_or_homeserver_url(normalize_server(typed)), VersionBuilder::DiscoverUnstable)
         }
-        Server::Url(url) => (builder.homeserver_url(url), VersionBuilder::Native),
+        Server::Url(url) => (builder.homeserver_url(url), VersionBuilder::Unstable),
     };
     // The search index is a folder only one process can hold; the extensions don't search.
     let search = match process {

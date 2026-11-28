@@ -5,7 +5,7 @@
 /// Credential Manager, Linux the Secret Service.
 ///
 /// Calls are synchronous and quick; they happen when signing in, restoring and signing out.
-#[uniffi::export(with_foreign)]
+#[uniffi::export(rust, foreign)]
 pub trait SecretStore: Send + Sync {
     /// The value saved under `key`, if any.
     fn load(&self, key: String) -> Option<String>;

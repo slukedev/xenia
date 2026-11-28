@@ -10,7 +10,7 @@ use std::sync::Arc;
 use crate::{
     client::XeniaClient,
     content::{Actor, Summary, picture_of, summarize},
-    error::{XeniaError, Result},
+    error::{Result, XeniaError},
     models::NotificationMode,
     notifications::{IncomingMessage, effective_mode, mode_notifies},
     platform::{ClientConfig, SecretStore},

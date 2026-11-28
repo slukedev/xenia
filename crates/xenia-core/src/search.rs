@@ -20,7 +20,7 @@ use matrix_sdk::{
     room::MessagesOptions,
     ruma::OwnedEventId,
     ruma::{
-        OwnedRoomId, OwnedUserId, UInt,
+        MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, UInt,
         api::client::search::search_events::v3::{Categories, Criteria, EventContext, OrderBy, Request},
         events::AnySyncTimelineEvent,
         serde::Raw,
@@ -34,7 +34,7 @@ use tracing::warn;
 use crate::{
     client::XeniaClient,
     content::{Body, Summary, mentions_me, summarize_msg_like},
-    error::{XeniaError, Result},
+    error::{Result, XeniaError},
     models::Scope,
     runtime::run,
     text::normalize_for_search,
@@ -272,8 +272,12 @@ impl<T> IndexResults<T> {
 
 enum LocalSearch {
     /// Every joined room, or only those in `rooms` (one list's, by the list's own rules).
-    Everywhere(Client, IndexResults<(OwnedRoomId, f32, OwnedEventId)>, Option<HashSet<OwnedRoomId>>),
-    Room(Room, IndexResults<(f32, OwnedEventId)>),
+    Everywhere(
+        Client,
+        IndexResults<(OwnedRoomId, MilliSecondsSinceUnixEpoch, OwnedEventId)>,
+        Option<HashSet<OwnedRoomId>>,
+    ),
+    Room(Room, IndexResults<(MilliSecondsSinceUnixEpoch, OwnedEventId)>),
 }
 
 impl LocalSearch {
@@ -285,7 +289,7 @@ impl LocalSearch {
                 loop {
                     let ids = results.next().await?;
                     let mut out = Vec::with_capacity(ids.len());
-                    for (room_id, _score, event_id) in ids {
+                    for (room_id, _timestamp, event_id) in ids {
                         if rooms.as_ref().is_some_and(|rooms| !rooms.contains(&room_id)) {
                             continue;
                         }
@@ -303,7 +307,7 @@ impl LocalSearch {
             LocalSearch::Room(room, results) => {
                 let ids = results.next().await?;
                 let mut out = Vec::with_capacity(ids.len());
-                for (_score, event_id) in ids {
+                for (_timestamp, event_id) in ids {
                     if let Ok(event) = room.load_or_fetch_event(&event_id, None).await {
                         out.push((room.clone(), event, None));
                     }
@@ -690,8 +694,10 @@ impl XeniaClient {
                     // words and senders; anything else needs the walk.
                     let walk = (!query.is_empty() && (!readable || !has_words || query.needs_walk()))
                         .then(|| HistoryWalk::new(room.clone()));
-                    let local =
-                        index(LocalSearch::Room(room.clone(), IndexResults::new(room.search_messages(term.clone()))));
+                    let local = index(LocalSearch::Room(
+                        room.clone(),
+                        IndexResults::new(room.search_messages(term.clone()).map(|page| page.map(|page| page.events))),
+                    ));
                     (local, Some(vec![id]), readable, walk)
                 }
             };

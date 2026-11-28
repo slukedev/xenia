@@ -5,7 +5,7 @@ use matrix_sdk::ruma::{MatrixToUri, MatrixUri, matrix_uri::MatrixId};
 
 use crate::{
     client::XeniaClient,
-    error::{XeniaError, Result},
+    error::{Result, XeniaError},
     runtime::run,
 };
 

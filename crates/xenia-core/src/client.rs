@@ -54,7 +54,7 @@ use crate::{
 
 /// Everything Xenia reports to the app. Calls arrive on background threads; the app hops to its
 /// UI thread itself.
-#[uniffi::export(with_foreign)]
+#[uniffi::export(rust, foreign)]
 pub trait ClientListener: Send + Sync {
     fn on_session_changed(&self, state: SessionState);
     fn on_account_changed(&self, account: Account);
@@ -757,7 +757,7 @@ impl XeniaClient {
                 .available_sliding_sync_versions()
                 .await
                 .iter()
-                .any(|v| matches!(v, matrix_sdk::sliding_sync::Version::Native));
+                .any(|v| matches!(v, matrix_sdk::sliding_sync::Version::Unstable));
             Ok(ServerInfo {
                 homeserver_url: client.homeserver().to_string().trim_end_matches('/').to_owned(),
                 supports_password,
@@ -1359,7 +1359,7 @@ fn member(m: &RoomMember, me: &str) -> Member {
 }
 
 async fn latest_event_id(room: &matrix_sdk::Room) -> Option<matrix_sdk::ruma::OwnedEventId> {
-    let (cache, _drop) = room.event_cache().await.ok()?;
+    let (cache, _drop) = crate::rooms::event_cache(room).await?;
     let events = cache.events().await.ok()?;
     events.iter().rev().find_map(|e| e.event_id().map(ToOwned::to_owned))
 }

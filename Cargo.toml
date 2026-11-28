@@ -11,7 +11,7 @@ repository = "https://github.com/reallukedev/xenia"
 homepage = "https://github.com/reallukedev/xenia"
 
 [workspace.dependencies]
-uniffi = { version = "0.31.0", default-features = false }
+uniffi = { version = "0.33.0", default-features = false }
 
 [profile.dev]
 # Keeps debug builds small; the matrix-sdk dependency tree is large.

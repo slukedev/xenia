@@ -39,6 +39,74 @@ fileprivate extension ForeignBytes {
     init(bufferPointer: UnsafeBufferPointer<UInt8>) {
         self.init(len: Int32(bufferPointer.count), data: bufferPointer.baseAddress)
     }
+
+    init(rawBufferPointer: UnsafeRawBufferPointer) {
+        self.init(
+            len: Int32(rawBufferPointer.count),
+            data: rawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+
+    init(mutableRawBufferPointer: UnsafeMutableRawBufferPointer) {
+        self.init(
+            len: Int32(mutableRawBufferPointer.count),
+            data: mutableRawBufferPointer.baseAddress?.assumingMemoryBound(to: UInt8.self)
+        )
+    }
+}
+
+// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+//
+// Conforms to `FfiConverter` so the compiler enforces the full converter
+// method set. Only the scope-bound `lower(_:_body:)` overload is sound —
+// zero-copy byte buffers only flow foreign -> Rust, and only in argument
+// position. The four protocol-witness methods (`lift`, `lower`, `read`,
+// `write`) `fatalError` at runtime if anyone reaches them.
+//
+// The scope-bound `lower` takes a closure because the `ForeignBytes`
+// pointer is only guaranteed valid for the duration of
+// `Data.withUnsafeBytes`. Callers must run the full FFI call inside
+// the closure body.
+fileprivate enum FfiConverterByRefBytes: FfiConverter {
+    typealias SwiftType = Data
+    typealias FfiType = ForeignBytes
+
+    static func lower<R>(_ value: Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeBytes { rawBuf in
+            try body(ForeignBytes(rawBufferPointer: rawBuf))
+        }
+    }
+
+    static func lower(_ value: Data) -> ForeignBytes {
+        fatalError("ByRef bytes cannot use the plain lower: returning ForeignBytes escapes the Data.withUnsafeBytes scope. Use the scope-bound lower(_:_body:) overload instead.")
+    }
+
+    static func lift(_ value: ForeignBytes) throws -> Data {
+        fatalError("ByRef bytes cannot be lifted: zero-copy &[u8] only flows foreign->Rust")
+    }
+
+    static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        fatalError("ByRef bytes cannot be read from a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+
+    static func write(_ value: Data, into buf: inout [UInt8]) {
+        fatalError("ByRef bytes cannot be written to a buffer: zero-copy &[u8] is only supported in argument position, not nested in records/options/etc.")
+    }
+}
+
+// Converter for `&mut [u8]` / `[ByMutRef] bytes` arguments.
+//
+// Zero-copy and foreign -> Rust only, like `FfiConverterByRefBytes`, but the
+// buffer is writable: Rust's writes through the pointer land directly in the
+// caller's `Data`. The scope-bound `lower(_:_body:)` takes the `Data` `inout`
+// and runs the full FFI call inside `withUnsafeMutableBytes`, whose pointer is
+// only valid for the closure's duration.
+fileprivate enum FfiConverterByMutRefBytes {
+    static func lower<R>(_ value: inout Data, _ body: (ForeignBytes) throws -> R) rethrows -> R {
+        return try value.withUnsafeMutableBytes { rawBuf in
+            try body(ForeignBytes(mutableRawBufferPointer: rawBuf))
+        }
+    }
 }
 
 // For every type used in the interface, we provide helper methods for conveniently
@@ -699,25 +767,28 @@ open class ClientListenerImpl: ClientListener, @unchecked Sendable {
 
     
 open func onSessionChanged(state: SessionState)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_clientlistener_on_session_changed(
             self.uniffiCloneHandle(),
-        FfiConverterTypeSessionState_lower(state),$0
+        FfiConverterTypeSessionState_lower(state),uniffiCallStatus
     )
 }
 }
     
 open func onAccountChanged(account: Account)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_clientlistener_on_account_changed(
             self.uniffiCloneHandle(),
-        FfiConverterTypeAccount_lower(account),$0
+        FfiConverterTypeAccount_lower(account),uniffiCallStatus
     )
 }
 }
     
 open func onConnectionChanged(state: ConnectionState)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_clientlistener_on_connection_changed(
             self.uniffiCloneHandle(),
-        FfiConverterTypeConnectionState_lower(state),$0
+        FfiConverterTypeConnectionState_lower(state),uniffiCallStatus
     )
 }
 }
@@ -727,10 +798,11 @@ open func onConnectionChanged(state: ConnectionState)  {try! rustCall() {
      * full page has arrived, so an empty list then really means no conversations.
      */
 open func onRoomsChanged(rooms: [RoomSummary], isLoaded: Bool)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_clientlistener_on_rooms_changed(
             self.uniffiCloneHandle(),
         FfiConverterSequenceTypeRoomSummary.lower(rooms),
-        FfiConverterBool.lower(isLoaded),$0
+        FfiConverterBool.lower(isLoaded),uniffiCallStatus
     )
 }
 }
@@ -739,17 +811,19 @@ open func onRoomsChanged(rooms: [RoomSummary], isLoaded: Bool)  {try! rustCall()
      * A message that deserves a notification on this device.
      */
 open func onIncomingMessage(message: IncomingMessage)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_clientlistener_on_incoming_message(
             self.uniffiCloneHandle(),
-        FfiConverterTypeIncomingMessage_lower(message),$0
+        FfiConverterTypeIncomingMessage_lower(message),uniffiCallStatus
     )
 }
 }
     
 open func onEncryptionChanged(status: EncryptionStatus)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_clientlistener_on_encryption_changed(
             self.uniffiCloneHandle(),
-        FfiConverterTypeEncryptionStatus_lower(status),$0
+        FfiConverterTypeEncryptionStatus_lower(status),uniffiCallStatus
     )
 }
 }
@@ -759,9 +833,10 @@ open func onEncryptionChanged(status: EncryptionStatus)  {try! rustCall() {
      * `incoming_verification`.
      */
 open func onVerificationRequest(peer: VerificationPeer)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_clientlistener_on_verification_request(
             self.uniffiCloneHandle(),
-        FfiConverterTypeVerificationPeer_lower(peer),$0
+        FfiConverterTypeVerificationPeer_lower(peer),uniffiCallStatus
     )
 }
 }
@@ -800,7 +875,9 @@ fileprivate struct UniffiCallbackInterfaceClientListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let state = state
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -824,7 +901,9 @@ fileprivate struct UniffiCallbackInterfaceClientListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let account = account
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -848,7 +927,9 @@ fileprivate struct UniffiCallbackInterfaceClientListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let state = state
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -873,7 +954,9 @@ fileprivate struct UniffiCallbackInterfaceClientListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let rooms = rooms
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -898,7 +981,9 @@ fileprivate struct UniffiCallbackInterfaceClientListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let message = message
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -922,7 +1007,9 @@ fileprivate struct UniffiCallbackInterfaceClientListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let status = status
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -946,7 +1033,9 @@ fileprivate struct UniffiCallbackInterfaceClientListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let peer = peer
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeClientListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1034,7 +1123,7 @@ public func FfiConverterTypeClientListener_lift(_ handle: UInt64) throws -> Clie
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClientListener_lower(_ value: ClientListener) -> UInt64 {
+@Sendable public func FfiConverterTypeClientListener_lower(_ value: ClientListener) -> UInt64 {
     return FfiConverterTypeClientListener.lower(value)
 }
 
@@ -1122,8 +1211,9 @@ open class MessageSearch: MessageSearchProtocol, @unchecked Sendable {
      * cancellation doesn't reach Rust, so the app calls this when the query changes.
      */
 open func cancel()  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_messagesearch_cancel(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -1136,8 +1226,7 @@ open func coverage()async  -> SearchCoverage  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_messagesearch_coverage(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -1159,8 +1248,7 @@ open func nextBatch()async throws  -> [MessageHit]?  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_messagesearch_next_batch(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -1212,7 +1300,7 @@ public func FfiConverterTypeMessageSearch_lift(_ handle: UInt64) throws -> Messa
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMessageSearch_lower(_ value: MessageSearch) -> UInt64 {
+@Sendable public func FfiConverterTypeMessageSearch_lower(_ value: MessageSearch) -> UInt64 {
     return FfiConverterTypeMessageSearch.lower(value)
 }
 
@@ -1314,8 +1402,7 @@ open func handOff()async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_pendingshare_hand_off(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -1331,8 +1418,9 @@ open func handOff()async throws   {
      */
 open func nothingSent() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_pendingshare_nothing_sent(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -1342,8 +1430,9 @@ open func nothingSent() -> Bool  {
      */
 open func progress() -> Double  {
     return try!  FfiConverterDouble.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_pendingshare_progress(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -1357,8 +1446,7 @@ open func send()async throws  -> ShareOutcome  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_pendingshare_send(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -1410,7 +1498,7 @@ public func FfiConverterTypePendingShare_lift(_ handle: UInt64) throws -> Pendin
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePendingShare_lower(_ value: PendingShare) -> UInt64 {
+@Sendable public func FfiConverterTypePendingShare_lower(_ value: PendingShare) -> UInt64 {
     return FfiConverterTypePendingShare.lower(value)
 }
 
@@ -1529,8 +1617,7 @@ open func describe(roomId: String, eventId: String, roomsNotifyForAll: Bool)asyn
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_pushdecoder_describe(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterString.lower(eventId),FfiConverterBool.lower(roomsNotifyForAll)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterString.lower(eventId),FfiConverterBool.lower(roomsNotifyForAll)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -1548,9 +1635,10 @@ open func describe(roomId: String, eventId: String, roomsNotifyForAll: Bool)asyn
      */
 open func flaggedUnreadRooms(exceptRoomId: String) -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_pushdecoder_flagged_unread_rooms(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(exceptRoomId),$0
+        FfiConverterString.lower(exceptRoomId),uniffiCallStatus
     )
 })
 }
@@ -1563,8 +1651,7 @@ open func loadAvatar(mxcUrl: String, sizePx: UInt32)async throws  -> Data  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_pushdecoder_load_avatar(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(mxcUrl),FfiConverterUInt32.lower(sizePx)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(mxcUrl),FfiConverterUInt32.lower(sizePx)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -1583,8 +1670,7 @@ open func loadThumbnail(source: String, widthPx: UInt32, heightPx: UInt32)async 
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_pushdecoder_load_thumbnail(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(source),FfiConverterUInt32.lower(widthPx),FfiConverterUInt32.lower(heightPx)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(source),FfiConverterUInt32.lower(widthPx),FfiConverterUInt32.lower(heightPx)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -1604,8 +1690,7 @@ open func recentMessages(roomId: String, limit: UInt32)async throws  -> [Notific
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_pushdecoder_recent_messages(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterUInt32.lower(limit)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterUInt32.lower(limit)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -1625,8 +1710,7 @@ open func sendReply(roomId: String, text: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_pushdecoder_send_reply(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterString.lower(text)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterString.lower(text)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -1678,7 +1762,7 @@ public func FfiConverterTypePushDecoder_lift(_ handle: UInt64) throws -> PushDec
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePushDecoder_lower(_ value: PushDecoder) -> UInt64 {
+@Sendable public func FfiConverterTypePushDecoder_lower(_ value: PushDecoder) -> UInt64 {
     return FfiConverterTypePushDecoder.lower(value)
 }
 
@@ -1777,9 +1861,10 @@ open class SecretStoreImpl: SecretStore, @unchecked Sendable {
      */
 open func load(key: String) -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_secretstore_load(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(key),$0
+        FfiConverterString.lower(key),uniffiCallStatus
     )
 })
 }
@@ -1789,10 +1874,11 @@ open func load(key: String) -> String?  {
      */
 open func save(key: String, value: String) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_secretstore_save(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(key),
-        FfiConverterString.lower(value),$0
+        FfiConverterString.lower(value),uniffiCallStatus
     )
 })
 }
@@ -1801,9 +1887,10 @@ open func save(key: String, value: String) -> Bool  {
      * Removes `key`. Removing something that isn't there is fine.
      */
 open func delete(key: String)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_secretstore_delete(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(key),$0
+        FfiConverterString.lower(key),uniffiCallStatus
     )
 }
 }
@@ -1842,7 +1929,9 @@ fileprivate struct UniffiCallbackInterfaceSecretStore {
             uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let key = key
+
+            let makeCall: @Sendable () throws -> String? = {
                 () throws -> String? in
                 guard let uniffiObj = try? FfiConverterTypeSecretStore.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1867,7 +1956,10 @@ fileprivate struct UniffiCallbackInterfaceSecretStore {
             uniffiOutReturn: UnsafeMutablePointer<Int8>,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let key = key
+            nonisolated(unsafe) let value = value
+
+            let makeCall: @Sendable () throws -> Bool = {
                 () throws -> Bool in
                 guard let uniffiObj = try? FfiConverterTypeSecretStore.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1892,7 +1984,9 @@ fileprivate struct UniffiCallbackInterfaceSecretStore {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let key = key
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeSecretStore.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -1980,7 +2074,7 @@ public func FfiConverterTypeSecretStore_lift(_ handle: UInt64) throws -> SecretS
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSecretStore_lower(_ value: SecretStore) -> UInt64 {
+@Sendable public func FfiConverterTypeSecretStore_lower(_ value: SecretStore) -> UInt64 {
     return FfiConverterTypeSecretStore.lower(value)
 }
 
@@ -2078,8 +2172,7 @@ open func conversations()async  -> [ShareTarget]  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_sharesession_conversations(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -2099,8 +2192,7 @@ open func loadAvatar(mxcUrl: String, sizePx: UInt32)async throws  -> Data  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_sharesession_load_avatar(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(mxcUrl),FfiConverterUInt32.lower(sizePx)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(mxcUrl),FfiConverterUInt32.lower(sizePx)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -2116,11 +2208,12 @@ open func loadAvatar(mxcUrl: String, sizePx: UInt32)async throws  -> Data  {
      */
 open func prepare(roomId: String, items: [SharedItem], comment: String)throws  -> PendingShare  {
     return try  FfiConverterTypePendingShare_lift(try rustCallWithError(FfiConverterTypeXeniaError_lift) {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_sharesession_prepare(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(roomId),
         FfiConverterSequenceTypeSharedItem.lower(items),
-        FfiConverterString.lower(comment),$0
+        FfiConverterString.lower(comment),uniffiCallStatus
     )
 })
 }
@@ -2166,7 +2259,7 @@ public func FfiConverterTypeShareSession_lift(_ handle: UInt64) throws -> ShareS
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeShareSession_lower(_ value: ShareSession) -> UInt64 {
+@Sendable public func FfiConverterTypeShareSession_lower(_ value: ShareSession) -> UInt64 {
     return FfiConverterTypeShareSession.lower(value)
 }
 
@@ -2244,8 +2337,7 @@ open func loadMore()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_threadlist_load_more(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2298,7 +2390,7 @@ public func FfiConverterTypeThreadList_lift(_ handle: UInt64) throws -> ThreadLi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeThreadList_lower(_ value: ThreadList) -> UInt64 {
+@Sendable public func FfiConverterTypeThreadList_lower(_ value: ThreadList) -> UInt64 {
     return FfiConverterTypeThreadList.lower(value)
 }
 
@@ -2366,9 +2458,10 @@ open class ThreadListListenerImpl: ThreadListListener, @unchecked Sendable {
 
     
 open func onUpdate(update: ThreadListUpdate)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_threadlistlistener_on_update(
             self.uniffiCloneHandle(),
-        FfiConverterTypeThreadListUpdate_lower(update),$0
+        FfiConverterTypeThreadListUpdate_lower(update),uniffiCallStatus
     )
 }
 }
@@ -2407,7 +2500,9 @@ fileprivate struct UniffiCallbackInterfaceThreadListListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let update = update
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeThreadListListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -2495,7 +2590,7 @@ public func FfiConverterTypeThreadListListener_lift(_ handle: UInt64) throws -> 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeThreadListListener_lower(_ value: ThreadListListener) -> UInt64 {
+@Sendable public func FfiConverterTypeThreadListListener_lower(_ value: ThreadListListener) -> UInt64 {
     return FfiConverterTypeThreadListListener.lower(value)
 }
 
@@ -2666,8 +2761,7 @@ open func createPoll(question: String, answers: [String], maxSelections: UInt32,
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_create_poll(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(question),FfiConverterSequenceString.lower(answers),FfiConverterUInt32.lower(maxSelections),FfiConverterBool.lower(isDisclosed)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(question),FfiConverterSequenceString.lower(answers),FfiConverterUInt32.lower(maxSelections),FfiConverterBool.lower(isDisclosed)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2686,8 +2780,7 @@ open func delete(rowId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_delete(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2706,8 +2799,7 @@ open func edit(rowId: String, message: ComposedMessage)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_edit(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId),FfiConverterTypeComposedMessage_lower(message)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId),FfiConverterTypeComposedMessage_lower(message)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2724,9 +2816,10 @@ open func edit(rowId: String, message: ComposedMessage)async throws   {
      */
 open func editableText(rowId: String) -> EditableText?  {
     return try!  FfiConverterOptionTypeEditableText.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_timelinecontroller_editable_text(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(rowId),$0
+        FfiConverterString.lower(rowId),uniffiCallStatus
     )
 })
 }
@@ -2739,8 +2832,7 @@ open func endPoll(rowId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_end_poll(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2755,9 +2847,10 @@ open func endPoll(rowId: String)async throws   {
      * Unfolds a group of notes.
      */
 open func expandNotes(groupId: String)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_timelinecontroller_expand_notes(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(groupId),$0
+        FfiConverterString.lower(groupId),uniffiCallStatus
     )
 }
 }
@@ -2771,8 +2864,7 @@ open func forward(rowId: String, toRoomId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_forward(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId),FfiConverterString.lower(toRoomId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId),FfiConverterString.lower(toRoomId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2791,8 +2883,7 @@ open func loadNewer()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_load_newer(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2812,8 +2903,7 @@ open func loadOlder()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_load_older(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2835,8 +2925,7 @@ open func markRead()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_mark_read(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2856,8 +2945,7 @@ open func permalink(rowId: String)async throws  -> String  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_permalink(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -2876,8 +2964,7 @@ open func readReceipts(rowId: String)async throws  -> ReadReceipts  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_read_receipts(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -2896,8 +2983,7 @@ open func report(rowId: String, reason: String?)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_report(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId),FfiConverterOptionString.lower(reason)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId),FfiConverterOptionString.lower(reason)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2916,8 +3002,7 @@ open func retry(rowId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_retry(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2936,8 +3021,7 @@ open func send(message: ComposedMessage, replyTo: String?)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_send(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeComposedMessage_lower(message),FfiConverterOptionString.lower(replyTo)
+                        self.uniffiCloneHandle(),FfiConverterTypeComposedMessage_lower(message),FfiConverterOptionString.lower(replyTo)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2956,8 +3040,7 @@ open func sendAttachment(attachment: Attachment, replyTo: String?)async throws  
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_send_attachment(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeAttachment_lower(attachment),FfiConverterOptionString.lower(replyTo)
+                        self.uniffiCloneHandle(),FfiConverterTypeAttachment_lower(attachment),FfiConverterOptionString.lower(replyTo)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2973,8 +3056,7 @@ open func setPinned(rowId: String, pinned: Bool)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_set_pinned(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId),FfiConverterBool.lower(pinned)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId),FfiConverterBool.lower(pinned)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -2993,8 +3075,7 @@ open func setTyping(typing: Bool)async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_set_typing(
-                    self.uniffiCloneHandle(),
-                    FfiConverterBool.lower(typing)
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(typing)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -3011,8 +3092,7 @@ open func toggleReaction(rowId: String, key: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_toggle_reaction(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId),FfiConverterString.lower(key)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId),FfiConverterString.lower(key)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -3031,8 +3111,7 @@ open func vote(rowId: String, answerIds: [String])async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_timelinecontroller_vote(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(rowId),FfiConverterSequenceString.lower(answerIds)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(rowId),FfiConverterSequenceString.lower(answerIds)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -3084,7 +3163,7 @@ public func FfiConverterTypeTimelineController_lift(_ handle: UInt64) throws -> 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTimelineController_lower(_ value: TimelineController) -> UInt64 {
+@Sendable public func FfiConverterTypeTimelineController_lower(_ value: TimelineController) -> UInt64 {
     return FfiConverterTypeTimelineController.lower(value)
 }
 
@@ -3157,9 +3236,10 @@ open class TimelineListenerImpl: TimelineListener, @unchecked Sendable {
 
     
 open func onUpdate(update: TimelineUpdate)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_timelinelistener_on_update(
             self.uniffiCloneHandle(),
-        FfiConverterTypeTimelineUpdate_lower(update),$0
+        FfiConverterTypeTimelineUpdate_lower(update),uniffiCallStatus
     )
 }
 }
@@ -3168,9 +3248,10 @@ open func onUpdate(update: TimelineUpdate)  {try! rustCall() {
      * The people typing right now, not including me, with their names and photos.
      */
 open func onTyping(people: [Reader])  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_timelinelistener_on_typing(
             self.uniffiCloneHandle(),
-        FfiConverterSequenceTypeReader.lower(people),$0
+        FfiConverterSequenceTypeReader.lower(people),uniffiCallStatus
     )
 }
 }
@@ -3209,7 +3290,9 @@ fileprivate struct UniffiCallbackInterfaceTimelineListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let update = update
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeTimelineListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -3233,7 +3316,9 @@ fileprivate struct UniffiCallbackInterfaceTimelineListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let people = people
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeTimelineListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -3321,7 +3406,7 @@ public func FfiConverterTypeTimelineListener_lift(_ handle: UInt64) throws -> Ti
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTimelineListener_lower(_ value: TimelineListener) -> UInt64 {
+@Sendable public func FfiConverterTypeTimelineListener_lower(_ value: TimelineListener) -> UInt64 {
     return FfiConverterTypeTimelineListener.lower(value)
 }
 
@@ -3422,8 +3507,7 @@ open func accept()async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_verification_accept(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -3442,8 +3526,7 @@ open func cancel()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_verification_cancel(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -3463,8 +3546,7 @@ open func confirm()async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_verification_confirm(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -3483,8 +3565,7 @@ open func mismatch()async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_verification_mismatch(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -3497,8 +3578,9 @@ open func mismatch()async throws   {
     
 open func peer() -> VerificationPeer  {
     return try!  FfiConverterTypeVerificationPeer_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_verification_peer(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -3544,7 +3626,7 @@ public func FfiConverterTypeVerification_lift(_ handle: UInt64) throws -> Verifi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerification_lower(_ value: Verification) -> UInt64 {
+@Sendable public func FfiConverterTypeVerification_lower(_ value: Verification) -> UInt64 {
     return FfiConverterTypeVerification.lower(value)
 }
 
@@ -3612,9 +3694,10 @@ open class VerificationListenerImpl: VerificationListener, @unchecked Sendable {
 
     
 open func onState(state: VerificationState)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_verificationlistener_on_state(
             self.uniffiCloneHandle(),
-        FfiConverterTypeVerificationState_lower(state),$0
+        FfiConverterTypeVerificationState_lower(state),uniffiCallStatus
     )
 }
 }
@@ -3653,7 +3736,9 @@ fileprivate struct UniffiCallbackInterfaceVerificationListener {
             uniffiOutReturn: UnsafeMutableRawPointer,
             uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
         ) in
-            let makeCall = {
+            nonisolated(unsafe) let state = state
+
+            let makeCall: @Sendable () throws -> () = {
                 () throws -> () in
                 guard let uniffiObj = try? FfiConverterTypeVerificationListener.handleMap.get(handle: uniffiHandle) else {
                     throw UniffiInternalError.unexpectedStaleHandle
@@ -3741,7 +3826,7 @@ public func FfiConverterTypeVerificationListener_lift(_ handle: UInt64) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerificationListener_lower(_ value: VerificationListener) -> UInt64 {
+@Sendable public func FfiConverterTypeVerificationListener_lower(_ value: VerificationListener) -> UInt64 {
     return FfiConverterTypeVerificationListener.lower(value)
 }
 
@@ -4164,10 +4249,11 @@ open class XeniaClient: XeniaClientProtocol, @unchecked Sendable {
 public convenience init(config: ClientConfig, secrets: SecretStore, listener: ClientListener) {
     let handle =
         try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_constructor_xeniaclient_new(
         FfiConverterTypeClientConfig_lower(config),
         FfiConverterTypeSecretStore_lower(secrets),
-        FfiConverterTypeClientListener_lower(listener),$0
+        FfiConverterTypeClientListener_lower(listener),uniffiCallStatus
     )
 }
     self.init(unsafeFromHandle: handle)
@@ -4190,8 +4276,7 @@ open func addNotificationKeyword(keyword: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_add_notification_keyword(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(keyword)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(keyword)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4207,8 +4292,7 @@ open func block(userId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_block(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(userId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4227,8 +4311,7 @@ open func blockedPeople()async throws  -> [Person]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_blocked_people(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4247,8 +4330,7 @@ open func blockedUserIds()async  -> [String]  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_blocked_user_ids(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4268,8 +4350,7 @@ open func clearMediaCache()async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_clear_media_cache(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4288,8 +4369,7 @@ open func notificationKeywords()async throws  -> [String]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_notification_keywords(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4305,8 +4385,7 @@ open func removeAvatar()async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_remove_avatar(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4322,8 +4401,7 @@ open func removeNotificationKeyword(keyword: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_remove_notification_keyword(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(keyword)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(keyword)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4342,8 +4420,7 @@ open func setAvatar(data: Data, mimetype: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_set_avatar(
-                    self.uniffiCloneHandle(),
-                    FfiConverterData.lower(data),FfiConverterString.lower(mimetype)
+                        self.uniffiCloneHandle(),FfiConverterData.lower(data),FfiConverterString.lower(mimetype)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4362,8 +4439,7 @@ open func storageUsage()async  -> StorageUsage  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_storage_usage(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4380,8 +4456,7 @@ open func unblock(userId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_unblock(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(userId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4397,8 +4472,7 @@ open func acceptInvite(roomId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_accept_invite(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4414,8 +4488,9 @@ open func acceptInvite(roomId: String)async throws   {
      */
 open func account() -> Account?  {
     return try!  FfiConverterOptionTypeAccount.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_account(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -4425,10 +4500,11 @@ open func account() -> Account?  {
      */
 open func archiveSummary(rooms: [RoomSummary], scope: Scope?) -> ArchiveSummary  {
     return try!  FfiConverterTypeArchiveSummary_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_archive_summary(
             self.uniffiCloneHandle(),
         FfiConverterSequenceTypeRoomSummary.lower(rooms),
-        FfiConverterOptionTypeScope.lower(scope),$0
+        FfiConverterOptionTypeScope.lower(scope),uniffiCallStatus
     )
 })
 }
@@ -4441,8 +4517,7 @@ open func checkServer(address: String)async throws  -> ServerInfo  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_check_server(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(address)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(address)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4459,10 +4534,11 @@ open func checkServer(address: String)async throws  -> ServerInfo  {
      */
 open func countUnread(rooms: [RoomSummary], scope: Scope?) -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_count_unread(
             self.uniffiCloneHandle(),
         FfiConverterSequenceTypeRoomSummary.lower(rooms),
-        FfiConverterOptionTypeScope.lower(scope),$0
+        FfiConverterOptionTypeScope.lower(scope),uniffiCallStatus
     )
 })
 }
@@ -4475,8 +4551,7 @@ open func createGroup(name: String, userIds: [String])async throws  -> String  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_create_group(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(name),FfiConverterSequenceString.lower(userIds)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(name),FfiConverterSequenceString.lower(userIds)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4492,8 +4567,7 @@ open func declineInvite(roomId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_decline_invite(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4509,8 +4583,9 @@ open func declineInvite(roomId: String)async throws   {
      */
 open func defaultServer() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_default_server(
-            self.uniffiCloneHandle(),$0
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -4520,11 +4595,12 @@ open func defaultServer() -> String  {
      */
 open func filterAllRooms(rooms: [RoomSummary], filter: ListFilter, query: String) -> [RoomSummary]  {
     return try!  FfiConverterSequenceTypeRoomSummary.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_filter_all_rooms(
             self.uniffiCloneHandle(),
         FfiConverterSequenceTypeRoomSummary.lower(rooms),
         FfiConverterTypeListFilter_lower(filter),
-        FfiConverterString.lower(query),$0
+        FfiConverterString.lower(query),uniffiCallStatus
     )
 })
 }
@@ -4534,12 +4610,13 @@ open func filterAllRooms(rooms: [RoomSummary], filter: ListFilter, query: String
      */
 open func filterRooms(rooms: [RoomSummary], scope: Scope, filter: ListFilter, query: String) -> [RoomSummary]  {
     return try!  FfiConverterSequenceTypeRoomSummary.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_filter_rooms(
             self.uniffiCloneHandle(),
         FfiConverterSequenceTypeRoomSummary.lower(rooms),
         FfiConverterTypeScope_lower(scope),
         FfiConverterTypeListFilter_lower(filter),
-        FfiConverterString.lower(query),$0
+        FfiConverterString.lower(query),uniffiCallStatus
     )
 })
 }
@@ -4549,8 +4626,7 @@ open func invite(roomId: String, userIds: [String])async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_invite(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterSequenceString.lower(userIds)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterSequenceString.lower(userIds)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4569,8 +4645,7 @@ open func join(address: String)async throws  -> String  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_join(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(address)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(address)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4586,8 +4661,7 @@ open func leave(roomId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_leave(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4606,8 +4680,7 @@ open func loadDraft(roomId: String, threadRoot: String?)async  -> String?  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_load_draft(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterOptionString.lower(threadRoot)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterOptionString.lower(threadRoot)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4627,8 +4700,7 @@ open func markAllRead(scope: Scope?)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_mark_all_read(
-                    self.uniffiCloneHandle(),
-                    FfiConverterOptionTypeScope.lower(scope)
+                        self.uniffiCloneHandle(),FfiConverterOptionTypeScope.lower(scope)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4647,8 +4719,7 @@ open func markRead(roomId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_mark_read(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4667,8 +4738,7 @@ open func members(roomId: String)async throws  -> [Member]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_members(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4688,8 +4758,7 @@ open func pause()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_pause(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4709,8 +4778,7 @@ open func profile(userId: String)async throws  -> Person  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_profile(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(userId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4729,8 +4797,7 @@ open func publicRooms(query: String)async throws  -> [DirectoryRoom]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_public_rooms(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(query)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(query)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4749,8 +4816,7 @@ open func restore()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_restore(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4771,8 +4837,7 @@ open func resume()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_resume(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4789,11 +4854,12 @@ open func resume()async   {
      */
 open func rooms(scope: Scope, filter: ListFilter, query: String) -> [RoomSummary]  {
     return try!  FfiConverterSequenceTypeRoomSummary.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_rooms(
             self.uniffiCloneHandle(),
         FfiConverterTypeScope_lower(scope),
         FfiConverterTypeListFilter_lower(filter),
-        FfiConverterString.lower(query),$0
+        FfiConverterString.lower(query),uniffiCallStatus
     )
 })
 }
@@ -4806,8 +4872,7 @@ open func saveDraft(roomId: String, threadRoot: String?, text: String)async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_save_draft(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterOptionString.lower(threadRoot),FfiConverterString.lower(text)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterOptionString.lower(threadRoot),FfiConverterString.lower(text)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4827,8 +4892,7 @@ open func searchPeople(query: String)async throws  -> [Person]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_search_people(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(query)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(query)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -4847,8 +4911,7 @@ open func setArchived(roomId: String, archived: Bool)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_set_archived(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterBool.lower(archived)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterBool.lower(archived)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4864,8 +4927,7 @@ open func setDisplayName(name: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_set_display_name(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(name)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(name)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4881,8 +4943,7 @@ open func setFavourite(roomId: String, favourite: Bool)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_set_favourite(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterBool.lower(favourite)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterBool.lower(favourite)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4901,8 +4962,7 @@ open func setFavouriteOrder(roomId: String, order: Double)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_set_favourite_order(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterDouble.lower(order)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterDouble.lower(order)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4921,8 +4981,7 @@ open func setMarkedUnread(roomId: String, unread: Bool)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_set_marked_unread(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterBool.lower(unread)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterBool.lower(unread)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4937,9 +4996,10 @@ open func setMarkedUnread(roomId: String, unread: Bool)async throws   {
      * What's on screen and how this device notifies, for deciding notifications.
      */
 open func setNotificationContext(context: NotificationContext)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_set_notification_context(
             self.uniffiCloneHandle(),
-        FfiConverterTypeNotificationContext_lower(context),$0
+        FfiConverterTypeNotificationContext_lower(context),uniffiCallStatus
     )
 }
 }
@@ -4949,8 +5009,7 @@ open func setNotificationMode(roomId: String, mode: NotificationMode)async throw
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_set_notification_mode(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterTypeNotificationMode_lower(mode)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterTypeNotificationMode_lower(mode)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4966,8 +5025,7 @@ open func setRoomName(roomId: String, name: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_set_room_name(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterString.lower(name)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterString.lower(name)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -4983,8 +5041,7 @@ open func setRoomTopic(roomId: String, topic: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_set_room_topic(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterString.lower(topic)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterString.lower(topic)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -5000,9 +5057,10 @@ open func setRoomTopic(roomId: String, topic: String)async throws   {
      * with a private receipt only my own devices see.
      */
 open func setSendReadReceipts(enabled: Bool)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_set_send_read_receipts(
             self.uniffiCloneHandle(),
-        FfiConverterBool.lower(enabled),$0
+        FfiConverterBool.lower(enabled),uniffiCallStatus
     )
 }
 }
@@ -5012,9 +5070,10 @@ open func setSendReadReceipts(enabled: Bool)  {try! rustCall() {
      * effect in conversations opened after the change.
      */
 open func setShowMembershipChanges(show: Bool)  {try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_set_show_membership_changes(
             self.uniffiCloneHandle(),
-        FfiConverterBool.lower(show),$0
+        FfiConverterBool.lower(show),uniffiCallStatus
     )
 }
 }
@@ -5027,8 +5086,7 @@ open func signIn(server: String, username: String, password: String)async throws
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_sign_in(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(server),FfiConverterString.lower(username),FfiConverterString.lower(password)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(server),FfiConverterString.lower(username),FfiConverterString.lower(password)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5047,8 +5105,7 @@ open func signOut()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_sign_out(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -5068,8 +5125,7 @@ open func startDirectChat(userId: String)async throws  -> String  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_start_direct_chat(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(userId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5085,9 +5141,10 @@ open func startDirectChat(userId: String)async throws  -> String  {
      */
 open func unreadTotal(scope: Scope) -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_method_xeniaclient_unread_total(
             self.uniffiCloneHandle(),
-        FfiConverterTypeScope_lower(scope),$0
+        FfiConverterTypeScope_lower(scope),uniffiCallStatus
     )
 })
 }
@@ -5100,8 +5157,7 @@ open func enableBackup()async throws  -> String  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_enable_backup(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5120,8 +5176,7 @@ open func encryptionStatus()async throws  -> EncryptionStatus  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_encryption_status(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5140,8 +5195,7 @@ open func recover(recoveryKey: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_recover(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(recoveryKey)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(recoveryKey)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -5160,8 +5214,7 @@ open func resetRecoveryKey()async throws  -> String  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_reset_recovery_key(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5181,8 +5234,7 @@ open func joinLink(address: String, via: [String])async throws  -> String  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_join_link(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(address),FfiConverterSequenceString.lower(via)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(address),FfiConverterSequenceString.lower(via)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5202,8 +5254,7 @@ open func joinedRoom(address: String)async throws  -> String?  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_joined_room(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(address)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(address)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5223,8 +5274,7 @@ open func linkPreview(url: String)async throws  -> LinkPreview?  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_link_preview(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(url)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(url)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5243,8 +5293,7 @@ open func loadAvatar(mxcUrl: String, sizePx: UInt32)async throws  -> Data  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_load_avatar(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(mxcUrl),FfiConverterUInt32.lower(sizePx)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(mxcUrl),FfiConverterUInt32.lower(sizePx)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5263,8 +5312,7 @@ open func loadMedia(source: String)async throws  -> Data  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_load_media(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(source)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(source)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5284,8 +5332,7 @@ open func loadThumbnail(source: String, widthPx: UInt32, heightPx: UInt32)async 
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_load_thumbnail(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(source),FfiConverterUInt32.lower(widthPx),FfiConverterUInt32.lower(heightPx)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(source),FfiConverterUInt32.lower(widthPx),FfiConverterUInt32.lower(heightPx)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5305,8 +5352,7 @@ open func saveMedia(source: String, filename: String)async throws  -> String  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_save_media(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(source),FfiConverterString.lower(filename)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(source),FfiConverterString.lower(filename)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5326,8 +5372,7 @@ open func mentions(roomId: String, limit: UInt32)async throws  -> [MentionHit]  
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_mentions(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterUInt32.lower(limit)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterUInt32.lower(limit)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5347,8 +5392,7 @@ open func registerPusher(registration: PushRegistration)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_register_pusher(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypePushRegistration_lower(registration)
+                        self.uniffiCloneHandle(),FfiConverterTypePushRegistration_lower(registration)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -5367,8 +5411,7 @@ open func unregisterPusher(pushKey: String, appId: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_unregister_pusher(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(pushKey),FfiConverterString.lower(appId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(pushKey),FfiConverterString.lower(appId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -5388,8 +5431,7 @@ open func searchMessages(query: String, scope: SearchScope, filters: SearchFilte
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_search_messages(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(query),FfiConverterTypeSearchScope_lower(scope),FfiConverterTypeSearchFilters_lower(filters)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(query),FfiConverterTypeSearchScope_lower(scope),FfiConverterTypeSearchFilters_lower(filters)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_u64,
@@ -5408,8 +5450,7 @@ open func threadList(roomId: String, listener: ThreadListListener)async throws  
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_thread_list(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterTypeThreadListListener_lower(listener)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterTypeThreadListListener_lower(listener)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_u64,
@@ -5428,8 +5469,7 @@ open func sendMessage(roomId: String, message: ComposedMessage)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_send_message(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterTypeComposedMessage_lower(message)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterTypeComposedMessage_lower(message)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -5449,8 +5489,7 @@ open func timeline(roomId: String, focus: TimelineFocus, listener: TimelineListe
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_timeline(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(roomId),FfiConverterTypeTimelineFocus_lower(focus),FfiConverterTypeTimelineListener_lower(listener)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(roomId),FfiConverterTypeTimelineFocus_lower(focus),FfiConverterTypeTimelineListener_lower(listener)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_u64,
@@ -5471,8 +5510,7 @@ open func checkPassword(password: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_check_password(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(password)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(password)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -5491,8 +5529,7 @@ open func incomingVerification(userId: String, flowId: String, listener: Verific
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_incoming_verification(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(userId),FfiConverterString.lower(flowId),FfiConverterTypeVerificationListener_lower(listener)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId),FfiConverterString.lower(flowId),FfiConverterTypeVerificationListener_lower(listener)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_u64,
@@ -5511,8 +5548,7 @@ open func personTrust(userId: String)async  -> PersonTrust  {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_person_trust(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(userId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5529,8 +5565,7 @@ open func renameSession(deviceId: String, name: String)async throws   {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_rename_session(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(deviceId),FfiConverterString.lower(name)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterString.lower(name)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -5551,8 +5586,7 @@ open func resetEncryptionIdentity(password: String)async throws  -> String  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_reset_encryption_identity(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(password)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(password)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5571,8 +5605,7 @@ open func sessions()async throws  -> [Session]  {
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_sessions(
-                    self.uniffiCloneHandle()
-                    
+                        self.uniffiCloneHandle()
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -5592,8 +5625,7 @@ open func signOutSessions(deviceIds: [String], password: String?)async throws   
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_sign_out_sessions(
-                    self.uniffiCloneHandle(),
-                    FfiConverterSequenceString.lower(deviceIds),FfiConverterOptionString.lower(password)
+                        self.uniffiCloneHandle(),FfiConverterSequenceString.lower(deviceIds),FfiConverterOptionString.lower(password)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_void,
@@ -5612,8 +5644,7 @@ open func verifyPerson(userId: String, listener: VerificationListener)async thro
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_verify_person(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(userId),FfiConverterTypeVerificationListener_lower(listener)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(userId),FfiConverterTypeVerificationListener_lower(listener)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_u64,
@@ -5632,8 +5663,7 @@ open func verifySession(deviceId: String, listener: VerificationListener)async t
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_verify_session(
-                    self.uniffiCloneHandle(),
-                    FfiConverterString.lower(deviceId),FfiConverterTypeVerificationListener_lower(listener)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterTypeVerificationListener_lower(listener)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_u64,
@@ -5652,8 +5682,7 @@ open func verifyThisDevice(listener: VerificationListener)async throws  -> Verif
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_xeniaclient_verify_this_device(
-                    self.uniffiCloneHandle(),
-                    FfiConverterTypeVerificationListener_lower(listener)
+                        self.uniffiCloneHandle(),FfiConverterTypeVerificationListener_lower(listener)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_u64,
@@ -5705,7 +5734,7 @@ public func FfiConverterTypeXeniaClient_lift(_ handle: UInt64) throws -> XeniaCl
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeXeniaClient_lower(_ value: XeniaClient) -> UInt64 {
+@Sendable public func FfiConverterTypeXeniaClient_lower(_ value: XeniaClient) -> UInt64 {
     return FfiConverterTypeXeniaClient.lower(value)
 }
 
@@ -5788,7 +5817,7 @@ public func FfiConverterTypeAccount_lift(_ buf: RustBuffer) throws -> Account {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeAccount_lower(_ value: Account) -> RustBuffer {
+@Sendable public func FfiConverterTypeAccount_lower(_ value: Account) -> RustBuffer {
     return FfiConverterTypeAccount.lower(value)
 }
 
@@ -5851,7 +5880,7 @@ public func FfiConverterTypeArchiveSummary_lift(_ buf: RustBuffer) throws -> Arc
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeArchiveSummary_lower(_ value: ArchiveSummary) -> RustBuffer {
+@Sendable public func FfiConverterTypeArchiveSummary_lower(_ value: ArchiveSummary) -> RustBuffer {
     return FfiConverterTypeArchiveSummary.lower(value)
 }
 
@@ -5958,7 +5987,7 @@ public func FfiConverterTypeAttachment_lift(_ buf: RustBuffer) throws -> Attachm
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeAttachment_lower(_ value: Attachment) -> RustBuffer {
+@Sendable public func FfiConverterTypeAttachment_lower(_ value: Attachment) -> RustBuffer {
     return FfiConverterTypeAttachment.lower(value)
 }
 
@@ -6057,7 +6086,7 @@ public func FfiConverterTypeClientConfig_lift(_ buf: RustBuffer) throws -> Clien
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeClientConfig_lower(_ value: ClientConfig) -> RustBuffer {
+@Sendable public func FfiConverterTypeClientConfig_lower(_ value: ClientConfig) -> RustBuffer {
     return FfiConverterTypeClientConfig.lower(value)
 }
 
@@ -6158,7 +6187,7 @@ public func FfiConverterTypeComposedMessage_lift(_ buf: RustBuffer) throws -> Co
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeComposedMessage_lower(_ value: ComposedMessage) -> RustBuffer {
+@Sendable public func FfiConverterTypeComposedMessage_lower(_ value: ComposedMessage) -> RustBuffer {
     return FfiConverterTypeComposedMessage.lower(value)
 }
 
@@ -6221,7 +6250,7 @@ public func FfiConverterTypeDelivery_lift(_ buf: RustBuffer) throws -> Delivery 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDelivery_lower(_ value: Delivery) -> RustBuffer {
+@Sendable public func FfiConverterTypeDelivery_lower(_ value: Delivery) -> RustBuffer {
     return FfiConverterTypeDelivery.lower(value)
 }
 
@@ -6314,7 +6343,7 @@ public func FfiConverterTypeDirectoryRoom_lift(_ buf: RustBuffer) throws -> Dire
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeDirectoryRoom_lower(_ value: DirectoryRoom) -> RustBuffer {
+@Sendable public func FfiConverterTypeDirectoryRoom_lower(_ value: DirectoryRoom) -> RustBuffer {
     return FfiConverterTypeDirectoryRoom.lower(value)
 }
 
@@ -6371,7 +6400,7 @@ public func FfiConverterTypeEditableText_lift(_ buf: RustBuffer) throws -> Edita
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEditableText_lower(_ value: EditableText) -> RustBuffer {
+@Sendable public func FfiConverterTypeEditableText_lower(_ value: EditableText) -> RustBuffer {
     return FfiConverterTypeEditableText.lower(value)
 }
 
@@ -6431,7 +6460,7 @@ public func FfiConverterTypeEncryptionStatus_lift(_ buf: RustBuffer) throws -> E
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeEncryptionStatus_lower(_ value: EncryptionStatus) -> RustBuffer {
+@Sendable public func FfiConverterTypeEncryptionStatus_lower(_ value: EncryptionStatus) -> RustBuffer {
     return FfiConverterTypeEncryptionStatus.lower(value)
 }
 
@@ -6574,7 +6603,7 @@ public func FfiConverterTypeIncomingMessage_lift(_ buf: RustBuffer) throws -> In
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeIncomingMessage_lower(_ value: IncomingMessage) -> RustBuffer {
+@Sendable public func FfiConverterTypeIncomingMessage_lower(_ value: IncomingMessage) -> RustBuffer {
     return FfiConverterTypeIncomingMessage.lower(value)
 }
 
@@ -6657,7 +6686,7 @@ public func FfiConverterTypeLinkPreview_lift(_ buf: RustBuffer) throws -> LinkPr
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeLinkPreview_lower(_ value: LinkPreview) -> RustBuffer {
+@Sendable public func FfiConverterTypeLinkPreview_lower(_ value: LinkPreview) -> RustBuffer {
     return FfiConverterTypeLinkPreview.lower(value)
 }
 
@@ -6724,7 +6753,7 @@ public func FfiConverterTypeListSnapshot_lift(_ buf: RustBuffer) throws -> ListS
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeListSnapshot_lower(_ value: ListSnapshot) -> RustBuffer {
+@Sendable public func FfiConverterTypeListSnapshot_lower(_ value: ListSnapshot) -> RustBuffer {
     return FfiConverterTypeListSnapshot.lower(value)
 }
 
@@ -6814,7 +6843,7 @@ public func FfiConverterTypeMediaInfo_lift(_ buf: RustBuffer) throws -> MediaInf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMediaInfo_lower(_ value: MediaInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeMediaInfo_lower(_ value: MediaInfo) -> RustBuffer {
     return FfiConverterTypeMediaInfo.lower(value)
 }
 
@@ -6899,7 +6928,7 @@ public func FfiConverterTypeMember_lift(_ buf: RustBuffer) throws -> Member {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMember_lower(_ value: Member) -> RustBuffer {
+@Sendable public func FfiConverterTypeMember_lower(_ value: Member) -> RustBuffer {
     return FfiConverterTypeMember.lower(value)
 }
 
@@ -6998,7 +7027,7 @@ public func FfiConverterTypeMentionHit_lift(_ buf: RustBuffer) throws -> Mention
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMentionHit_lower(_ value: MentionHit) -> RustBuffer {
+@Sendable public func FfiConverterTypeMentionHit_lower(_ value: MentionHit) -> RustBuffer {
     return FfiConverterTypeMentionHit.lower(value)
 }
 
@@ -7061,7 +7090,7 @@ public func FfiConverterTypeMentionRef_lift(_ buf: RustBuffer) throws -> Mention
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMentionRef_lower(_ value: MentionRef) -> RustBuffer {
+@Sendable public func FfiConverterTypeMentionRef_lower(_ value: MentionRef) -> RustBuffer {
     return FfiConverterTypeMentionRef.lower(value)
 }
 
@@ -7152,7 +7181,7 @@ public func FfiConverterTypeMessageHit_lift(_ buf: RustBuffer) throws -> Message
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMessageHit_lower(_ value: MessageHit) -> RustBuffer {
+@Sendable public func FfiConverterTypeMessageHit_lower(_ value: MessageHit) -> RustBuffer {
     return FfiConverterTypeMessageHit.lower(value)
 }
 
@@ -7213,7 +7242,7 @@ public func FfiConverterTypeNoteLine_lift(_ buf: RustBuffer) throws -> NoteLine 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeNoteLine_lower(_ value: NoteLine) -> RustBuffer {
+@Sendable public func FfiConverterTypeNoteLine_lower(_ value: NoteLine) -> RustBuffer {
     return FfiConverterTypeNoteLine.lower(value)
 }
 
@@ -7292,7 +7321,7 @@ public func FfiConverterTypeNotificationContext_lift(_ buf: RustBuffer) throws -
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeNotificationContext_lower(_ value: NotificationContext) -> RustBuffer {
+@Sendable public func FfiConverterTypeNotificationContext_lower(_ value: NotificationContext) -> RustBuffer {
     return FfiConverterTypeNotificationContext.lower(value)
 }
 
@@ -7375,7 +7404,7 @@ public func FfiConverterTypeNotificationLine_lift(_ buf: RustBuffer) throws -> N
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeNotificationLine_lower(_ value: NotificationLine) -> RustBuffer {
+@Sendable public func FfiConverterTypeNotificationLine_lower(_ value: NotificationLine) -> RustBuffer {
     return FfiConverterTypeNotificationLine.lower(value)
 }
 
@@ -7436,7 +7465,7 @@ public func FfiConverterTypePerson_lift(_ buf: RustBuffer) throws -> Person {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePerson_lower(_ value: Person) -> RustBuffer {
+@Sendable public func FfiConverterTypePerson_lower(_ value: Person) -> RustBuffer {
     return FfiConverterTypePerson.lower(value)
 }
 
@@ -7524,7 +7553,7 @@ public func FfiConverterTypePollAnswer_lift(_ buf: RustBuffer) throws -> PollAns
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePollAnswer_lower(_ value: PollAnswer) -> RustBuffer {
+@Sendable public func FfiConverterTypePollAnswer_lower(_ value: PollAnswer) -> RustBuffer {
     return FfiConverterTypePollAnswer.lower(value)
 }
 
@@ -7621,7 +7650,7 @@ public func FfiConverterTypePushRegistration_lift(_ buf: RustBuffer) throws -> P
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePushRegistration_lower(_ value: PushRegistration) -> RustBuffer {
+@Sendable public func FfiConverterTypePushRegistration_lower(_ value: PushRegistration) -> RustBuffer {
     return FfiConverterTypePushRegistration.lower(value)
 }
 
@@ -7686,7 +7715,7 @@ public func FfiConverterTypePushedMessage_lift(_ buf: RustBuffer) throws -> Push
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePushedMessage_lower(_ value: PushedMessage) -> RustBuffer {
+@Sendable public func FfiConverterTypePushedMessage_lower(_ value: PushedMessage) -> RustBuffer {
     return FfiConverterTypePushedMessage.lower(value)
 }
 
@@ -7754,7 +7783,7 @@ public func FfiConverterTypeReaction_lift(_ buf: RustBuffer) throws -> Reaction 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeReaction_lower(_ value: Reaction) -> RustBuffer {
+@Sendable public func FfiConverterTypeReaction_lower(_ value: Reaction) -> RustBuffer {
     return FfiConverterTypeReaction.lower(value)
 }
 
@@ -7811,7 +7840,7 @@ public func FfiConverterTypeReadReceipt_lift(_ buf: RustBuffer) throws -> ReadRe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeReadReceipt_lower(_ value: ReadReceipt) -> RustBuffer {
+@Sendable public func FfiConverterTypeReadReceipt_lower(_ value: ReadReceipt) -> RustBuffer {
     return FfiConverterTypeReadReceipt.lower(value)
 }
 
@@ -7877,7 +7906,7 @@ public func FfiConverterTypeReadReceipts_lift(_ buf: RustBuffer) throws -> ReadR
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeReadReceipts_lower(_ value: ReadReceipts) -> RustBuffer {
+@Sendable public func FfiConverterTypeReadReceipts_lower(_ value: ReadReceipts) -> RustBuffer {
     return FfiConverterTypeReadReceipts.lower(value)
 }
 
@@ -7935,7 +7964,7 @@ public func FfiConverterTypeReader_lift(_ buf: RustBuffer) throws -> Reader {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeReader_lower(_ value: Reader) -> RustBuffer {
+@Sendable public func FfiConverterTypeReader_lower(_ value: Reader) -> RustBuffer {
     return FfiConverterTypeReader.lower(value)
 }
 
@@ -8005,7 +8034,7 @@ public func FfiConverterTypeReplyPreview_lift(_ buf: RustBuffer) throws -> Reply
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeReplyPreview_lower(_ value: ReplyPreview) -> RustBuffer {
+@Sendable public func FfiConverterTypeReplyPreview_lower(_ value: ReplyPreview) -> RustBuffer {
     return FfiConverterTypeReplyPreview.lower(value)
 }
 
@@ -8094,7 +8123,7 @@ public func FfiConverterTypeRichSpan_lift(_ buf: RustBuffer) throws -> RichSpan 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRichSpan_lower(_ value: RichSpan) -> RustBuffer {
+@Sendable public func FfiConverterTypeRichSpan_lower(_ value: RichSpan) -> RustBuffer {
     return FfiConverterTypeRichSpan.lower(value)
 }
 
@@ -8359,7 +8388,7 @@ public func FfiConverterTypeRoomSummary_lift(_ buf: RustBuffer) throws -> RoomSu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRoomSummary_lower(_ value: RoomSummary) -> RustBuffer {
+@Sendable public func FfiConverterTypeRoomSummary_lower(_ value: RoomSummary) -> RustBuffer {
     return FfiConverterTypeRoomSummary.lower(value)
 }
 
@@ -8425,7 +8454,7 @@ public func FfiConverterTypeRunPosition_lift(_ buf: RustBuffer) throws -> RunPos
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRunPosition_lower(_ value: RunPosition) -> RustBuffer {
+@Sendable public func FfiConverterTypeRunPosition_lower(_ value: RunPosition) -> RustBuffer {
     return FfiConverterTypeRunPosition.lower(value)
 }
 
@@ -8485,7 +8514,7 @@ public func FfiConverterTypeSasEmoji_lift(_ buf: RustBuffer) throws -> SasEmoji 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSasEmoji_lower(_ value: SasEmoji) -> RustBuffer {
+@Sendable public func FfiConverterTypeSasEmoji_lower(_ value: SasEmoji) -> RustBuffer {
     return FfiConverterTypeSasEmoji.lower(value)
 }
 
@@ -8584,7 +8613,7 @@ public func FfiConverterTypeSearchCoverage_lift(_ buf: RustBuffer) throws -> Sea
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSearchCoverage_lower(_ value: SearchCoverage) -> RustBuffer {
+@Sendable public func FfiConverterTypeSearchCoverage_lower(_ value: SearchCoverage) -> RustBuffer {
     return FfiConverterTypeSearchCoverage.lower(value)
 }
 
@@ -8683,7 +8712,7 @@ public func FfiConverterTypeSearchFilters_lift(_ buf: RustBuffer) throws -> Sear
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSearchFilters_lower(_ value: SearchFilters) -> RustBuffer {
+@Sendable public func FfiConverterTypeSearchFilters_lower(_ value: SearchFilters) -> RustBuffer {
     return FfiConverterTypeSearchFilters.lower(value)
 }
 
@@ -8763,7 +8792,7 @@ public func FfiConverterTypeSeen_lift(_ buf: RustBuffer) throws -> Seen {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSeen_lower(_ value: Seen) -> RustBuffer {
+@Sendable public func FfiConverterTypeSeen_lower(_ value: Seen) -> RustBuffer {
     return FfiConverterTypeSeen.lower(value)
 }
 
@@ -8846,7 +8875,7 @@ public func FfiConverterTypeServerInfo_lift(_ buf: RustBuffer) throws -> ServerI
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeServerInfo_lower(_ value: ServerInfo) -> RustBuffer {
+@Sendable public func FfiConverterTypeServerInfo_lower(_ value: ServerInfo) -> RustBuffer {
     return FfiConverterTypeServerInfo.lower(value)
 }
 
@@ -8937,7 +8966,7 @@ public func FfiConverterTypeSession_lift(_ buf: RustBuffer) throws -> Session {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSession_lower(_ value: Session) -> RustBuffer {
+@Sendable public func FfiConverterTypeSession_lower(_ value: Session) -> RustBuffer {
     return FfiConverterTypeSession.lower(value)
 }
 
@@ -9044,7 +9073,7 @@ public func FfiConverterTypeShareTarget_lift(_ buf: RustBuffer) throws -> ShareT
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeShareTarget_lower(_ value: ShareTarget) -> RustBuffer {
+@Sendable public func FfiConverterTypeShareTarget_lower(_ value: ShareTarget) -> RustBuffer {
     return FfiConverterTypeShareTarget.lower(value)
 }
 
@@ -9105,7 +9134,7 @@ public func FfiConverterTypeStorageUsage_lift(_ buf: RustBuffer) throws -> Stora
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeStorageUsage_lower(_ value: StorageUsage) -> RustBuffer {
+@Sendable public func FfiConverterTypeStorageUsage_lower(_ value: StorageUsage) -> RustBuffer {
     return FfiConverterTypeStorageUsage.lower(value)
 }
 
@@ -9162,7 +9191,7 @@ public func FfiConverterTypeTextMark_lift(_ buf: RustBuffer) throws -> TextMark 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextMark_lower(_ value: TextMark) -> RustBuffer {
+@Sendable public func FfiConverterTypeTextMark_lower(_ value: TextMark) -> RustBuffer {
     return FfiConverterTypeTextMark.lower(value)
 }
 
@@ -9219,7 +9248,7 @@ public func FfiConverterTypeTextSegment_lift(_ buf: RustBuffer) throws -> TextSe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextSegment_lower(_ value: TextSegment) -> RustBuffer {
+@Sendable public func FfiConverterTypeTextSegment_lower(_ value: TextSegment) -> RustBuffer {
     return FfiConverterTypeTextSegment.lower(value)
 }
 
@@ -9297,7 +9326,7 @@ public func FfiConverterTypeThreadEntry_lift(_ buf: RustBuffer) throws -> Thread
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeThreadEntry_lower(_ value: ThreadEntry) -> RustBuffer {
+@Sendable public func FfiConverterTypeThreadEntry_lower(_ value: ThreadEntry) -> RustBuffer {
     return FfiConverterTypeThreadEntry.lower(value)
 }
 
@@ -9355,7 +9384,7 @@ public func FfiConverterTypeThreadListUpdate_lift(_ buf: RustBuffer) throws -> T
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeThreadListUpdate_lower(_ value: ThreadListUpdate) -> RustBuffer {
+@Sendable public func FfiConverterTypeThreadListUpdate_lower(_ value: ThreadListUpdate) -> RustBuffer {
     return FfiConverterTypeThreadListUpdate.lower(value)
 }
 
@@ -9432,7 +9461,7 @@ public func FfiConverterTypeThreadMessage_lift(_ buf: RustBuffer) throws -> Thre
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeThreadMessage_lower(_ value: ThreadMessage) -> RustBuffer {
+@Sendable public func FfiConverterTypeThreadMessage_lower(_ value: ThreadMessage) -> RustBuffer {
     return FfiConverterTypeThreadMessage.lower(value)
 }
 
@@ -9512,7 +9541,7 @@ public func FfiConverterTypeThreadSummary_lift(_ buf: RustBuffer) throws -> Thre
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeThreadSummary_lower(_ value: ThreadSummary) -> RustBuffer {
+@Sendable public func FfiConverterTypeThreadSummary_lower(_ value: ThreadSummary) -> RustBuffer {
     return FfiConverterTypeThreadSummary.lower(value)
 }
 
@@ -9712,7 +9741,7 @@ public func FfiConverterTypeTimelineMessage_lift(_ buf: RustBuffer) throws -> Ti
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTimelineMessage_lower(_ value: TimelineMessage) -> RustBuffer {
+@Sendable public func FfiConverterTypeTimelineMessage_lower(_ value: TimelineMessage) -> RustBuffer {
     return FfiConverterTypeTimelineMessage.lower(value)
 }
 
@@ -9816,7 +9845,7 @@ public func FfiConverterTypeTimelineUpdate_lift(_ buf: RustBuffer) throws -> Tim
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTimelineUpdate_lower(_ value: TimelineUpdate) -> RustBuffer {
+@Sendable public func FfiConverterTypeTimelineUpdate_lower(_ value: TimelineUpdate) -> RustBuffer {
     return FfiConverterTypeTimelineUpdate.lower(value)
 }
 
@@ -9897,12 +9926,11 @@ public func FfiConverterTypeVerificationPeer_lift(_ buf: RustBuffer) throws -> V
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerificationPeer_lower(_ value: VerificationPeer) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerificationPeer_lower(_ value: VerificationPeer) -> RustBuffer {
     return FfiConverterTypeVerificationPeer.lower(value)
 }
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * Where chat backup stands on this device.
  */
@@ -9992,13 +10020,12 @@ public func FfiConverterTypeBackupStatus_lift(_ buf: RustBuffer) throws -> Backu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeBackupStatus_lower(_ value: BackupStatus) -> RustBuffer {
+@Sendable public func FfiConverterTypeBackupStatus_lower(_ value: BackupStatus) -> RustBuffer {
     return FfiConverterTypeBackupStatus.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * What a message says, for one-line previews, reply quotes, thread summaries and notifications.
  */
@@ -10203,13 +10230,12 @@ public func FfiConverterTypeBody_lift(_ buf: RustBuffer) throws -> Body {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeBody_lower(_ value: Body) -> RustBuffer {
+@Sendable public func FfiConverterTypeBody_lower(_ value: Body) -> RustBuffer {
     return FfiConverterTypeBody.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * The connection to the server, for the "Connecting…" and offline indicators.
  */
@@ -10296,13 +10322,12 @@ public func FfiConverterTypeConnectionState_lift(_ buf: RustBuffer) throws -> Co
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeConnectionState_lower(_ value: ConnectionState) -> RustBuffer {
+@Sendable public func FfiConverterTypeConnectionState_lower(_ value: ConnectionState) -> RustBuffer {
     return FfiConverterTypeConnectionState.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * A list's filter.
  */
@@ -10383,13 +10408,12 @@ public func FfiConverterTypeListFilter_lift(_ buf: RustBuffer) throws -> ListFil
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeListFilter_lower(_ value: ListFilter) -> RustBuffer {
+@Sendable public func FfiConverterTypeListFilter_lower(_ value: ListFilter) -> RustBuffer {
     return FfiConverterTypeListFilter.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * Where a Matrix link points.
  */
@@ -10478,13 +10502,12 @@ public func FfiConverterTypeMatrixLink_lift(_ buf: RustBuffer) throws -> MatrixL
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMatrixLink_lower(_ value: MatrixLink) -> RustBuffer {
+@Sendable public func FfiConverterTypeMatrixLink_lower(_ value: MatrixLink) -> RustBuffer {
     return FfiConverterTypeMatrixLink.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum MembershipNote: Equatable, Hashable {
     
@@ -10601,13 +10624,12 @@ public func FfiConverterTypeMembershipNote_lift(_ buf: RustBuffer) throws -> Mem
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMembershipNote_lower(_ value: MembershipNote) -> RustBuffer {
+@Sendable public func FfiConverterTypeMembershipNote_lower(_ value: MembershipNote) -> RustBuffer {
     return FfiConverterTypeMembershipNote.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum MessageContent: Equatable, Hashable {
     
@@ -10799,13 +10821,12 @@ public func FfiConverterTypeMessageContent_lift(_ buf: RustBuffer) throws -> Mes
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMessageContent_lower(_ value: MessageContent) -> RustBuffer {
+@Sendable public func FfiConverterTypeMessageContent_lower(_ value: MessageContent) -> RustBuffer {
     return FfiConverterTypeMessageContent.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * A kind of message to search for.
  */
@@ -10903,13 +10924,12 @@ public func FfiConverterTypeMessageKind_lift(_ buf: RustBuffer) throws -> Messag
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeMessageKind_lower(_ value: MessageKind) -> RustBuffer {
+@Sendable public func FfiConverterTypeMessageKind_lower(_ value: MessageKind) -> RustBuffer {
     return FfiConverterTypeMessageKind.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * A change to a conversation, shown as a centered line in the timeline.
  */
@@ -11051,13 +11071,12 @@ public func FfiConverterTypeNote_lift(_ buf: RustBuffer) throws -> Note {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeNote_lower(_ value: Note) -> RustBuffer {
+@Sendable public func FfiConverterTypeNote_lower(_ value: Note) -> RustBuffer {
     return FfiConverterTypeNote.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * Which notification extension is opening the session.
  */
@@ -11127,13 +11146,12 @@ public func FfiConverterTypeNotificationExtension_lift(_ buf: RustBuffer) throws
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeNotificationExtension_lower(_ value: NotificationExtension) -> RustBuffer {
+@Sendable public func FfiConverterTypeNotificationExtension_lower(_ value: NotificationExtension) -> RustBuffer {
     return FfiConverterTypeNotificationExtension.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * How a room notifies this device.
  */
@@ -11204,13 +11222,12 @@ public func FfiConverterTypeNotificationMode_lift(_ buf: RustBuffer) throws -> N
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeNotificationMode_lower(_ value: NotificationMode) -> RustBuffer {
+@Sendable public func FfiConverterTypeNotificationMode_lower(_ value: NotificationMode) -> RustBuffer {
     return FfiConverterTypeNotificationMode.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * How much a person's encryption is trusted, for their Details.
  */
@@ -11294,13 +11311,12 @@ public func FfiConverterTypePersonTrust_lift(_ buf: RustBuffer) throws -> Person
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePersonTrust_lower(_ value: PersonTrust) -> RustBuffer {
+@Sendable public func FfiConverterTypePersonTrust_lower(_ value: PersonTrust) -> RustBuffer {
     return FfiConverterTypePersonTrust.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum PreviewSender: Equatable, Hashable {
     
@@ -11367,13 +11383,12 @@ public func FfiConverterTypePreviewSender_lift(_ buf: RustBuffer) throws -> Prev
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypePreviewSender_lower(_ value: PreviewSender) -> RustBuffer {
+@Sendable public func FfiConverterTypePreviewSender_lower(_ value: PreviewSender) -> RustBuffer {
     return FfiConverterTypePreviewSender.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum ReplyState: Equatable, Hashable {
     
@@ -11444,13 +11459,12 @@ public func FfiConverterTypeReplyState_lift(_ buf: RustBuffer) throws -> ReplySt
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeReplyState_lower(_ value: ReplyState) -> RustBuffer {
+@Sendable public func FfiConverterTypeReplyState_lower(_ value: ReplyState) -> RustBuffer {
     return FfiConverterTypeReplyState.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * One block of a message.
  */
@@ -11570,13 +11584,12 @@ public func FfiConverterTypeRichBlock_lift(_ buf: RustBuffer) throws -> RichBloc
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRichBlock_lower(_ value: RichBlock) -> RustBuffer {
+@Sendable public func FfiConverterTypeRichBlock_lower(_ value: RichBlock) -> RustBuffer {
     return FfiConverterTypeRichBlock.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * The second line of a conversation row.
  */
@@ -11682,13 +11695,12 @@ public func FfiConverterTypeRoomPreview_lift(_ buf: RustBuffer) throws -> RoomPr
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeRoomPreview_lower(_ value: RoomPreview) -> RustBuffer {
+@Sendable public func FfiConverterTypeRoomPreview_lower(_ value: RoomPreview) -> RustBuffer {
     return FfiConverterTypeRoomPreview.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * Which list a conversation lives in.
  */
@@ -11758,13 +11770,12 @@ public func FfiConverterTypeScope_lift(_ buf: RustBuffer) throws -> Scope {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeScope_lower(_ value: Scope) -> RustBuffer {
+@Sendable public func FfiConverterTypeScope_lower(_ value: Scope) -> RustBuffer {
     return FfiConverterTypeScope.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * Where to search.
  */
@@ -11848,13 +11859,12 @@ public func FfiConverterTypeSearchScope_lift(_ buf: RustBuffer) throws -> Search
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSearchScope_lower(_ value: SearchScope) -> RustBuffer {
+@Sendable public func FfiConverterTypeSearchScope_lower(_ value: SearchScope) -> RustBuffer {
     return FfiConverterTypeSearchScope.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * Where a message I sent stands.
  */
@@ -11925,13 +11935,12 @@ public func FfiConverterTypeSendState_lift(_ buf: RustBuffer) throws -> SendStat
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSendState_lower(_ value: SendState) -> RustBuffer {
+@Sendable public func FfiConverterTypeSendState_lower(_ value: SendState) -> RustBuffer {
     return FfiConverterTypeSendState.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * Where the session stands.
  */
@@ -12014,13 +12023,12 @@ public func FfiConverterTypeSessionState_lift(_ buf: RustBuffer) throws -> Sessi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSessionState_lower(_ value: SessionState) -> RustBuffer {
+@Sendable public func FfiConverterTypeSessionState_lower(_ value: SessionState) -> RustBuffer {
     return FfiConverterTypeSessionState.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * How a share ended.
  */
@@ -12090,13 +12098,12 @@ public func FfiConverterTypeShareOutcome_lift(_ buf: RustBuffer) throws -> Share
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeShareOutcome_lower(_ value: ShareOutcome) -> RustBuffer {
+@Sendable public func FfiConverterTypeShareOutcome_lower(_ value: ShareOutcome) -> RustBuffer {
     return FfiConverterTypeShareOutcome.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * One thing shared from another app.
  */
@@ -12172,13 +12179,12 @@ public func FfiConverterTypeSharedItem_lift(_ buf: RustBuffer) throws -> SharedI
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSharedItem_lower(_ value: SharedItem) -> RustBuffer {
+@Sendable public func FfiConverterTypeSharedItem_lower(_ value: SharedItem) -> RustBuffer {
     return FfiConverterTypeSharedItem.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum SignOutReason: Equatable, Hashable {
     
@@ -12246,13 +12252,12 @@ public func FfiConverterTypeSignOutReason_lift(_ buf: RustBuffer) throws -> Sign
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeSignOutReason_lower(_ value: SignOutReason) -> RustBuffer {
+@Sendable public func FfiConverterTypeSignOutReason_lower(_ value: SignOutReason) -> RustBuffer {
     return FfiConverterTypeSignOutReason.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum TextKind: Equatable, Hashable {
     
@@ -12326,13 +12331,12 @@ public func FfiConverterTypeTextKind_lift(_ buf: RustBuffer) throws -> TextKind 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTextKind_lower(_ value: TextKind) -> RustBuffer {
+@Sendable public func FfiConverterTypeTextKind_lower(_ value: TextKind) -> RustBuffer {
     return FfiConverterTypeTextKind.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * What a timeline shows.
  */
@@ -12418,13 +12422,12 @@ public func FfiConverterTypeTimelineFocus_lift(_ buf: RustBuffer) throws -> Time
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTimelineFocus_lower(_ value: TimelineFocus) -> RustBuffer {
+@Sendable public func FfiConverterTypeTimelineFocus_lower(_ value: TimelineFocus) -> RustBuffer {
     return FfiConverterTypeTimelineFocus.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 
 public enum TimelineRow: Equatable, Hashable {
     
@@ -12545,13 +12548,12 @@ public func FfiConverterTypeTimelineRow_lift(_ buf: RustBuffer) throws -> Timeli
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeTimelineRow_lower(_ value: TimelineRow) -> RustBuffer {
+@Sendable public func FfiConverterTypeTimelineRow_lower(_ value: TimelineRow) -> RustBuffer {
     return FfiConverterTypeTimelineRow.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * What a conversation row's leading dot says.
  */
@@ -12625,13 +12627,12 @@ public func FfiConverterTypeUnreadKind_lift(_ buf: RustBuffer) throws -> UnreadK
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeUnreadKind_lower(_ value: UnreadKind) -> RustBuffer {
+@Sendable public func FfiConverterTypeUnreadKind_lower(_ value: UnreadKind) -> RustBuffer {
     return FfiConverterTypeUnreadKind.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * Why a verification ended without trust.
  */
@@ -12748,13 +12749,12 @@ public func FfiConverterTypeVerificationEnd_lift(_ buf: RustBuffer) throws -> Ve
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerificationEnd_lower(_ value: VerificationEnd) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerificationEnd_lower(_ value: VerificationEnd) -> RustBuffer {
     return FfiConverterTypeVerificationEnd.lower(value)
 }
 
 
-// Note that we don't yet support `indirect` for enums.
-// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 /**
  * Where a verification stands.
  */
@@ -12875,7 +12875,7 @@ public func FfiConverterTypeVerificationState_lift(_ buf: RustBuffer) throws -> 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeVerificationState_lower(_ value: VerificationState) -> RustBuffer {
+@Sendable public func FfiConverterTypeVerificationState_lower(_ value: VerificationState) -> RustBuffer {
     return FfiConverterTypeVerificationState.lower(value)
 }
 
@@ -12887,7 +12887,8 @@ public func FfiConverterTypeVerificationState_lower(_ value: VerificationState) 
  * The SDK's errors are detailed debug structures; the apps need to know which sentence to show
  * and whether trying again could help. Each variant maps to one message in each app's strings.
  */
-public enum XeniaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+public 
+enum XeniaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
@@ -13117,7 +13118,7 @@ public func FfiConverterTypeXeniaError_lift(_ buf: RustBuffer) throws -> XeniaEr
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeXeniaError_lower(_ value: XeniaError) -> RustBuffer {
+@Sendable public func FfiConverterTypeXeniaError_lower(_ value: XeniaError) -> RustBuffer {
     return FfiConverterTypeXeniaError.lower(value)
 }
 
@@ -14399,8 +14400,9 @@ fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: In
  */
 public func parseMatrixLink(url: String) -> MatrixLink?  {
     return try!  FfiConverterOptionTypeMatrixLink.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_parse_matrix_link(
-        FfiConverterString.lower(url),$0
+        FfiConverterString.lower(url),uniffiCallStatus
     )
 })
 }
@@ -14409,9 +14411,10 @@ public func parseMatrixLink(url: String) -> MatrixLink?  {
  */
 public func effectiveNotificationMode(room: RoomSummary, roomsNotifyForAll: Bool) -> NotificationMode  {
     return try!  FfiConverterTypeNotificationMode_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_effective_notification_mode(
         FfiConverterTypeRoomSummary_lower(room),
-        FfiConverterBool.lower(roomsNotifyForAll),$0
+        FfiConverterBool.lower(roomsNotifyForAll),uniffiCallStatus
     )
 })
 }
@@ -14438,9 +14441,10 @@ public func openPushDecoder(config: ClientConfig, secrets: SecretStore, `extensi
  */
 public func filterShareTargets(targets: [ShareTarget], query: String) -> [ShareTarget]  {
     return try!  FfiConverterSequenceTypeShareTarget.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_filter_share_targets(
         FfiConverterSequenceTypeShareTarget.lower(targets),
-        FfiConverterString.lower(query),$0
+        FfiConverterString.lower(query),uniffiCallStatus
     )
 })
 }
@@ -14467,8 +14471,9 @@ public func openShareSession(config: ClientConfig, secrets: SecretStore)async th
  */
 public func sharesFromExtension(items: [SharedItem]) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_shares_from_extension(
-        FfiConverterSequenceTypeSharedItem.lower(items),$0
+        FfiConverterSequenceTypeSharedItem.lower(items),uniffiCallStatus
     )
 })
 }
@@ -14477,8 +14482,9 @@ public func sharesFromExtension(items: [SharedItem]) -> Bool  {
  */
 public func decodeListSnapshot(bytes: Data) -> ListSnapshot?  {
     return try!  FfiConverterOptionTypeListSnapshot.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_decode_list_snapshot(
-        FfiConverterData.lower(bytes),$0
+        FfiConverterData.lower(bytes),uniffiCallStatus
     )
 })
 }
@@ -14487,8 +14493,9 @@ public func decodeListSnapshot(bytes: Data) -> ListSnapshot?  {
  */
 public func encodeListSnapshot(snapshot: ListSnapshot) -> Data  {
     return try!  FfiConverterData.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_encode_list_snapshot(
-        FfiConverterTypeListSnapshot_lower(snapshot),$0
+        FfiConverterTypeListSnapshot_lower(snapshot),uniffiCallStatus
     )
 })
 }
@@ -14498,8 +14505,9 @@ public func encodeListSnapshot(snapshot: ListSnapshot) -> Data  {
  */
 public func avatarColorIndex(id: String) -> UInt32  {
     return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_avatar_color_index(
-        FfiConverterString.lower(id),$0
+        FfiConverterString.lower(id),uniffiCallStatus
     )
 })
 }
@@ -14508,8 +14516,9 @@ public func avatarColorIndex(id: String) -> UInt32  {
  */
 public func firstName(name: String) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_first_name(
-        FfiConverterString.lower(name),$0
+        FfiConverterString.lower(name),uniffiCallStatus
     )
 })
 }
@@ -14520,8 +14529,9 @@ public func firstName(name: String) -> String  {
  */
 public func initials(name: String) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_initials(
-        FfiConverterString.lower(name),$0
+        FfiConverterString.lower(name),uniffiCallStatus
     )
 })
 }
@@ -14530,8 +14540,9 @@ public func initials(name: String) -> String  {
  */
 public func isJumboEmoji(text: String) -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_is_jumbo_emoji(
-        FfiConverterString.lower(text),$0
+        FfiConverterString.lower(text),uniffiCallStatus
     )
 })
 }
@@ -14540,9 +14551,10 @@ public func isJumboEmoji(text: String) -> Bool  {
  */
 public func markMatches(text: String, query: String) -> [TextMark]  {
     return try!  FfiConverterSequenceTypeTextMark.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_mark_matches(
         FfiConverterString.lower(text),
-        FfiConverterString.lower(query),$0
+        FfiConverterString.lower(query),uniffiCallStatus
     )
 })
 }
@@ -14551,8 +14563,9 @@ public func markMatches(text: String, query: String) -> [TextMark]  {
  */
 public func normalizeForSearch(text: String) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_normalize_for_search(
-        FfiConverterString.lower(text),$0
+        FfiConverterString.lower(text),uniffiCallStatus
     )
 })
 }
@@ -14562,9 +14575,10 @@ public func normalizeForSearch(text: String) -> String  {
  */
 public func searchSnippet(text: String, query: String) -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_search_snippet(
         FfiConverterString.lower(text),
-        FfiConverterString.lower(query),$0
+        FfiConverterString.lower(query),uniffiCallStatus
     )
 })
 }
@@ -14574,9 +14588,10 @@ public func searchSnippet(text: String, query: String) -> String  {
  */
 public func composeMessage(text: String, mentions: [MentionRef]) -> ComposedMessage  {
     return try!  FfiConverterTypeComposedMessage_lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_compose_message(
         FfiConverterString.lower(text),
-        FfiConverterSequenceTypeMentionRef.lower(mentions),$0
+        FfiConverterSequenceTypeMentionRef.lower(mentions),uniffiCallStatus
     )
 })
 }
@@ -14586,8 +14601,9 @@ public func composeMessage(text: String, mentions: [MentionRef]) -> ComposedMess
  */
 public func mentionQuery(textBeforeCursor: String) -> String?  {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_mention_query(
-        FfiConverterString.lower(textBeforeCursor),$0
+        FfiConverterString.lower(textBeforeCursor),uniffiCallStatus
     )
 })
 }
@@ -14597,8 +14613,9 @@ public func mentionQuery(textBeforeCursor: String) -> String?  {
  */
 public func linkify(text: String) -> [TextSegment]  {
     return try!  FfiConverterSequenceTypeTextSegment.lift(try! rustCall() {
+        uniffiCallStatus in
     uniffi_xenia_core_fn_func_linkify(
-        FfiConverterString.lower(text),$0
+        FfiConverterString.lower(text),uniffiCallStatus
     )
 })
 }
@@ -14612,472 +14629,472 @@ private enum InitializationResult {
 // the code inside is only computed once.
 private let initializationResult: InitializationResult = {
     // Get the bindings contract version from our ComponentInterface
-    let bindings_contract_version = 30
+    let bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     let scaffolding_contract_version = ffi_xenia_core_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_xenia_core_checksum_func_parse_matrix_link() != 1308) {
+    if (uniffi_xenia_core_checksum_func_parse_matrix_link() != 21655) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_effective_notification_mode() != 55783) {
+    if (uniffi_xenia_core_checksum_func_effective_notification_mode() != 20854) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_open_push_decoder() != 37854) {
+    if (uniffi_xenia_core_checksum_func_open_push_decoder() != 56167) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_filter_share_targets() != 37663) {
+    if (uniffi_xenia_core_checksum_func_filter_share_targets() != 13469) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_open_share_session() != 47374) {
+    if (uniffi_xenia_core_checksum_func_open_share_session() != 17859) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_shares_from_extension() != 40644) {
+    if (uniffi_xenia_core_checksum_func_shares_from_extension() != 18559) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_decode_list_snapshot() != 47975) {
+    if (uniffi_xenia_core_checksum_func_decode_list_snapshot() != 26590) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_encode_list_snapshot() != 13938) {
+    if (uniffi_xenia_core_checksum_func_encode_list_snapshot() != 48882) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_avatar_color_index() != 4087) {
+    if (uniffi_xenia_core_checksum_func_avatar_color_index() != 13436) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_first_name() != 57402) {
+    if (uniffi_xenia_core_checksum_func_first_name() != 20454) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_initials() != 40663) {
+    if (uniffi_xenia_core_checksum_func_initials() != 3071) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_is_jumbo_emoji() != 45266) {
+    if (uniffi_xenia_core_checksum_func_is_jumbo_emoji() != 50986) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_mark_matches() != 5430) {
+    if (uniffi_xenia_core_checksum_func_mark_matches() != 55308) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_normalize_for_search() != 16875) {
+    if (uniffi_xenia_core_checksum_func_normalize_for_search() != 21214) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_search_snippet() != 56913) {
+    if (uniffi_xenia_core_checksum_func_search_snippet() != 35950) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_compose_message() != 5695) {
+    if (uniffi_xenia_core_checksum_func_compose_message() != 17807) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_mention_query() != 111) {
+    if (uniffi_xenia_core_checksum_func_mention_query() != 40254) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_func_linkify() != 45208) {
+    if (uniffi_xenia_core_checksum_func_linkify() != 29411) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_session_changed() != 28587) {
+    if (uniffi_xenia_core_checksum_method_clientlistener_on_session_changed() != 10562) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_account_changed() != 48452) {
+    if (uniffi_xenia_core_checksum_method_clientlistener_on_account_changed() != 5196) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_connection_changed() != 6166) {
+    if (uniffi_xenia_core_checksum_method_clientlistener_on_connection_changed() != 33424) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_rooms_changed() != 42171) {
+    if (uniffi_xenia_core_checksum_method_clientlistener_on_rooms_changed() != 50429) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_incoming_message() != 61088) {
+    if (uniffi_xenia_core_checksum_method_clientlistener_on_incoming_message() != 55940) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_encryption_changed() != 60774) {
+    if (uniffi_xenia_core_checksum_method_clientlistener_on_encryption_changed() != 48957) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_clientlistener_on_verification_request() != 3083) {
+    if (uniffi_xenia_core_checksum_method_clientlistener_on_verification_request() != 56811) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_add_notification_keyword() != 41370) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_add_notification_keyword() != 40990) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_block() != 63554) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_block() != 16782) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_blocked_people() != 36437) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_blocked_people() != 64487) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_blocked_user_ids() != 29014) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_blocked_user_ids() != 50368) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_clear_media_cache() != 53831) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_clear_media_cache() != 30373) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_notification_keywords() != 30675) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_notification_keywords() != 19207) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_remove_avatar() != 8254) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_remove_avatar() != 15272) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_remove_notification_keyword() != 56356) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_remove_notification_keyword() != 10471) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_avatar() != 24268) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_avatar() != 4562) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_storage_usage() != 64008) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_storage_usage() != 48572) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_unblock() != 57436) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_unblock() != 12613) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_accept_invite() != 35802) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_accept_invite() != 53752) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_account() != 57375) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_account() != 26107) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_archive_summary() != 34280) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_archive_summary() != 4736) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_check_server() != 5134) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_check_server() != 53070) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_count_unread() != 36532) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_count_unread() != 48095) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_create_group() != 30453) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_create_group() != 7583) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_decline_invite() != 40505) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_decline_invite() != 52927) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_default_server() != 33193) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_default_server() != 9763) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_filter_all_rooms() != 31124) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_filter_all_rooms() != 42281) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_filter_rooms() != 40343) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_filter_rooms() != 26292) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_invite() != 17950) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_invite() != 54713) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_join() != 14266) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_join() != 55484) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_leave() != 37791) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_leave() != 22392) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_load_draft() != 2196) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_load_draft() != 24498) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_mark_all_read() != 3619) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_mark_all_read() != 44685) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_mark_read() != 42636) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_mark_read() != 8150) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_members() != 9689) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_members() != 11747) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_pause() != 45573) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_pause() != 27203) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_profile() != 42783) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_profile() != 47037) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_public_rooms() != 61769) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_public_rooms() != 3914) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_restore() != 40440) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_restore() != 1986) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_resume() != 4971) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_resume() != 52024) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_rooms() != 28389) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_rooms() != 54015) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_save_draft() != 12164) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_save_draft() != 60639) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_search_people() != 30924) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_search_people() != 20283) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_archived() != 28394) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_archived() != 34150) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_display_name() != 54423) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_display_name() != 5549) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_favourite() != 41714) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_favourite() != 11812) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_favourite_order() != 60628) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_favourite_order() != 17762) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_marked_unread() != 35875) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_marked_unread() != 56468) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_notification_context() != 36532) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_notification_context() != 55749) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_notification_mode() != 56411) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_notification_mode() != 18761) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_room_name() != 49682) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_room_name() != 12467) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_room_topic() != 31854) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_room_topic() != 26421) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_send_read_receipts() != 55909) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_send_read_receipts() != 11583) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_set_show_membership_changes() != 45494) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_set_show_membership_changes() != 60101) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_sign_in() != 23790) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_sign_in() != 4523) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_sign_out() != 47322) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_sign_out() != 19979) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_start_direct_chat() != 64355) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_start_direct_chat() != 32399) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_unread_total() != 52840) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_unread_total() != 8827) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_enable_backup() != 50155) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_enable_backup() != 44450) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_encryption_status() != 43395) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_encryption_status() != 37082) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_recover() != 62705) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_recover() != 24976) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_reset_recovery_key() != 49079) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_reset_recovery_key() != 51856) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_join_link() != 50499) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_join_link() != 19459) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_joined_room() != 21602) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_joined_room() != 41341) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_link_preview() != 18936) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_link_preview() != 45295) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_load_avatar() != 39286) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_load_avatar() != 10045) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_load_media() != 48974) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_load_media() != 47573) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_load_thumbnail() != 20672) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_load_thumbnail() != 39445) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_save_media() != 41148) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_save_media() != 9472) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_mentions() != 53189) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_mentions() != 29901) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_register_pusher() != 60927) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_register_pusher() != 43050) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_unregister_pusher() != 60268) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_unregister_pusher() != 39978) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_search_messages() != 56389) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_search_messages() != 33397) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_thread_list() != 24743) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_thread_list() != 37548) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_send_message() != 26369) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_send_message() != 1928) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_timeline() != 1685) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_timeline() != 11100) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_check_password() != 20311) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_check_password() != 9728) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_incoming_verification() != 5351) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_incoming_verification() != 43952) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_person_trust() != 31610) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_person_trust() != 46885) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_rename_session() != 54316) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_rename_session() != 41765) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_reset_encryption_identity() != 5414) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_reset_encryption_identity() != 13533) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_sessions() != 37885) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_sessions() != 32609) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_sign_out_sessions() != 26298) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_sign_out_sessions() != 26662) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_verify_person() != 31084) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_verify_person() != 27080) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_verify_session() != 60205) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_verify_session() != 22750) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_xeniaclient_verify_this_device() != 212) {
+    if (uniffi_xenia_core_checksum_method_xeniaclient_verify_this_device() != 17139) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_secretstore_load() != 11971) {
+    if (uniffi_xenia_core_checksum_method_secretstore_load() != 52781) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_secretstore_save() != 58834) {
+    if (uniffi_xenia_core_checksum_method_secretstore_save() != 37494) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_secretstore_delete() != 4022) {
+    if (uniffi_xenia_core_checksum_method_secretstore_delete() != 45942) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pushdecoder_describe() != 53040) {
+    if (uniffi_xenia_core_checksum_method_pushdecoder_describe() != 25924) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pushdecoder_flagged_unread_rooms() != 62678) {
+    if (uniffi_xenia_core_checksum_method_pushdecoder_flagged_unread_rooms() != 12330) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pushdecoder_load_avatar() != 17627) {
+    if (uniffi_xenia_core_checksum_method_pushdecoder_load_avatar() != 40350) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pushdecoder_load_thumbnail() != 59528) {
+    if (uniffi_xenia_core_checksum_method_pushdecoder_load_thumbnail() != 61154) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pushdecoder_recent_messages() != 33170) {
+    if (uniffi_xenia_core_checksum_method_pushdecoder_recent_messages() != 4964) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pushdecoder_send_reply() != 9497) {
+    if (uniffi_xenia_core_checksum_method_pushdecoder_send_reply() != 35992) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_messagesearch_cancel() != 45949) {
+    if (uniffi_xenia_core_checksum_method_messagesearch_cancel() != 11964) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_messagesearch_coverage() != 27675) {
+    if (uniffi_xenia_core_checksum_method_messagesearch_coverage() != 32039) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_messagesearch_next_batch() != 18844) {
+    if (uniffi_xenia_core_checksum_method_messagesearch_next_batch() != 35509) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pendingshare_hand_off() != 18246) {
+    if (uniffi_xenia_core_checksum_method_pendingshare_hand_off() != 55904) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pendingshare_nothing_sent() != 25937) {
+    if (uniffi_xenia_core_checksum_method_pendingshare_nothing_sent() != 6349) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pendingshare_progress() != 59785) {
+    if (uniffi_xenia_core_checksum_method_pendingshare_progress() != 41696) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pendingshare_send() != 42838) {
+    if (uniffi_xenia_core_checksum_method_pendingshare_send() != 28115) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_sharesession_conversations() != 15071) {
+    if (uniffi_xenia_core_checksum_method_sharesession_conversations() != 37325) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_sharesession_load_avatar() != 55863) {
+    if (uniffi_xenia_core_checksum_method_sharesession_load_avatar() != 32330) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_sharesession_prepare() != 28160) {
+    if (uniffi_xenia_core_checksum_method_sharesession_prepare() != 60392) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_threadlist_load_more() != 28987) {
+    if (uniffi_xenia_core_checksum_method_threadlist_load_more() != 36402) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_threadlistlistener_on_update() != 35896) {
+    if (uniffi_xenia_core_checksum_method_threadlistlistener_on_update() != 26694) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_create_poll() != 56909) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_create_poll() != 5936) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_delete() != 21459) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_delete() != 53549) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_edit() != 21035) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_edit() != 60031) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_editable_text() != 18458) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_editable_text() != 46420) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_end_poll() != 48595) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_end_poll() != 43256) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_expand_notes() != 55026) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_expand_notes() != 23127) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_forward() != 13119) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_forward() != 61570) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_load_newer() != 2868) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_load_newer() != 63179) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_load_older() != 16853) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_load_older() != 48147) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_mark_read() != 26220) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_mark_read() != 25893) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_permalink() != 49611) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_permalink() != 39002) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_read_receipts() != 44078) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_read_receipts() != 18050) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_report() != 13620) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_report() != 28095) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_retry() != 37811) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_retry() != 57971) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_send() != 10658) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_send() != 60228) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_send_attachment() != 57757) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_send_attachment() != 37547) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_set_pinned() != 64715) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_set_pinned() != 26907) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_set_typing() != 64695) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_set_typing() != 16531) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_toggle_reaction() != 22078) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_toggle_reaction() != 35707) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinecontroller_vote() != 29297) {
+    if (uniffi_xenia_core_checksum_method_timelinecontroller_vote() != 28361) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinelistener_on_update() != 62627) {
+    if (uniffi_xenia_core_checksum_method_timelinelistener_on_update() != 20809) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_timelinelistener_on_typing() != 30864) {
+    if (uniffi_xenia_core_checksum_method_timelinelistener_on_typing() != 58652) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_verification_accept() != 46804) {
+    if (uniffi_xenia_core_checksum_method_verification_accept() != 61653) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_verification_cancel() != 20556) {
+    if (uniffi_xenia_core_checksum_method_verification_cancel() != 35445) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_verification_confirm() != 24327) {
+    if (uniffi_xenia_core_checksum_method_verification_confirm() != 1269) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_verification_mismatch() != 24705) {
+    if (uniffi_xenia_core_checksum_method_verification_mismatch() != 1425) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_verification_peer() != 46033) {
+    if (uniffi_xenia_core_checksum_method_verification_peer() != 12145) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_verificationlistener_on_state() != 45459) {
+    if (uniffi_xenia_core_checksum_method_verificationlistener_on_state() != 31469) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_constructor_xeniaclient_new() != 56378) {
+    if (uniffi_xenia_core_checksum_constructor_xeniaclient_new() != 48705) {
         return InitializationResult.apiChecksumMismatch
     }
 

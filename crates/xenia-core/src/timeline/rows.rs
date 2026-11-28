@@ -3,6 +3,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use matrix_sdk::ruma::{
+    OwnedUserId,
     events::{
         AnySyncTimelineEvent,
         poll::start::PollKind,
@@ -119,8 +120,8 @@ fn event_row(id: String, event: &EventTimelineItem, cx: &Context<'_>) -> Option<
             || mentions_me(content, cx.me, cx.my_name)
             || matches!(&content_row, MessageContent::Text { blocks, .. } if mentions_in(blocks).iter().any(|u| u == cx.me)));
 
-    let reactions = msg
-        .reactions
+    let reactions = event
+        .reactions()
         .iter()
         .map(|(key, senders)| Reaction {
             key: key.clone(),
@@ -317,7 +318,7 @@ struct PollTally<'a> {
     is_disclosed: bool,
     max_selections: u64,
     answers: &'a [(&'a str, &'a str)],
-    votes: &'a HashMap<String, Vec<String>>,
+    votes: &'a HashMap<String, Vec<OwnedUserId>>,
     is_ended: bool,
 }
 
@@ -325,7 +326,7 @@ impl PollTally<'_> {
     fn content(&self, me: &str, is_own: bool, people: &People) -> MessageContent {
         let count = |id: &str| self.votes.get(id).map_or(0, Vec::len) as u32;
         let most = self.answers.iter().map(|(id, _)| count(id)).max().unwrap_or(0);
-        let mut voters: Vec<&String> = self.votes.values().flatten().collect();
+        let mut voters: Vec<&OwnedUserId> = self.votes.values().flatten().collect();
         voters.sort_unstable();
         voters.dedup();
         MessageContent::Poll {
@@ -337,11 +338,11 @@ impl PollTally<'_> {
                     id: (*id).to_owned(),
                     text: (*text).to_owned(),
                     votes: count(id),
-                    is_mine: self.votes.get(*id).is_some_and(|v| v.iter().any(|u| u == me)),
+                    is_mine: self.votes.get(*id).is_some_and(|v| v.iter().any(|u| u.as_str() == me)),
                     voters: self
                         .votes
                         .get(*id)
-                        .map(|v| v.iter().map(|u| people.reader(u)).collect())
+                        .map(|v| v.iter().map(|u| people.reader(u.as_str())).collect())
                         .unwrap_or_default(),
                     is_winner: self.is_ended && most > 0 && count(id) == most,
                 })
@@ -499,9 +500,9 @@ mod tests {
     }
 
     fn poll(votes: &[(&str, &[&str])], is_ended: bool, is_own: bool) -> (Vec<PollAnswer>, u32, bool) {
-        let votes: HashMap<String, Vec<String>> = votes
+        let votes: HashMap<String, Vec<OwnedUserId>> = votes
             .iter()
-            .map(|(id, users)| ((*id).to_owned(), users.iter().map(|u| (*u).to_owned()).collect()))
+            .map(|(id, users)| ((*id).to_owned(), users.iter().map(|u| u.parse().unwrap()).collect()))
             .collect();
         let tally = PollTally {
             question: "Lunch?",

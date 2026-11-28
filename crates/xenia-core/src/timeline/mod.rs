@@ -370,7 +370,7 @@ pub struct Attachment {
     pub thumbnail_path: Option<String>,
 }
 
-#[uniffi::export(with_foreign)]
+#[uniffi::export(rust, foreign)]
 pub trait TimelineListener: Send + Sync {
     fn on_update(&self, update: TimelineUpdate);
     /// The people typing right now, not including me, with their names and photos.
@@ -528,6 +528,9 @@ impl Shared {
                 let Some(event) = item.as_event() else { continue };
                 let Some(msg) = event.content().as_msglike() else { continue };
                 let (Some(summary), Some(root)) = (&msg.thread_summary, event.event_id()) else { continue };
+                if summary.num_replies == 0 {
+                    continue;
+                }
                 let key = rows::thread_key(summary);
                 let root = root.to_string();
                 let known = state.thread_unread.get(&root).is_some_and(|(k, _)| *k == key);
@@ -1239,7 +1242,7 @@ impl XeniaClient {
                     TimelineReadReceiptTracking::MessageLikeEvents,
                 ),
                 TimelineFocus::Thread { root_event_id } => (
-                    SdkFocus::Thread { root_event_id: EventId::parse(root_event_id)? },
+                    SdkFocus::Thread { thread_id: EventId::parse(root_event_id)? },
                     Some(format!("thread:{root_event_id}:")),
                     TimelineReadReceiptTracking::MessageLikeEvents,
                 ),

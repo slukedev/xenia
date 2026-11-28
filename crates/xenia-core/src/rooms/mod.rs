@@ -18,7 +18,12 @@ use std::{
 
 use eyeball_im::{Vector, VectorDiff};
 use futures_util::{StreamExt, pin_mut};
-use matrix_sdk::{Room, RoomState, notification_settings::RoomNotificationMode, ruma::events::tag::TagEvent};
+use matrix_sdk::{
+    Room, RoomState,
+    event_cache::{EventCacheDropHandles, RoomEventCache},
+    notification_settings::RoomNotificationMode,
+    ruma::events::tag::TagEvent,
+};
 use matrix_sdk_ui::room_list_service::{
     RoomListLoadingState, RoomListService,
     filters::{new_filter_all, new_filter_deduplicate_versions, new_filter_non_left, new_filter_not, new_filter_space},
@@ -396,4 +401,9 @@ impl Drop for RoomListHub {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The room's view of the client's event cache, unless the client was built without one.
+pub(crate) async fn event_cache(room: &Room) -> Option<(RoomEventCache, Arc<EventCacheDropHandles>)> {
+    room.client().event_cache()?.room(room.room_id()).await.ok()
 }
