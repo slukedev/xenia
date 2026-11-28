@@ -1,17 +1,30 @@
 # Bringing Xenia to another platform
 
 Everything that isn't drawing lives in `xenia-core`, so a new platform is a new UI over the
-same engine. The crate already builds as a `staticlib` (Apple), a `cdylib` (Android and anything
-that loads a shared library) and a plain Rust `lib` (Rust front ends).
+same engine, with every network the core speaks (Matrix and XMPP today). The crate already builds
+as a `staticlib` (Apple), a `cdylib` (Android and anything that loads a shared library) and a
+plain Rust `lib` (Rust front ends).
+
+The app holds one `Messenger` for its whole life. It owns every account, and everything it hands
+over is the same for every network: `AccountInfo` (with each account's `AccountCapabilities`),
+`ListState` and its `ConversationList`s, `ConversationSummary`, `TimelineRow`,
+`IncomingMessage`, `EncryptionState`. A conversation is always a `ConversationRef` (an account
+and the network's own ID), and what only Matrix has is on `MatrixAccount`, from
+`Messenger::matrix(account)`.
 
 What each platform provides:
 
-1. **A `SecretStore`** for the session: Keystore (Android), Credential Manager (Windows), Secret
-   Service through `libsecret` (Linux).
-2. **A `ClientListener`** that hops to the UI thread in order and updates the platform's state.
-3. **Words** for the core's enums: `Body`, `Note`, `RoomPreview`, `XeniaError`, `BackupStatus`.
-   `apple/Shared/Copy/` is the reference; strings belong in the platform's localization files.
-4. **Its own shapes.** Xenia's rows arrive laid out (runs, headers, delivery), but the app decides
+1. **A `SecretStore`** for the accounts' registry and sessions, and XMPP passwords: Keystore
+   (Android), Credential Manager (Windows), Secret Service through `libsecret` (Linux).
+2. **A `MessengerListener`** that hops to the UI thread in order and updates the platform's
+   state: `on_accounts_changed`, `on_list_changed`, `on_incoming_message`, and for Matrix
+   accounts `on_encryption_changed` and `on_verification_request`.
+3. **Words** for the core's enums: `Body`, `Note`, `RoomPreview`, `XeniaError`, `BackupStatus`,
+   `Network`, `ConnectionState`, `SignOutReason`, `CategorySuggestion`. `apple/Shared/Copy/` is
+   the reference; strings belong in the platform's localization files.
+4. **Only what each account can do.** Show a feature when the account's capabilities say so;
+   anything else fails with `XeniaError::Unsupported`.
+5. **Its own shapes.** Xenia's rows arrive laid out (runs, headers, delivery), but the app decides
    what a bubble, a list and a sheet look like on that platform.
 
 ## Android (Kotlin + Jetpack Compose)
@@ -25,11 +38,16 @@ cargo run -p uniffi-bindgen -- generate \
   --language kotlin --out-dir android/core/src/main/kotlin
 ```
 
-The generated Kotlin uses JNA and coroutines: `XeniaClient.timeline(...)` is a `suspend fun`.
-Implement `ClientListener` with a `MutableStateFlow` per value and collect them in Compose.
-TLS uses rustls with `rustls-platform-verifier`, which the Matrix SDK already brings in. On
-Android it trusts the system's certificates only once it's initialized with the app's context
-from JNI and its Android component is in the Gradle build (the Matrix SDK's FFI crate shows how).
+The generated Kotlin uses JNA and coroutines: `Messenger.timeline(...)` is a `suspend fun`.
+Implement `MessengerListener` with a `MutableStateFlow` per value and collect them in Compose.
+TLS uses rustls with `rustls-platform-verifier` for both networks (the Matrix SDK and
+xenia-xmpp). On Android it trusts the system's certificates only once it's initialized with the
+app's context from JNI and its Android component is in the Gradle build (the Matrix SDK's FFI
+crate shows how).
+
+XMPP finds servers through SRV records with hickory, which reads the system's resolver
+configuration. Where it can't, Xenia connects to the domain itself on ports 5223 and 5222, so
+check that servers which rely on SRV records are found on the new platform.
 
 ## Windows (WinUI 3)
 
@@ -43,7 +61,7 @@ Two good routes:
 
 ## Linux (GTK 4 / libadwaita)
 
-Depend on `xenia-core` directly from a gtk-rs app. `XeniaClient`, `TimelineController` and every
+Depend on `xenia-core` directly from a gtk-rs app. `Messenger`, `TimelineController` and every
 record are plain Rust types; implement the listener traits on types that send to a
 `glib::MainContext` channel, and keep the core's async calls on its own runtime (they already
 are). Use `libsecret` for the `SecretStore`.
@@ -51,11 +69,15 @@ are). Use `libsecret` for the `SecretStore`.
 ## Checklist for a new platform
 
 - [ ] Secret store, listener bridge, and the words for every enum.
-- [ ] Sign in (with the live server check), restore, sign out with its warning.
-- [ ] Chats and Rooms, filters, find, invites, the context menu.
+- [ ] Add Account for each network (Matrix with the live server check, XMPP with an address and
+      password), restore, sign in again, remove with its warning.
+- [ ] Settings > Accounts (name, color, symbol, category, order) and Organize: Together with the
+      category buttons, and By Account with a page per account.
+- [ ] The lists: filters (All, Unread, Pinned; Chats, Rooms or both), find, archive, invites,
+      the context menu, each row's account badge.
 - [ ] Conversation: rows, composer with mentions, replies, edits, reactions, attachments.
 - [ ] Threads, search, new message and group, browse rooms, details.
-- [ ] Settings: account, notifications, privacy, chat backup.
+- [ ] Settings: accounts, notifications, privacy, and for Matrix chat backup and devices.
 - [ ] Notifications from `on_incoming_message`, with reply and mark as read.
 - [ ] Sharing into Xenia from other apps: the platform's share target opens the session with
       `open_share_session` and sends through `ShareSession::prepare` and `PendingShare::send`;
