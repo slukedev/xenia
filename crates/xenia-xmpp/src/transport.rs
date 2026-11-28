@@ -486,7 +486,7 @@ impl SecureConnector {
 
     /// Connects to the first target that answers; certificate and protocol failures stop the
     /// search (another address of the same domain won't be more trustworthy).
-    async fn open_any(
+    pub(crate) async fn open_any(
         &self,
         jid: &Jid,
         timeouts: StreamTimeouts,

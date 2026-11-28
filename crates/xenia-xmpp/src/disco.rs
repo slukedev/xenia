@@ -16,14 +16,11 @@ use crate::{
     account::Inner,
     error::Result,
     models::ServerInfo,
-    payloads::{NODE_VCARD4, NS_CONFERENCE, NS_FALLBACK, NS_MODERATE, NS_REPLY, NS_RETRACT},
+    payloads::{NODE_VCARD4, NS_COMMANDS, NS_CONFERENCE, NS_FALLBACK, NS_MODERATE, NS_REPLY, NS_RETRACT},
 };
 
 /// Where our capabilities hash points (XEP-0115 `node`).
 pub(crate) const CAPS_NODE: &str = "https://xenia.chat";
-
-/// XEP-0050 ad-hoc commands.
-pub(crate) const NS_COMMANDS: &str = "http://jabber.org/protocol/commands";
 
 /// The ad-hoc command that makes an invite (XEP-0401).
 pub(crate) const NODE_INVITE: &str = "urn:xmpp:invite#invite";
@@ -82,10 +79,10 @@ pub(crate) fn caps_elements(inner: &Inner) -> Vec<Element> {
     if let Ok(hash) = caps::hash_caps(&caps::compute_disco(&disco), Algo::Sha_1) {
         out.push(Caps::new(CAPS_NODE, hash).into());
     }
-    if let Ok(data) = ecaps2::compute_disco(&disco) {
-        if let Ok(hash) = ecaps2::hash_ecaps2(&data, Algo::Sha_256) {
-            out.push(ECaps2::new(vec![hash]).into());
-        }
+    if let Ok(data) = ecaps2::compute_disco(&disco)
+        && let Ok(hash) = ecaps2::hash_ecaps2(&data, Algo::Sha_256)
+    {
+        out.push(ECaps2::new(vec![hash]).into());
     }
     out
 }

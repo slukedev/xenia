@@ -212,6 +212,41 @@ impl VCard4 {
     }
 }
 
+/// XEP-0379 pre-authenticated roster subscriptions and XEP-0401 invites.
+pub const NS_PARS: &str = "urn:xmpp:pars:0";
+/// XEP-0050 ad-hoc commands.
+pub const NS_COMMANDS: &str = "http://jabber.org/protocol/commands";
+
+/// `<preauth token='…'/>`: an invite token, before registering or with a subscription request.
+#[derive(FromXml, AsXml, PartialEq, Debug, Clone)]
+#[xml(namespace = NS_PARS, name = "preauth", on_unknown_attribute = Discard)]
+pub struct Preauth {
+    #[xml(attribute)]
+    pub token: String,
+}
+
+impl xmpp_parsers::iq::IqSetPayload for Preauth {}
+impl xmpp_parsers::presence::PresencePayload for Preauth {}
+
+/// An ad-hoc command request or answer (XEP-0050), with its forms as raw payloads.
+#[derive(FromXml, AsXml, PartialEq, Debug, Clone)]
+#[xml(namespace = NS_COMMANDS, name = "command", on_unknown_attribute = Discard)]
+pub struct Command {
+    #[xml(attribute)]
+    pub node: String,
+    #[xml(attribute(default))]
+    pub action: Option<String>,
+    #[xml(attribute(default))]
+    pub sessionid: Option<String>,
+    #[xml(attribute(default))]
+    pub status: Option<String>,
+    #[xml(element(n = ..))]
+    pub payloads: Vec<minidom::Element>,
+}
+
+impl xmpp_parsers::iq::IqSetPayload for Command {}
+impl xmpp_parsers::iq::IqResultPayload for Command {}
+
 /// Removes the code point ranges a fallback marks from a body (XEP-0428), such as the quoted
 /// lines before a reply. Out-of-range or inverted ranges are ignored.
 pub fn strip_fallback(body: &str, ranges: &[(usize, usize)]) -> String {

@@ -24,10 +24,12 @@ pub mod omemo;
 pub mod payloads;
 mod pep;
 mod push;
+mod register;
 mod store;
 mod tls;
 mod transport;
 mod upload;
+pub mod uri;
 mod util;
 
 pub use account::XmppAccount;
@@ -37,3 +39,4 @@ pub use error::{Result, XmppError};
 pub use jid::{BareJid, FullJid, Jid};
 pub use models::*;
 pub use muc::RoomOptions;
+pub use uri::{UriError, XmppUri, parse_uri};

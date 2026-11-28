@@ -54,6 +54,21 @@ pub enum XmppError {
     /// The input itself is unusable: an invalid address, an empty message, an unsafe URL.
     #[error("invalid input: {message}")]
     InvalidInput { message: String },
+    /// The server doesn't let people sign up (or only with an invite).
+    #[error("registration closed: {message}")]
+    RegistrationClosed { message: String },
+    /// Someone has that username already.
+    #[error("username taken")]
+    UsernameTaken,
+    /// The server refused the username (reserved, or characters it doesn't allow).
+    #[error("invalid username: {message}")]
+    InvalidUsername { message: String },
+    /// The server refused the password as too weak.
+    #[error("weak password: {message}")]
+    WeakPassword { message: String },
+    /// The invite expired, was used up, or never existed.
+    #[error("invite invalid")]
+    InviteInvalid,
     /// The local database failed.
     #[error("storage: {message}")]
     Storage { message: String },
