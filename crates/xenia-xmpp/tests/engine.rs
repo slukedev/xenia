@@ -201,3 +201,32 @@ async fn peer_features_come_from_disco_and_the_caps_cache() {
     let unknown = alice.account.peer_features(&BareJid::new("nobody@quark.test").expect("jid")).await.expect("ok");
     assert!(!unknown.known);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_another_process_took_over_starts_afresh_on_resume() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    let data = server.dir.path().join("clients").join("alice-phone");
+    let mut app = server.connect_in("alice", &data).await;
+    // Paused: the session waits on the server to be resumed.
+    app.account.pause();
+    // A notification extension on the same device (same folder, same resource) connects for a
+    // moment, which ends the waiting session.
+    let extension = server.connect_in("alice", &data).await;
+    extension.account.disconnect().await;
+    drop(extension);
+    // Resuming fails (Quark's `<failed/>` carries no `h`), so the app starts a fresh session
+    // once, rather than retrying the resumption without end.
+    app.account.resume();
+    app.wait_connected().await;
+    let mut sessions = 0;
+    let quiet = tokio::time::Instant::now() + Duration::from_secs(2);
+    while let Ok(Ok(event)) = tokio::time::timeout_at(quiet, app.events.recv()).await {
+        if matches!(event, XmppEvent::ConnectionChanged(xenia_xmpp::ConnectionState::Connected)) {
+            sessions += 1;
+        }
+    }
+    assert!(sessions <= 1, "reconnected {sessions} more times");
+    assert!(app.account.connection_state().is_connected());
+    app.account.ping().await.expect("the fresh session works");
+}

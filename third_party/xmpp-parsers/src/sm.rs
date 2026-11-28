@@ -90,8 +90,10 @@ pub struct Enabled {
 #[derive(FromXml, AsXml, Debug, PartialEq, Clone)]
 #[xml(namespace = ns::SM, name = "failed")]
 pub struct Failed {
-    /// The last handled stanza.
-    #[xml(attribute)]
+    /// The last handled stanza. Optional (XEP-0198 §4): a server that can't resume the session
+    /// may not know it. Xenia: upstream required it, so a `<failed/>` without one failed to
+    /// parse and tokio-xmpp retried the resumption forever.
+    #[xml(attribute(default))]
     pub h: Option<u32>,
 
     /// The error returned.
@@ -315,5 +317,18 @@ mod tests {
         };
         let serialized: Element = failed.into();
         assert_eq!(serialized, reference);
+    }
+
+    #[test]
+    fn failed_without_h_parses() {
+        let elem: Element = "<failed xmlns='urn:xmpp:sm:3'><item-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></failed>"
+            .parse()
+            .unwrap();
+        let failed = Failed::try_from(elem).unwrap();
+        assert_eq!(failed.h, None);
+        let bare: Element = "<failed xmlns='urn:xmpp:sm:3'/>".parse().unwrap();
+        assert_eq!(Failed::try_from(bare).unwrap().h, None);
+        let counted: Element = "<failed xmlns='urn:xmpp:sm:3' h='3'/>".parse().unwrap();
+        assert_eq!(Failed::try_from(counted).unwrap().h, Some(3));
     }
 }
