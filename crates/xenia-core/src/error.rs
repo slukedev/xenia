@@ -2,10 +2,13 @@ use matrix_sdk::ruma::api::error::ErrorKind;
 
 /// What went wrong, in terms an app can put into words.
 ///
-/// The SDK's errors are detailed debug structures; the apps need to know which sentence to show
-/// and whether trying again could help. Each variant maps to one message in each app's strings.
+/// The networks' errors are detailed debug structures; the apps need to know which sentence to
+/// show and whether trying again could help. Each variant maps to one message in each app's
+/// strings. Most cases are shared by every network; the few that only one network can produce
+/// say so, and the app words them knowing which account the call was for.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum XeniaError {
+    // MARK: Any network
     /// The username or password was wrong.
     #[error("invalid username or password")]
     InvalidCredentials,
@@ -18,23 +21,31 @@ pub enum XeniaError {
     /// The server couldn't be reached at all (DNS, TLS, no route, timeout).
     #[error("server unreachable")]
     ServerUnreachable,
-    /// The address answered, but not as a Matrix server.
-    #[error("not a Matrix server")]
-    NotAMatrixServer,
+    /// The address answered, but not as a server of the account's network (no Matrix
+    /// homeserver there, or no XMPP service for that domain).
+    #[error("not a server for this network")]
+    NotAServer,
+    /// The server's certificate isn't valid for its address (expired, self-signed, or for another
+    /// name). Never accepted: the connection would not be private.
+    #[error("invalid certificate")]
+    CertificateInvalid,
     /// The server (or where its address leads) doesn't use https, and isn't on this machine:
     /// a password or access token sent there could be read on the way.
     #[error("insecure server")]
     InsecureServer,
-    /// The server doesn't offer the sync Xenia needs (simplified sliding sync).
-    #[error("sliding sync unsupported")]
-    SlidingSyncUnsupported,
     /// The server only allows signing in through a web page (OIDC), which this build can't do.
     #[error("password login unsupported")]
     PasswordLoginUnsupported,
-    /// Something needed a signed-in client and there isn't one.
+    /// Something needed a signed-in account and this one isn't.
     #[error("not signed in")]
     NotSignedIn,
-    /// A room, event or person that isn't known here.
+    /// No account with that ID on this device (removed meanwhile, say).
+    #[error("unknown account")]
+    UnknownAccount,
+    /// The account's network can't do this. `AccountCapabilities` says beforehand.
+    #[error("unsupported by this network")]
+    Unsupported,
+    /// A conversation, message or person that isn't known here.
     #[error("not found")]
     NotFound,
     /// The server refused (no permission, not invited, banned).
@@ -43,9 +54,6 @@ pub enum XeniaError {
     /// The server wants the account password before it does this (signing out another device).
     #[error("password required")]
     PasswordRequired,
-    /// The recovery key didn't unlock the backup.
-    #[error("invalid recovery key")]
-    InvalidRecoveryKey,
     /// The server (or a proxy in front of it) refused something for its size (`M_TOO_LARGE`,
     /// HTTP 413).
     #[error("too large")]
@@ -56,6 +64,30 @@ pub enum XeniaError {
     /// The server refused this photo as a profile photo (its size or kind).
     #[error("photo not accepted: {message}")]
     PhotoNotAccepted { message: String },
+
+    // MARK: Creating an account (XMPP in-band registration, invitations)
+    /// The server doesn't let new accounts be created from an app.
+    #[error("registration closed")]
+    RegistrationClosed,
+    /// Someone already has that username on that server.
+    #[error("username taken")]
+    UsernameTaken,
+    /// The server wants a stronger password.
+    #[error("weak password")]
+    WeakPassword,
+    /// The invitation (a link or a scanned code) is malformed, used up or expired.
+    #[error("invalid invitation")]
+    InviteInvalid,
+
+    // MARK: Matrix only
+    /// The server doesn't offer the sync Xenia needs (simplified sliding sync).
+    #[error("sliding sync unsupported")]
+    SlidingSyncUnsupported,
+    /// The recovery key didn't unlock the backup.
+    #[error("invalid recovery key")]
+    InvalidRecoveryKey,
+
+    // MARK: Anything else
     /// Anything else. `message` is for logs, not for people.
     #[error("{message}")]
     Generic { message: String },
@@ -82,7 +114,9 @@ impl XeniaError {
             ErrorKind::LimitExceeded { .. } => Self::RateLimited,
             ErrorKind::NotFound => Self::NotFound,
             ErrorKind::TooLarge => Self::TooLarge,
-            ErrorKind::Unrecognized => Self::NotAMatrixServer,
+            ErrorKind::Unrecognized => Self::NotAServer,
+            ErrorKind::UserInUse => Self::UsernameTaken,
+            ErrorKind::WeakPassword => Self::WeakPassword,
             _ => Self::Generic { message },
         }
     }
@@ -122,12 +156,14 @@ impl XeniaError {
             Self::RateLimited
         } else if has("sliding sync") || has("slidingsync") {
             Self::SlidingSyncUnsupported
+        } else if has("certificate") || has("invalid peer certificate") || has("unknownissuer") {
+            // Checked before the connection failures: a refused certificate reads as one too.
+            Self::CertificateInvalid
         } else if has("error sending request")
             || has("dns")
             || has("connection refused")
             || has("timed out")
             || has("tcp connect")
-            || has("certificate")
         {
             Self::ServerUnreachable
         } else if has("well-known")
@@ -140,7 +176,7 @@ impl XeniaError {
             // (a missing event) doesn't.
             || (has("404") && !has("m_not_found"))
         {
-            Self::NotAMatrixServer
+            Self::NotAServer
         } else if has("m_not_found") {
             Self::NotFound
         } else {
@@ -243,11 +279,25 @@ mod tests {
         assert_eq!(XeniaError::from_text("[404 / M_NOT_FOUND] Event not found"), XeniaError::NotFound);
         assert_eq!(
             XeniaError::from_text("AutoDiscovery error: well-known lookup failed [404 / M_NOT_FOUND]"),
-            XeniaError::NotAMatrixServer
+            XeniaError::NotAServer
         );
         // A proxy's 413 page has no Matrix error code, only the status.
         assert_eq!(XeniaError::from_text("the server returned an error: [413] <non-json bytes>"), XeniaError::TooLarge);
         assert_eq!(XeniaError::from_text("[413 / M_TOO_LARGE] Upload request body is too large"), XeniaError::TooLarge);
+    }
+
+    #[test]
+    fn sign_up_and_certificate_failures_have_their_own_cases() {
+        let kind = |kind: ErrorKind| XeniaError::from_kind(&kind, String::new());
+        assert_eq!(kind(ErrorKind::UserInUse), XeniaError::UsernameTaken);
+        assert_eq!(kind(ErrorKind::WeakPassword), XeniaError::WeakPassword);
+        assert_eq!(kind(ErrorKind::Unrecognized), XeniaError::NotAServer);
+        assert_eq!(
+            XeniaError::from_text("error sending request: invalid peer certificate: UnknownIssuer"),
+            XeniaError::CertificateInvalid
+        );
+        // A refused connection is still the network, not the certificate.
+        assert_eq!(XeniaError::from_text("tcp connect error: Connection refused"), XeniaError::ServerUnreachable);
     }
 
     #[test]
