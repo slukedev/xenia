@@ -285,7 +285,12 @@ impl Lists {
                     Some(previous) if previous.same_content(row) => previous.version,
                     _ => crate::lists::next_version(),
                 };
-                if published && let Some(message) = incoming_message(row, previous, &context, &[]) {
+                // Unread counts here settle with the message, so one read on another device
+                // before it arrived (caught up from the archive) is never announced.
+                if published
+                    && row.unread_count > 0
+                    && let Some(message) = incoming_message(row, previous, &context, &[])
+                {
                     announcements.push((message, row.id.clone()));
                 }
             }

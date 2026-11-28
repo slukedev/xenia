@@ -735,6 +735,63 @@ async fn the_read_receipts_setting_reaches_the_account_and_its_extensions() {
         .await;
 }
 
+async fn say(app: &App, to: ConversationRef, text: &str) {
+    app.messenger.send_message(to, compose_message(text.into(), Vec::new())).await.expect("sends");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_receipts_off_what_one_device_reads_is_read_on_the_others_and_not_announced() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let phone = App::start(&server).await;
+    let at_phone = phone.sign_in("alice").await;
+    let laptop = App::start(&server).await;
+    let at_laptop = laptop.sign_in("alice").await;
+    let tablet = App::start(&server).await;
+    let at_tablet = tablet.sign_in("alice").await;
+    for app in [&phone, &laptop, &tablet] {
+        app.messenger.set_send_read_receipts(false);
+    }
+    let elsewhere = App::start(&server).await;
+    let bob = elsewhere.sign_in("bob").await;
+    contacts_across(&phone, &at_phone, &elsewhere, &bob).await;
+    let bob_id = address("bob");
+
+    say(&elsewhere, chat(&bob, "alice"), "one").await;
+    for (app, account) in [(&phone, &at_phone), (&laptop, &at_laptop)] {
+        app.conversation_until(&account.id, &bob_id, "one, unread", |r| says(r, "one") && r.is_unread).await;
+    }
+    laptop.messenger.mark_read(chat(&at_laptop, "bob")).await.expect("reads");
+    phone.conversation_until(&at_phone.id, &bob_id, "read on the laptop", |r| says(r, "one") && !r.is_unread).await;
+
+    // The phone goes to the background. What the laptop reads meanwhile isn't announced when the
+    // phone's notification extension fetches; what nobody read yet is.
+    phone.messenger.pause().await;
+    say(&elsewhere, chat(&bob, "alice"), "two").await;
+    laptop.conversation_until(&at_laptop.id, &bob_id, "two", |r| says(r, "two")).await;
+    laptop.messenger.mark_read(chat(&at_laptop, "bob")).await.expect("reads");
+    tablet
+        .conversation_until(&at_tablet.id, &bob_id, "two read on the laptop", |r| says(r, "two") && !r.is_unread)
+        .await;
+    say(&elsewhere, chat(&bob, "alice"), "three").await;
+    tablet.conversation_until(&at_tablet.id, &bob_id, "three", |r| says(r, "three") && r.is_unread).await;
+    let fetched = phone.extension(&at_phone.id).await.fetch(true).await;
+    let texts: Vec<Body> = fetched.messages.iter().map(|m| m.message.body.clone()).collect();
+    assert!(texts.contains(&Body::Text { text: "three".into() }), "{texts:?}");
+    assert!(!texts.contains(&Body::Text { text: "two".into() }), "read on the laptop: {texts:?}");
+
+    // Back in front, the phone agrees: one unread.
+    phone.messenger.resume().await;
+    let row = phone.conversation_until(&at_phone.id, &bob_id, "three on the phone", |r| says(r, "three")).await;
+    assert_eq!(row.unread_count, 1, "{row:?}");
+    let announced =
+        phone.heard.incoming.lock().expect("lock").iter().any(|m| m.body == Body::Text { text: "two".into() });
+    assert!(!announced, "two was read on the laptop");
+    laptop.messenger.mark_read(chat(&at_laptop, "bob")).await.expect("reads");
+    phone.conversation_until(&at_phone.id, &bob_id, "all read", |r| says(r, "three") && !r.is_unread).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn group_invitations_survive_a_relaunch_and_owners_rename_for_everyone() {
     let server = quark_or_skip!(Options::default());

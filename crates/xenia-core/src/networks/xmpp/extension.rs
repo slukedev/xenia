@@ -11,7 +11,8 @@
 //! Fetching connects (the engine catches up on the archive from its last cursor, bounded by
 //! `MAX_MAM_PAGES`, and decrypts OMEMO as messages arrive), waits for the catch-up to finish or
 //! a short deadline, disconnects cleanly, and words what arrived with the same
-//! `IncomingMessage` records the app uses.
+//! `IncomingMessage` records the app uses. Messages another device has already read (its read
+//! positions are fetched before the archive) aren't announced.
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -188,7 +189,7 @@ impl XmppExtension {
         arrived.dedup_by_key(|m| m.id);
         for message in arrived.iter().filter(|m| !m.is_outgoing && m.retraction.is_none()) {
             let Ok(Some(conversation)) = self.account.conversation(&message.conversation).await else { continue };
-            if conversation.unread_count == 0 {
+            if message.timestamp_ms <= conversation.last_read_ms {
                 // Read on another device meanwhile.
                 continue;
             }

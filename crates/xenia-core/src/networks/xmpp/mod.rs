@@ -10,7 +10,8 @@
 //!   groups), contact requests and group invitations, one `ConversationSummary` each, with `id`
 //!   the address (`lists.rs`). Pins, their order and marked-unread follow the account to its
 //!   other devices (xenia-xmpp's private PEP node); notification modes and drafts are this
-//!   device's (`state.rs`); archive is xenia-xmpp's; unread counts come from read markers.
+//!   device's (`state.rs`); archive is xenia-xmpp's; unread counts come from how far each
+//!   conversation is read, here or on another device (XEP-0490, synced with receipts off too).
 //!   Group invitations wait in the engine's database until answered.
 //! - Messages: local history first, then the archive (MAM) when it runs out; carbons, receipts,
 //!   markers, typing, corrections, retractions, reactions, replies and files (HTTP upload,
