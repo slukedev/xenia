@@ -471,6 +471,7 @@ domain = "{DOMAIN}"
 admins = ["admin@{DOMAIN}"]
 [host.settings]
 sign_up = "{sign_up}"
+min_password = {{ on = true, length = 8 }}
 
 [listen]
 c2s = ["127.0.0.1:{c2s}"]
