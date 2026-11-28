@@ -1,32 +1,28 @@
-import CryptoKit
 import Foundation
 import XeniaCore
-import Synchronization
 
-/// The conversation list as it last looked, kept so the next launch draws it on the first frame
-/// as Messages does, instead of a loading shape. It holds what the list shows (names, the last
-/// message's preview), so it lives in the app's own container, protected like its other files,
-/// and goes away on sign-out.
+/// The lists as they last looked, kept so the next launch draws them on the first frame as
+/// Messages does, instead of a loading shape. They hold what the lists show (names, the last
+/// message's preview), so they live in the app's own container, protected like its other files,
+/// and go away with the last account.
 nonisolated enum ListSnapshotStore {
-    private static let prefix = "List Snapshot "
+    /// Version 4: every account's conversations. Earlier versions held one session's and are
+    /// removed rather than read.
+    private static let name = "List Snapshot v4"
+    private static let legacyPrefix = "List Snapshot "
     private static var folder: URL { URL.applicationSupportDirectory }
+    private static var url: URL { folder.appending(path: name, directoryHint: .notDirectory) }
 
-    /// One file per saved session, so a list is only ever drawn for the session that saved it
-    /// (a development build and the installed app can share a container).
-    private static func url(for session: String) -> URL {
-        let digest = SHA256.hash(data: Data(session.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
-        return folder.appending(path: prefix + digest, directoryHint: .notDirectory)
+    /// The saved lists, only for accounts still on this device.
+    static func load(accounts: Set<AccountId>) -> ListSnapshot? {
+        guard let data = try? Data(contentsOf: url), let snapshot = decodeListSnapshot(bytes: data) else { return nil }
+        let kept = snapshot.accounts.filter { accounts.contains($0.account.id) }
+        return kept.isEmpty ? nil : ListSnapshot(accounts: kept)
     }
 
-    static func load(session: String) -> ListSnapshot? {
-        guard let data = try? Data(contentsOf: url(for: session)) else { return nil }
-        return decodeListSnapshot(bytes: data)
-    }
-
-    /// Writes off the main thread. Other sessions' lists stay: a development build and the
-    /// installed app can share a container, each with its own.
-    static func save(_ snapshot: ListSnapshot, session: String) {
-        let url = url(for: session)
+    /// Writes off the main thread.
+    static func save(_ snapshot: ListSnapshot) {
+        let url = url
         let folder = folder
         Task.detached(priority: .utility) {
             let data = encodeListSnapshot(snapshot: snapshot)
@@ -36,66 +32,126 @@ nonisolated enum ListSnapshotStore {
             #else
             try? data.write(to: url, options: .atomic)
             #endif
+            removeLegacy()
         }
     }
 
-    /// Signed out: every saved list goes, whoever it belonged to.
+    /// The last account went: every saved list goes, whatever version.
     static func remove() {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        for file in files where file.lastPathComponent.hasPrefix(prefix) {
+        for file in files where file.lastPathComponent.hasPrefix(legacyPrefix) {
             try? FileManager.default.removeItem(at: file)
         }
     }
+
+    private static func removeLegacy() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.lastPathComponent.hasPrefix(legacyPrefix) && file.lastPathComponent != name {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    /// The snapshot of what the lists hold now, built off the main thread.
+    @concurrent
+    static func make(
+        _ directory: ConversationDirectory, accounts: [AccountInfo], needsVerification: Set<AccountId>
+    ) async -> ListSnapshot {
+        let byAccount = Dictionary(grouping: directory.ordered, by: \.accountId)
+        return ListSnapshot(accounts: accounts.filter(\.isSignedIn).map { account in
+            SnapshotAccount(
+                account: AccountLabel(
+                    id: account.id, network: account.network, title: account.title, color: account.color,
+                    symbol: account.symbol, address: account.address
+                ),
+                avatarUrl: account.avatarUrl,
+                conversations: byAccount[account.id] ?? [],
+                needsVerification: needsVerification.contains(account.id)
+            )
+        })
+    }
 }
 
-/// Opens once the session is live. Photos and conversations asked for while the saved list is
-/// showing wait here instead of failing. A cancelled wait (a conversation closed meanwhile) ends
-/// at once, so check `Task.isCancelled` after waiting.
-@MainActor
-final class SessionGate {
-    private(set) var isOpen = false
-    /// Locked rather than on the main actor: cancellation removes a waiter from any thread.
-    private nonisolated let waiters = Mutex<[UUID: CheckedContinuation<Void, Never>]>([:])
+/// The lists rebuilt from a snapshot, the way the core orders them, for the first frame only:
+/// the live lists replace them within moments.
+nonisolated enum SnapshotLists {
+    struct Restored: Sendable {
+        var together: ConversationList
+        var accounts: [AccountId: ConversationList]
+        var categories: [String: ConversationList]
+    }
 
-    /// Signed out (not just still opening): nothing is coming, so nobody waits.
-    private var hasEnded = false
+    /// The most pins the core shows.
+    static let maxPins = 9
 
-    func wait() async {
-        if isOpen || hasEnded || Task.isCancelled { return }
-        let id = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                // Checked under the lock: cancelled before this, the handler found nothing to end.
-                let cancelled = waiters.withLock { waiters in
-                    if Task.isCancelled { return true }
-                    waiters[id] = continuation
-                    return false
-                }
-                if cancelled { continuation.resume() }
+    static func restore(_ snapshot: ListSnapshot, categories: [AccountId: String]) -> Restored {
+        let all = snapshot.accounts.flatMap(\.conversations)
+        var byCategory: [String: [ConversationSummary]] = [:]
+        for summary in all {
+            if let category = categories[summary.accountId] { byCategory[category, default: []].append(summary) }
+        }
+        return Restored(
+            together: list(all),
+            accounts: Dictionary(snapshot.accounts.map { ($0.account.id, list($0.conversations)) }, uniquingKeysWith: { first, _ in first }),
+            categories: byCategory.mapValues(list)
+        )
+    }
+
+    /// Pins in their arranged order (placed ones first, the rest by name), then invitations, then
+    /// newest activity first; archived conversations behind the Archived row.
+    static func list(_ conversations: [ConversationSummary]) -> ConversationList {
+        let live = conversations.filter { !$0.isArchived }
+        let archived = conversations.filter(\.isArchived).sorted { $0.timestampMs > $1.timestampMs }
+        let pinned = live.filter { $0.isPinned && !$0.isInvite }.sorted { a, b in
+            switch (a.pinOrder, b.pinOrder) {
+            case let (x?, y?): x < y
+            case (.some, nil): true
+            case (nil, .some): false
+            case (nil, nil): a.name.localizedStandardCompare(b.name) == .orderedAscending
             }
-        } onCancel: {
-            waiters.withLock { $0.removeValue(forKey: id) }?.resume()
         }
-    }
-
-    func open() {
-        isOpen = true
-        hasEnded = false
-        release()
-    }
-
-    /// Signed out: nothing is coming, so whoever waits goes on (and finds no session).
-    func close() {
-        isOpen = false
-        hasEnded = true
-        release()
-    }
-
-    private func release() {
-        let waiting = waiters.withLock { waiters in
-            defer { waiters = [:] }
-            return waiters.values
+        let pins = Array(pinned.prefix(maxPins))
+        let pinRefs = Set(pins.map(\.ref))
+        let rows = live.filter { !pinRefs.contains($0.ref) }.sorted { a, b in
+            if a.isInvite != b.isInvite { return a.isInvite }
+            return a.timestampMs > b.timestampMs
         }
-        waiting.forEach { $0.resume() }
+        let unread = live.filter(\.isUnread)
+        return ConversationList(
+            fingerprint: 1,
+            pins: pins,
+            rows: rows,
+            archived: archived,
+            archive: ArchiveSummary(count: UInt32(archived.count), unread: UInt32(archived.filter(\.isUnread).count)),
+            showsArchiveRow: !archived.isEmpty,
+            unread: UnreadCounts(
+                total: UInt32(unread.count),
+                chats: UInt32(unread.filter { $0.scope == .chats }.count),
+                rooms: UInt32(unread.filter { $0.scope == .rooms }.count)
+            )
+        )
+    }
+}
+
+/// How the lists were organized, kept on this device so the first frame has the right layout
+/// before the core has read its own settings.
+nonisolated struct OrganizeMirror: Codable, Equatable, Sendable {
+    var byAccount: Bool
+    /// Each account's category.
+    var categories: [String: String]
+
+    private static let key = "xenia.organize.mirror"
+
+    static func load(from defaults: UserDefaults = .standard) -> OrganizeMirror? {
+        guard let data = defaults.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(OrganizeMirror.self, from: data)
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        defaults.set(data, forKey: Self.key)
+    }
+
+    static func remove(from defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
     }
 }

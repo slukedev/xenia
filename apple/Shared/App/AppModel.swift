@@ -9,78 +9,175 @@ import UIKit
 
 /// The app's state, mirrored from the Rust core. One per process.
 ///
-/// The core reports through `ClientEvents`; this class holds what the views draw and forwards
-/// what the person does. It never decides Matrix rules itself (which list a room belongs in,
-/// what counts as unread): those come from the core, so every platform agrees.
+/// The core reports through `MessengerEvents`; this class holds what the views draw and forwards
+/// what the person does. It never decides a network's rules itself (which list a conversation
+/// belongs in, what counts as unread, the lists' order): those come from the core, worked out off
+/// the main thread, and are only assigned here.
 @Observable
 final class AppModel {
     enum Phase: Equatable {
+        /// Opening the saved accounts.
         case launching
-        case signedOut(SignOutReason?)
-        case signedIn
+        /// No accounts on this device: the welcome screen.
+        case welcome
+        case ready
     }
 
     private(set) var phase: Phase = .launching
-    private(set) var account: Account?
-    private(set) var connection: ConnectionState = .connecting
-    /// What the lists say about the connection. A connection that's coming up says nothing for
-    /// its first two seconds, so a normal launch doesn't flash "Connecting…" and shift the title.
-    private(set) var connectionNotice: ConnectionState = .connected
-    @ObservationIgnored private var noticeTask: Task<Void, Never>?
-    private(set) var encryption: EncryptionStatus?
+    /// Every account, in the person's order.
+    private(set) var accounts: [AccountInfo] = []
+    private(set) var organize = OrganizeSettings(mode: .together, categories: [])
+    private(set) var suggestedCategories: [SuggestedCategory] = []
+
+    // MARK: Lists
+
+    /// Every account's conversations in one list.
+    let together = ListBox()
+    /// Each account's own list. Only replaced when accounts come or go.
+    private(set) var accountLists: [AccountId: ListBox] = [:]
+    /// Each category's list. Only replaced when categories come or go.
+    private(set) var categoryLists: [String: ListBox] = [:]
+    /// Every account's first full list has arrived.
+    private(set) var listsLoaded = false
+    /// What the lists show: the filter menu's choices.
+    private(set) var query = ListQuery.plain
+    /// Whether the latest change to the lists is small enough to animate: a message moving one
+    /// conversation to the top. A first sync or a catch-up reorders many rows while their
+    /// previews fill in, and animating that slides rows over each other.
+    private(set) var animatesListChanges = false
+    /// The list on screen is last launch's, until the live one has arrived.
+    private(set) var isShowingSavedList = false
+
+    /// Every known conversation, unobserved: views read one through `conversation(_:)`.
+    @ObservationIgnored private(set) var directory = ConversationDirectory()
+    @ObservationIgnored private var conversationBoxes: [ConversationRef: ConversationBox] = [:]
+
+    /// One conversation, observed on its own: a message in another doesn't draw its views again.
+    func conversation(_ ref: ConversationRef) -> ConversationSummary? {
+        if let box = conversationBoxes[ref] { return box.summary }
+        let box = ConversationBox(summary: directory.byRef[ref])
+        conversationBoxes[ref] = box
+        return box.summary
+    }
+
+    /// Every known conversation, newest first, unobserved (for search and Siri, read once).
+    var allConversations: [ConversationSummary] { directory.ordered }
+
+    /// Whether each open conversation is end-to-end encrypted, as its timeline last said.
+    private(set) var timelineEncryption: [ConversationRef: EncryptionState] = [:]
+
+    func setTimelineEncryption(_ state: EncryptionState, for ref: ConversationRef) {
+        if timelineEncryption[ref] != state { timelineEncryption[ref] = state }
+    }
+
+    /// The open conversation's timeline knows best; the list's summary until it has said.
+    func encryptionState(_ ref: ConversationRef) -> EncryptionState? {
+        timelineEncryption[ref] ?? conversation(ref)?.encryption
+    }
+
+    /// Changes made from a list (read, pinned, muted, archived, left), shown until the core's
+    /// lists have them.
+    private(set) var pending: [ConversationRef: PendingChange] = [:]
+    /// Done on the server, waiting for the lists to say so.
+    @ObservationIgnored private var settling: [ConversationRef: ContinuousClock.Instant] = [:]
+
+    func begin(_ change: PendingChange, for ref: ConversationRef) {
+        var merged = pending[ref] ?? PendingChange()
+        if let value = change.isUnread { merged.isUnread = value }
+        if let value = change.isPinned { merged.isPinned = value }
+        if let value = change.isMuted { merged.isMuted = value }
+        if let value = change.isArchived { merged.isArchived = value }
+        if change.isLeaving { merged.isLeaving = true }
+        pending[ref] = merged
+        settling[ref] = nil
+    }
+
+    func settle(_ ref: ConversationRef) {
+        guard let change = pending[ref] else { return }
+        if change.isShown(in: directory.byRef[ref]) {
+            pending[ref] = nil
+        } else {
+            settling[ref] = .now
+        }
+    }
+
+    func revert(_ ref: ConversationRef) {
+        pending[ref] = nil
+        settling[ref] = nil
+    }
+
+    /// Settled changes the lists now show go; one the lists never confirm goes after a while,
+    /// so the core's word wins in the end.
+    private func settlePending() {
+        guard !settling.isEmpty else { return }
+        let now = ContinuousClock.now
+        for (ref, since) in settling {
+            let change = pending[ref]
+            if change == nil || change?.isShown(in: directory.byRef[ref]) == true || now - since > .seconds(5) {
+                pending[ref] = nil
+                settling[ref] = nil
+            }
+        }
+    }
+
+    func list(_ source: ListSource) -> ListBox {
+        switch source {
+        case .together: together
+        case .account(let id): accountLists[id] ?? Self.emptyBox
+        case .category(let id): categoryLists[id] ?? Self.emptyBox
+        }
+    }
+
+    private static let emptyBox = ListBox(isLoaded: true)
+
+    // MARK: Accounts
+
+    func account(_ id: AccountId?) -> AccountInfo? {
+        guard let id else { return nil }
+        return accounts.first { $0.id == id }
+    }
+
+    /// With several accounts, rows wear their account's badge and composers name the account.
+    var hasSeveralAccounts: Bool { accounts.count > 1 }
+
+    var signedInAccounts: [AccountInfo] { accounts.filter(\.isSignedIn) }
+
+    /// The Matrix side of an account, for what only Matrix has.
+    func matrix(_ id: AccountId?) -> MatrixAccount? {
+        guard let id else { return nil }
+        return messenger.matrix(accountId: id)
+    }
+
+    /// Accounts where something can be started: signed in, and able to.
+    func accounts(where can: (AccountCapabilities) -> Bool) -> [AccountInfo] {
+        signedInAccounts.filter { can($0.capabilities) }
+    }
+
+    /// Each account's chat backup and this device's verification, once its core has said.
+    private(set) var encryption: [AccountId: EncryptionStatus] = [:]
+    /// What each account's connection says to the lists. A connection coming up says nothing for
+    /// its first two seconds, so a normal launch doesn't flash "Connecting…".
+    private(set) var connectionNotices: [AccountId: ConnectionState] = [:]
+    @ObservationIgnored private var noticeTasks: [AccountId: Task<Void, Never>] = [:]
+    /// "Not Now" on an account's Verify prompt, until the next launch.
+    var verifyBannerDismissed: Set<AccountId> = []
+    /// From the saved lists: accounts whose verify card was showing, until the live status says.
+    private(set) var savedNeedsVerification: Set<AccountId> = []
+
     /// A failed action's message, shown in an alert over the whole window.
     var errorMessage: String?
     /// The verification in progress, shown as a sheet.
     var verification: VerificationModel?
-    /// "Not Now" on the list's Verify prompt, until the next launch.
-    var verifyBannerDismissed = false
 
-    /// The account's signed-in devices, loaded when Settings asks (nil until then).
-    private(set) var devices: [Session]?
-    private(set) var devicesFailed = false
-    /// How many people are blocked, once Settings has looked.
-    var blockedCount: Int?
+    /// Each Matrix account's signed-in devices, loaded when its settings ask.
+    private(set) var devices: [AccountId: [Session]] = [:]
+    private(set) var devicesFailed: Set<AccountId> = []
+    /// How many people each account blocks, once Settings has looked.
+    var blockedCounts: [AccountId: Int] = [:]
     /// What Xenia's caches take on this device, once Settings has looked.
     private(set) var storage: StorageUsage?
     /// Whether this device lets Xenia notify, as Settings last checked.
     private(set) var notificationPermission: SettingsCopy.Permission?
-
-    /// Every conversation, newest activity first.
-    private(set) var rooms: [RoomSummary] = []
-    /// Every conversation by ID, unobserved: views read one through `room(_:)`, so a message in
-    /// another conversation doesn't draw them again.
-    @ObservationIgnored private(set) var roomsByID: [String: RoomSummary] = [:] {
-        didSet {
-            for (id, box) in roomBoxes where box.summary != roomsByID[id] {
-                box.summary = roomsByID[id]
-            }
-        }
-    }
-    @ObservationIgnored private var roomBoxes: [String: RoomBox] = [:]
-
-    /// One conversation, observed on its own.
-    func room(_ id: String) -> RoomSummary? {
-        if let box = roomBoxes[id] { return box.summary }
-        let box = RoomBox(summary: roomsByID[id])
-        roomBoxes[id] = box
-        return box.summary
-    }
-    /// The first full page has arrived: an empty list now really means no conversations.
-    private(set) var roomsLoaded = false
-    /// Whether the latest change to the lists is small enough to animate: a message moving one
-    /// conversation to the top. A first sync or a catch-up reorders many rows while their
-    /// previews fill in and change height, and animating that slides rows over each other.
-    private(set) var animatesListChanges = false
-
-    /// Each list keeps its own filter and find-as-you-type text, as each tab keeps its place.
-    var filters: [Scope: ListFilter] = [.chats: .all, .rooms: .all] { didSet { rebuildLists() } }
-    var queries: [Scope: String] = [.chats: "", .rooms: ""] { didSet { rebuildLists() } }
-    /// What each list shows, derived from `rooms`, `filters` and `queries`.
-    private(set) var lists: [Scope: [RoomSummary]] = [.chats: [], .rooms: []]
-    /// Each list's archived conversations, behind its Archived row.
-    private(set) var archivedLists: [Scope: [RoomSummary]] = [.chats: [], .rooms: []]
-    private(set) var archiveSummaries: [Scope: ArchiveSummary] = [:]
-    private(set) var unreadTotals: [Scope: Int] = [.chats: 0, .rooms: 0]
 
     let navigation = Navigation()
     let links = LinkRouter()
@@ -91,45 +188,32 @@ final class AppModel {
     /// Drafts between your devices; nil without iCloud (a Mac debug build, or signed out of it).
     @ObservationIgnored let draftSync: DraftSync?
     @ObservationIgnored let cloudAccounts = CloudAccountStore()
-    /// The account is in iCloud Keychain, so other devices sign in by themselves.
-    private(set) var isAccountInCloud = false
-    /// This account's recovery key is in iCloud Keychain too, for Chat Backup to say so.
-    private(set) var isRecoveryKeyInCloud = false
+    /// The Matrix accounts kept in iCloud Keychain, by address, so other devices sign in by themselves.
+    private(set) var cloudAddresses: Set<String> = []
+    /// Those whose recovery key is in iCloud Keychain too, for Chat Backup to say so.
+    private(set) var cloudRecoveryKeys: Set<String> = []
     /// Signing in from iCloud Keychain on launch, for the launch screen's words.
     private(set) var isSigningInFromCloud = false
     let preferences = Preferences()
     let media: MediaLoader
     let linkPreviews: LinkPreviews
     let notifier: Notifier
-    /// Open while the session is live; the saved list's photos and conversations wait on it.
-    @ObservationIgnored let session = SessionGate()
-    /// The list on screen is last launch's, until the live one has caught up with it.
-    private(set) var isShowingSavedList = false
-    /// From the saved list: its verify card was showing, until the live status says otherwise.
-    private(set) var savedNeedsVerification = false
-    @ObservationIgnored private var savedListCount = 0
-    @ObservationIgnored private var snapshotTask: Task<Void, Never>?
-    /// The saved session the list snapshot belongs to.
-    @ObservationIgnored private var savedSession: String?
+    /// Opens for each account once it's restored: actions on the saved lists wait on it.
+    @ObservationIgnored let gate = AccountGate()
 
-    @ObservationIgnored let client: XeniaClient
+    @ObservationIgnored let messenger: Messenger
     /// Xenia is in front: the app is active with a conversation window showing. Only then does
     /// a conversation mark what arrives as read.
     private(set) var isActive = true
 
     init() {
         let config = AppEnvironment.clientConfig()
-        let events = ClientEvents()
+        let events = MessengerEvents()
         let secrets = AppEnvironment.secretStore()
-        client = XeniaClient(config: config, secrets: secrets, listener: events)
-        // With a saved session, open straight into the app's shell (lists show their loading
-        // shape) instead of a blank window while the stores open.
-        if let saved = secrets.load(key: AppEnvironment.sessionKey), !AppEnvironment.launchFlag("XeniaResetSession") {
-            phase = .signedIn
-            savedSession = saved
-        }
-        media = MediaLoader(client: client, session: session)
-        linkPreviews = LinkPreviews(client: client, media: media)
+        messenger = Messenger(config: config, secrets: secrets, listener: events)
+        let saved = AppEnvironment.launchFlag("XeniaResetSession") ? [] : savedAccounts(secrets: secrets)
+        media = MediaLoader(messenger: messenger, gate: gate)
+        linkPreviews = LinkPreviews(messenger: messenger, media: media)
         notifier = Notifier()
         cloudPreferences = CloudPreferences.systemStore.map { [preferences] in CloudPreferences(preferences: preferences, store: $0) }
         draftSync = CloudPreferences.systemStore.map { DraftSync(store: $0) }
@@ -137,26 +221,56 @@ final class AppModel {
         notifier.model = self
         push.model = self
         links.model = self
+        navigation.categoryOfAccount = { [weak self] id in self?.account(id)?.categoryId }
+        media.fallbackAccount = { [weak self] in self?.signedInAccounts.first?.id }
         draftSync?.onReceive = { [weak self] entry in self?.receive(draft: entry) }
         preferences.onChange = { [weak self] in self?.applyPreferences() }
         applyPreferences()
         cloudPreferences?.start()
-        isAccountInCloud = cloudAccounts.load() != nil
-        // The connection starts out coming up: say so if it takes a while.
-        apply(connection: .connecting)
-        // The list as it last looked, on the first frame, while the stores open.
-        if let session = savedSession, let saved = ListSnapshotStore.load(session: session), !saved.rooms.isEmpty {
-            account = saved.account
-            rooms = saved.rooms
-            roomsByID = Dictionary(saved.rooms.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            savedListCount = saved.rooms.count
-            savedNeedsVerification = saved.needsVerification
-            isShowingSavedList = true
-            rebuildLists()
+        refreshCloudState()
+        if !saved.isEmpty {
+            // Accounts saved here: open straight into the app's shell, with the lists as they last
+            // looked, while the stores open.
+            phase = .ready
+            restoreSavedLists(labels: saved)
         }
         #if os(macOS)
         trackFrontmost()
         #endif
+    }
+
+    /// The lists as they last looked, and the accounts as last saved, for the first frame.
+    private func restoreSavedLists(labels: [AccountLabel]) {
+        let mirror = OrganizeMirror.load()
+        if mirror?.byAccount == true { organize = OrganizeSettings(mode: .byAccount, categories: []) }
+        accounts = labels.map { label in
+            AccountInfo(
+                id: label.id, network: label.network, name: "", title: label.title, color: label.color,
+                symbol: label.symbol, categoryId: mirror?.categories[label.id], address: label.address, server: nil,
+                displayName: nil, avatarUrl: nil, deviceId: nil, state: .restoring, connection: .connecting,
+                capabilities: networkCapabilities(network: label.network)
+            )
+        }
+        accountLists = Dictionary(labels.map { ($0.id, ListBox()) }, uniquingKeysWith: { first, _ in first })
+        guard let snapshot = ListSnapshotStore.load(accounts: Set(labels.map(\.id))) else { return }
+        let restored = SnapshotLists.restore(snapshot, categories: mirror?.categories ?? [:])
+        together.assign(restored.together, isLoaded: false)
+        for (id, list) in restored.accounts { accountLists[id]?.assign(list, isLoaded: false) }
+        categoryLists = restored.categories.mapValues { ListBox(list: $0) }
+        let photos = Dictionary(snapshot.accounts.map { ($0.account.id, $0.avatarUrl) }, uniquingKeysWith: { first, _ in first })
+        accounts = accounts.map { account in
+            guard let photo = photos[account.id] ?? nil else { return account }
+            return account.with(avatarUrl: photo)
+        }
+        let conversations = snapshot.accounts.flatMap(\.conversations)
+        let seed = ListState(
+            revision: 0, isLoaded: false, query: .plain, together: restored.together,
+            accounts: snapshot.accounts.map { AccountList(accountId: $0.account.id, isLoaded: false, list: .empty) },
+            categories: []
+        )
+        directory = ConversationDirectory().updated(with: seed).0
+        savedNeedsVerification = Set(snapshot.accounts.filter(\.needsVerification).map(\.account.id))
+        isShowingSavedList = !conversations.isEmpty
     }
 
     #if os(macOS)
@@ -200,12 +314,12 @@ final class AppModel {
 
     // MARK: Lifecycle
 
-    /// Restores the saved session, or lands on sign-in. Once per process: a reopened Mac window
-    /// shares the session that's already running.
+    /// Restores the saved accounts, or lands on the welcome screen. Once per process: a reopened
+    /// Mac window shares the accounts that are already running.
     func start() async {
         guard !AppEnvironment.isHostingTests else { return }
         // Every caller waits for the same start: a notification action that launched the app
-        // must not act before the session is back.
+        // must not act before its account is back.
         if let startTask { return await startTask.value }
         let task = Task { await performStart() }
         startTask = task
@@ -217,56 +331,54 @@ final class AppModel {
     private func performStart() async {
         Task { await AttachmentMaker.removeLeftovers() }
         #if DEBUG && os(iOS)
-        // `-XeniaPushSelfTest "!room:server $event"`: decodes a push exactly as the notification
-        // extension does (its own lock holder on the shared stores), before this app opens them,
-        // and shows the result. The simulator can't run the extension itself.
+        // `-XeniaPushSelfTest "<account id> !room:server $event"`: decodes a push exactly as the
+        // notification extension does, before this app opens the stores, and shows the result.
         if let test = UserDefaults.standard.string(forKey: "XeniaPushSelfTest") {
             let parts = test.split(separator: " ").map(String.init)
-            if parts.count == 2 { await PushSelfTest.run(roomID: parts[0], eventID: parts[1]) }
+            if parts.count == 3 { await PushSelfTest.run(accountID: parts[0], roomID: parts[1], eventID: parts[2]) }
         }
         #endif
-        if AppEnvironment.launchFlag("XeniaResetSession") {
-            await client.signOut()
-        }
-        if AppEnvironment.launchFlag("XeniaSimulateNewDevice") {
-            // Development: this device forgets its session, as a new one would start, and signs
-            // in from iCloud Keychain like one.
-            await client.signOut()
-            AppGroup.defaults.removeObject(forKey: Self.signedOutHereKey)
-        }
-        // No session here but one in iCloud Keychain: say so from the first frame, instead of
-        // flashing the sign-in form while it signs in.
-        if phase != .signedIn, canSignInFromCloud { isSigningInFromCloud = true }
+        let isNewDevice = AppEnvironment.launchFlag("XeniaSimulateNewDevice")
         #if os(iOS)
         // Launched in the background (a push, Siri, a notification's action, prewarming): the
-        // session opens without syncing, and whatever needs it live asks for it.
+        // accounts open without syncing, and whatever needs them live asks for it.
         if UIApplication.shared.applicationState == .background, !isPaused {
             pauseSync()
             await lifecycle?.value
         }
         #endif
-        await client.restore()
-        // A session that couldn't be opened just now is kept for the next launch; signing in
-        // from iCloud would replace it and its keys.
-        if case .signedOut(let reason) = phase, reason != .restoreFailed {
+        await messenger.start()
+        if AppEnvironment.launchFlag("XeniaResetSession") || isNewDevice {
+            // Development: this device forgets its accounts, as a new one would start.
+            for account in messenger.accounts() { try? await messenger.removeAccount(accountId: account.id) }
+            if isNewDevice { AppGroup.defaults.removeObject(forKey: Self.signedOutHereKey) }
+        }
+        // The core reports accounts as they change; this settles the first frame either way.
+        apply(accounts: messenger.accounts())
+        apply(organize: messenger.organizeSettings())
+        if accounts.isEmpty, canSignInFromCloud {
             await signInFromCloud()
         }
-        isSigningInFromCloud = false
-        if case .signedOut = phase, let credentials = AppEnvironment.devSignIn() {
+        if accounts.isEmpty, let credentials = AppEnvironment.devSignIn() {
             // Development and UI automation only: `-XeniaDevSignIn user:password`.
-            _ = try? await client.signIn(server: client.defaultServer(), username: credentials.user, password: credentials.password)
+            _ = try? await addAccount(
+                .matrix(server: messenger.defaultServer(), username: credentials.user, password: credentials.password),
+                appearance: nil
+            )
         }
+        isSigningInFromCloud = false
+        hasStarted = true
+        if accounts.isEmpty { phase = .welcome }
     }
 
-    @ObservationIgnored private var isPaused = false
-    @ObservationIgnored private var lastUnified: Bool?
-    @ObservationIgnored private var lifecycle: Task<Void, Never>?
+    /// The saved accounts have been opened: no accounts now means the welcome screen.
+    @ObservationIgnored private var hasStarted = false
 
-    /// The app came to the front, stepped aside (Control Center, the app switcher) or went to
-    /// the background.
-    /// Room list snapshots so far, so catching up can wait for the next one.
-    @ObservationIgnored private var snapshots = 0
-    /// The next loaded snapshot takes down notifications for what's been read meanwhile.
+    @ObservationIgnored private var isPaused = false
+    @ObservationIgnored private var lifecycle: Task<Void, Never>?
+    /// List states so far, so catching up can wait for the next one.
+    @ObservationIgnored private var listUpdates = 0
+    /// The next loaded list takes down notifications for what's been read meanwhile.
     @ObservationIgnored private var sweepsReadNotifications = true
     @ObservationIgnored private var isCatchingUp = false
 
@@ -281,26 +393,24 @@ final class AppModel {
             isCatchingUp = false
             sweepsReadNotifications = false
         }
-        // iOS allows about 30 seconds in all; a launch for this push opens the session first.
+        // iOS allows about 30 seconds in all; a launch for this push opens the accounts first.
         let started = ContinuousClock.now
         func elapsed() -> Duration { ContinuousClock.now - started }
-        while phase == .launching, elapsed() < .seconds(10) {
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        guard phase == .signedIn else { return }
-        let before = snapshots
+        await start()
+        guard phase == .ready else { return }
+        let before = listUpdates
         let wasPaused = isPaused
         if wasPaused {
-            lifecycle = Task { [previous = lifecycle, client] in
+            lifecycle = Task { [previous = lifecycle, messenger] in
                 await previous?.value
-                await client.resume()
+                await messenger.resume()
             }
             await lifecycle?.value
         }
-        // The first snapshot can come from the stores; a moment more lets the server's arrive.
+        // The first list can come from the stores; a moment more lets the servers' arrive.
         let caughtUp = elapsed()
         while elapsed() < .seconds(22) {
-            if snapshots > before, elapsed() - caughtUp > .seconds(3) { break }
+            if listUpdates > before, elapsed() - caughtUp > .seconds(3) { break }
             try? await Task.sleep(for: .milliseconds(250))
         }
         // Opened meanwhile, or never stopped: sync stays as it was.
@@ -314,16 +424,16 @@ final class AppModel {
     private func pauseSync() {
         isPaused = true
         let work = BackgroundWork("Stop sync")
-        lifecycle = Task { [previous = lifecycle, client] in
+        lifecycle = Task { [previous = lifecycle, messenger] in
             await previous?.value
-            await client.pause()
+            await messenger.pause()
             work.end()
         }
     }
 
     @ObservationIgnored private var awayWork: Task<Void, Never>?
 
-    /// Siri or a notification's action needs the session live while Xenia is away: sync runs for
+    /// Siri or a notification's action needs the accounts live while Xenia is away: sync runs for
     /// a while, under a background task, and stops again before iOS suspends Xenia.
     func syncWhileAway(for duration: Duration = .seconds(20)) {
         guard isPaused || awayWork != nil else { return }
@@ -331,9 +441,9 @@ final class AppModel {
         let work = BackgroundWork("Sync while away")
         if isPaused {
             isPaused = false
-            lifecycle = Task { [previous = lifecycle, client] in
+            lifecycle = Task { [previous = lifecycle, messenger] in
                 await previous?.value
-                await client.resume()
+                await messenger.resume()
             }
         }
         awayWork = Task { [weak self] in
@@ -364,9 +474,9 @@ final class AppModel {
         } else if phase == .active, isPaused {
             isPaused = false
             // After any pause still stopping, so sync never ends up stopped while in front.
-            lifecycle = Task { [previous = lifecycle, client] in
+            lifecycle = Task { [previous = lifecycle, messenger] in
                 await previous?.value
-                await client.resume()
+                await messenger.resume()
             }
         }
         #endif
@@ -379,39 +489,205 @@ final class AppModel {
         if active {
             activeSince = Int64(Date.now.timeIntervalSince1970 * 1000)
             // Notifications may have been allowed in Settings meanwhile, or the token changed.
-            if roomsLoaded { push.register() }
+            if listsLoaded { push.register() }
         }
         pushNotificationContext()
     }
 
-    func signOut() async {
-        // Signed out here on purpose: this device doesn't sign itself back in from iCloud.
-        AppGroup.defaults.set(true, forKey: Self.signedOutHereKey)
-        await push.unregister()
-        await client.signOut()
+    // MARK: Adding and removing accounts
+
+    /// Adds an account and signs in to it. It's saved only once signed in, so a failure leaves
+    /// nothing behind; the caller shows the error.
+    @discardableResult
+    func addAccount(_ credentials: AccountCredentials, appearance: AccountAppearance?) async throws -> AccountInfo {
+        let added = try await messenger.addAccount(credentials: credentials, appearance: appearance ?? Self.appearance(for: accounts))
+        apply(accounts: messenger.accounts())
+        AppGroup.defaults.removeObject(forKey: Self.signedOutHereKey)
+        return added
     }
+
+    /// A new account's look: its own color, not one another account already wears.
+    static func appearance(for existing: [AccountInfo]) -> AccountAppearance {
+        let count = Theme.personColors.count
+        let used = Set(existing.map { Int($0.color) % count })
+        let color = (0..<count).first { !used.contains($0) } ?? existing.count % count
+        return AccountAppearance(name: "", color: UInt32(color), symbol: "")
+    }
+
+    func signInAgain(_ id: AccountId, credentials: AccountCredentials) async throws {
+        _ = try await messenger.signInAgain(accountId: id, credentials: credentials)
+        apply(accounts: messenger.accounts())
+    }
+
+    /// Signs the account out on its server and removes it, its stores and its files from this
+    /// device. Other accounts aren't touched.
+    func removeAccount(_ id: AccountId) async throws {
+        // Removed here on purpose: this device doesn't sign it back in from iCloud.
+        AppGroup.defaults.set(true, forKey: Self.signedOutHereKey)
+        try await messenger.removeAccount(accountId: id)
+        apply(accounts: messenger.accounts())
+    }
+
+    func updateAccount(_ id: AccountId, appearance: AccountAppearance) {
+        guard let current = account(id) else { return }
+        // Shown at once; the core's answer replaces it.
+        replaceAccount(current.with(name: appearance.name, color: appearance.color, symbol: appearance.symbol))
+        run(for: id) { [messenger] in
+            _ = try await messenger.updateAccount(accountId: id, appearance: appearance)
+        } failed: { [weak self] in
+            self?.replaceAccount(current)
+        }
+    }
+
+    func reorderAccounts(_ ids: [AccountId]) {
+        let order = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        accounts.sort { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) }
+        Task { [messenger] in await messenger.reorderAccounts(accountIds: ids) }
+    }
+
+    private func replaceAccount(_ account: AccountInfo) {
+        guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+        accounts[index] = account
+    }
+
+    // MARK: Organizing
+
+    func setOrganizeMode(_ mode: OrganizeMode) {
+        guard organize.mode != mode else { return }
+        let previous = organize
+        organize = OrganizeSettings(mode: mode, categories: organize.categories)
+        mirrorOrganize()
+        Task { [messenger] in
+            do {
+                apply(organize: try await messenger.setOrganizeMode(mode: mode))
+            } catch {
+                apply(organize: previous)
+                presentError(Copy.error(error))
+            }
+        }
+    }
+
+    func addCategory(name: String, color: UInt32, symbol: String, for account: AccountId? = nil) async throws -> XeniaCore.Category {
+        let added = try await messenger.addCategory(name: name, color: color, symbol: symbol)
+        apply(organize: messenger.organizeSettings())
+        if let account { setCategory(added.id, for: account) }
+        return added
+    }
+
+    func updateCategory(_ category: XeniaCore.Category) {
+        let previous = organize
+        organize = OrganizeSettings(mode: organize.mode, categories: organize.categories.map { $0.id == category.id ? category : $0 })
+        Task { [messenger] in
+            do {
+                apply(organize: try await messenger.updateCategory(category: category))
+            } catch {
+                apply(organize: previous)
+                presentError(Copy.error(error))
+            }
+        }
+    }
+
+    func removeCategory(_ id: String) {
+        let previous = organize
+        organize = OrganizeSettings(mode: organize.mode, categories: organize.categories.filter { $0.id != id })
+        if navigation.category == id { navigation.category = nil }
+        Task { [messenger] in
+            do {
+                apply(organize: try await messenger.removeCategory(categoryId: id))
+                apply(accounts: messenger.accounts())
+            } catch {
+                apply(organize: previous)
+                presentError(Copy.error(error))
+            }
+        }
+    }
+
+    func reorderCategories(_ ids: [String]) {
+        let previous = organize
+        let order = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+        organize = OrganizeSettings(mode: organize.mode, categories: organize.categories.sorted { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) })
+        Task { [messenger] in
+            do {
+                apply(organize: try await messenger.reorderCategories(categoryIds: ids))
+            } catch {
+                apply(organize: previous)
+                presentError(Copy.error(error))
+            }
+        }
+    }
+
+    func setCategory(_ categoryID: String?, for accountID: AccountId) {
+        guard let current = account(accountID), current.categoryId != categoryID else { return }
+        replaceAccount(current.with(categoryId: categoryID))
+        mirrorOrganize()
+        run(for: nil) { [messenger] in
+            try await messenger.setAccountCategory(accountId: accountID, categoryId: categoryID)
+        } failed: { [weak self] in
+            self?.replaceAccount(current)
+        }
+    }
+
+    func category(_ id: String?) -> XeniaCore.Category? {
+        guard let id else { return nil }
+        return organize.categories.first { $0.id == id }
+    }
+
+    private func apply(organize settings: OrganizeSettings) {
+        if organize != settings { organize = settings }
+        let suggestions = messenger.suggestedCategories()
+        if suggestedCategories != suggestions { suggestedCategories = suggestions }
+        // A category that's gone can't stay chosen.
+        if let chosen = navigation.category, !settings.categories.contains(where: { $0.id == chosen }) {
+            navigation.category = nil
+        }
+        mirrorOrganize()
+    }
+
+    private func mirrorOrganize() {
+        OrganizeMirror(
+            byAccount: organize.mode == .byAccount,
+            categories: Dictionary(accounts.compactMap { account in account.categoryId.map { (account.id, $0) } }, uniquingKeysWith: { first, _ in first })
+        ).save()
+    }
+
+    // MARK: List filter
+
+    /// Shows All, Unread or Pinned, and chats, rooms or both. The menu shows the choice at once;
+    /// the core works the lists out and sends them.
+    func setQuery(filter: ListFilter? = nil, kind: Scope?? = nil) {
+        let next = ListQuery(filter: filter ?? query.filter, kind: kind ?? query.kind, text: query.text)
+        guard next != query else { return }
+        query = next
+        requestedQuery = next
+        Task { [messenger] in await messenger.setListQuery(query: next) }
+    }
+
+    /// The query asked for and not yet answered: lists for an earlier one don't take its place
+    /// in the menu.
+    @ObservationIgnored private var requestedQuery: ListQuery?
 
     // MARK: iCloud Keychain
 
     private static let signedOutHereKey = "xenia.cloud.signedOutHere"
     /// Turned off in Settings: signing in with a password doesn't turn it back on.
     private static let optedOutKey = "xenia.cloud.optedOut"
-    /// The saved password was refused: don't try it again until a sign-in saves a new one.
+    /// A saved password was refused: don't try it again until a sign-in saves a new one.
     private static let refusedKey = "xenia.cloud.passwordRefused"
 
-    /// After signing in with a password: keep the account in iCloud Keychain (end-to-end
+    /// After signing in to Matrix with a password: keep the account in iCloud Keychain (end-to-end
     /// encrypted) so your other devices sign in by themselves.
-    func rememberAccount(_ account: Account, password: String, turningOn: Bool = false) {
+    func rememberAccount(_ account: AccountInfo, password: String, turningOn: Bool = false) {
+        guard account.network == .matrix, let address = account.address, let server = account.server else { return }
         AppGroup.defaults.removeObject(forKey: Self.signedOutHereKey)
         if turningOn { AppGroup.defaults.removeObject(forKey: Self.optedOutKey) }
         guard !AppEnvironment.launchFlag("XeniaNoCloud"), !AppGroup.defaults.bool(forKey: Self.optedOutKey) else { return }
         AppGroup.defaults.removeObject(forKey: Self.refusedKey)
-        var saved = CloudAccount(homeserver: account.homeserver, userID: account.userId, password: password)
+        var saved = CloudAccount(homeserver: server, userID: address, password: password)
         // Keep the recovery key when it's the same account signing in again.
-        if let existing = cloudAccounts.load(), existing.userID == account.userId {
+        if let existing = cloudAccounts.load(userID: address) {
             saved.recoveryKey = existing.recoveryKey
         }
-        isAccountInCloud = cloudAccounts.save(saved)
+        cloudAccounts.save(saved)
         refreshCloudState()
     }
 
@@ -419,77 +695,77 @@ final class AppModel {
     /// your other devices never hold a key that stopped working; otherwise it goes there only if
     /// you say so. Returns whether to ask.
     @discardableResult
-    func rememberRecoveryKey(_ key: String) -> Bool {
-        guard let userID = account?.userId, let saved = cloudAccounts.load(), saved.userID == userID else { return false }
+    func rememberRecoveryKey(_ key: String, for id: AccountId) -> Bool {
+        guard let address = account(id)?.address, let saved = cloudAccounts.load(userID: address) else { return false }
         guard saved.recoveryKey != nil else { return true }
-        cloudAccounts.update { $0.recoveryKey = key }
+        cloudAccounts.update(userID: address) { $0.recoveryKey = key }
         return false
     }
 
     /// Yes to keeping the recovery key in iCloud Keychain: your devices that sign in from there
     /// unlock older messages by themselves.
-    func keepRecoveryKeyInCloud(_ key: String) {
-        guard let userID = account?.userId, cloudAccounts.load()?.userID == userID else { return }
-        cloudAccounts.update { $0.recoveryKey = key }
+    func keepRecoveryKeyInCloud(_ key: String, for id: AccountId) {
+        guard let address = account(id)?.address else { return }
+        cloudAccounts.update(userID: address) { $0.recoveryKey = key }
         refreshCloudState()
     }
 
     /// Takes the recovery key out of iCloud Keychain, on every device. The password stays, so
     /// they still sign in by themselves, then ask for the key.
-    func removeRecoveryKeyFromCloud() {
-        guard let userID = account?.userId, cloudAccounts.load()?.userID == userID else { return }
-        cloudAccounts.update { $0.recoveryKey = nil }
+    func removeRecoveryKeyFromCloud(for id: AccountId) {
+        guard let address = account(id)?.address else { return }
+        cloudAccounts.update(userID: address) { $0.recoveryKey = nil }
         refreshCloudState()
     }
 
-    /// Turns signing in on other devices off: the account leaves iCloud Keychain everywhere.
-    func forgetCloudAccount() {
-        AppGroup.defaults.set(true, forKey: Self.optedOutKey)
-        if let saved = cloudAccounts.load(), saved.userID == account?.userId { cloudAccounts.delete() }
-        isAccountInCloud = false
-        isRecoveryKeyInCloud = false
+    /// Turns signing in on other devices off for an account: it leaves iCloud Keychain everywhere.
+    func forgetCloudAccount(_ id: AccountId) {
+        guard let address = account(id)?.address else { return }
+        cloudAccounts.delete(userID: address)
+        refreshCloudState()
     }
 
-    /// Whether iCloud Keychain holds this account (signed in), or any account to sign in with.
     private func refreshCloudState() {
-        let saved = cloudAccounts.load()
-        isAccountInCloud = saved != nil && (account == nil || saved?.userID == account?.userId)
-        isRecoveryKeyInCloud = account != nil && saved?.userID == account?.userId && saved?.recoveryKey != nil
+        let saved = cloudAccounts.loadAll()
+        cloudAddresses = Set(saved.map(\.userID))
+        cloudRecoveryKeys = Set(saved.filter { $0.recoveryKey != nil }.map(\.userID))
     }
 
-    /// Signs this device in from iCloud Keychain: a new device (or a new install) that has never
-    /// been signed out on purpose. It becomes its own session, then unlocks with the recovery key.
+    /// Signs a new device (or a new install) in from iCloud Keychain, unless it was signed out
+    /// here on purpose. Each account becomes its own session, then unlocks with its recovery key.
     private var canSignInFromCloud: Bool {
         !AppEnvironment.launchFlag("XeniaNoCloud") && !AppEnvironment.launchFlag("XeniaResetSession")
             && !AppGroup.defaults.bool(forKey: Self.signedOutHereKey) && !AppGroup.defaults.bool(forKey: Self.refusedKey)
-            && isAccountInCloud
+            && !cloudAddresses.isEmpty
     }
 
     private func signInFromCloud() async {
-        guard canSignInFromCloud, let saved = cloudAccounts.load() else { return }
+        let saved = cloudAccounts.loadAll()
+        guard !saved.isEmpty else { return }
         isSigningInFromCloud = true
         defer { isSigningInFromCloud = false }
-        Self.log.info("Signing in from iCloud Keychain as \(saved.userID, privacy: .private)")
-        let localpart = SignInModel.localpart(of: saved.userID)
-        do {
-            _ = try await client.signIn(server: saved.homeserver, username: localpart, password: saved.password)
-        } catch XeniaError.InvalidCredentials {
-            // The password changed elsewhere: stop trying it; the sign-in screen asks, and signing
-            // in there saves the new one.
-            AppGroup.defaults.set(true, forKey: Self.refusedKey)
-            return
-        } catch {
-            // Offline or the server's down: try again next launch.
-            return
-        }
-        if let key = saved.recoveryKey {
+        for entry in saved {
+            Self.log.info("Signing in from iCloud Keychain as \(entry.userID, privacy: .private)")
+            let added: AccountInfo
             do {
-                try await client.recover(recoveryKey: key)
+                added = try await addAccount(
+                    .matrix(server: entry.homeserver, username: SignInModel.localpart(of: entry.userID), password: entry.password),
+                    appearance: nil
+                )
+            } catch XeniaError.InvalidCredentials {
+                // The password changed elsewhere: stop trying it; signing in by hand saves the new one.
+                AppGroup.defaults.set(true, forKey: Self.refusedKey)
+                continue
+            } catch {
+                // Offline or the server's down: try again next launch.
+                continue
+            }
+            guard let key = entry.recoveryKey, let matrix = matrix(added.id) else { continue }
+            do {
+                try await matrix.recover(recoveryKey: key)
             } catch {
                 Self.log.error("Unlocking with the saved recovery key failed: \(String(describing: error), privacy: .private)")
             }
-        } else {
-            Self.log.info("Signed in from iCloud Keychain; no recovery key saved")
         }
     }
 
@@ -498,19 +774,20 @@ final class AppModel {
     // MARK: Drafts
 
     /// Keeps a draft here and, with Sync Drafts on, on your other devices.
-    func saveDraft(roomID: String, threadRoot: String?, text: String) async {
-        await client.saveDraft(roomId: roomID, threadRoot: threadRoot, text: text)
-        if draftSync?.isRunning == true {
-            draftSync?.publish(room: roomID, thread: threadRoot, text: text)
+    func saveDraft(_ ref: ConversationRef, threadRoot: String?, text: String) async {
+        await messenger.saveDraft(conversation: ref, threadRoot: threadRoot, text: text)
+        if draftSync?.isRunning == true, let address = account(ref.accountId)?.address {
+            draftSync?.publish(account: address, room: ref.id, thread: threadRoot, text: text)
         }
     }
 
-    /// Sync runs while signed in with the setting on. Turning it off takes this account's drafts
-    /// out of iCloud; each device keeps its own.
+    /// Sync runs for the signed-in accounts with the setting on. Turning it off takes their
+    /// drafts out of iCloud; each device keeps its own.
     private func followDraftSync() {
         guard let draftSync else { return }
-        if preferences.syncDrafts, phase == .signedIn, let userID = account?.userId {
-            draftSync.start(account: userID)
+        let addresses = Set(signedInAccounts.compactMap(\.address))
+        if preferences.syncDrafts, !addresses.isEmpty {
+            draftSync.start(accounts: addresses)
         } else if draftSync.isRunning {
             if !preferences.syncDrafts { draftSync.removeAll() }
             draftSync.stop()
@@ -520,97 +797,161 @@ final class AppModel {
     /// A draft from another device: kept here, and shown in its conversation if that's open with
     /// nothing typed.
     private func receive(draft entry: DraftSync.Entry) {
+        guard let account = accounts.first(where: { $0.address == entry.account }) else { return }
+        let ref = ConversationRef(accountId: account.id, id: entry.room)
         Task {
-            await client.saveDraft(roomId: entry.room, threadRoot: entry.thread, text: entry.text)
+            await messenger.saveDraft(conversation: ref, threadRoot: entry.thread, text: entry.text)
             NotificationCenter.default.post(name: .xeniaDraftArrived, object: nil, userInfo: [
-                "room": entry.room, "thread": entry.thread as Any, "text": entry.text,
+                "conversation": ref.key, "thread": entry.thread as Any, "text": entry.text,
             ])
         }
     }
 
     // MARK: Events from the core
 
-    func apply(session: SessionState) {
-        switch session {
-        case .restoring:
-            if phase != .signedIn { phase = .launching }
-        case .signedOut(let reason):
-            // Removed from another device (a lost phone, say): it stays signed out, even with
-            // the account in iCloud Keychain.
-            if reason == .sessionRevoked {
+    func apply(accounts new: [AccountInfo]) {
+        let old = accounts
+        let removed = Set(old.map(\.id)).subtracting(new.map(\.id))
+        if new != old {
+            // The core learns a photo a moment after restoring; keep the saved one meanwhile.
+            accounts = new.map { account in
+                guard account.avatarUrl == nil, let saved = old.first(where: { $0.id == account.id })?.avatarUrl,
+                      account.isRestoring else { return account }
+                return account.with(avatarUrl: saved)
+            }
+        }
+        gate.update(new)
+        for account in new {
+            apply(connection: account.connection, for: account.id, signedIn: account.isSignedIn)
+            // Signed out from another device (a lost phone, say): it stays signed out here, even
+            // with the account in iCloud Keychain.
+            if account.signOutReason == .sessionRevoked {
                 AppGroup.defaults.set(true, forKey: Self.signedOutHereKey)
             }
-            push.reset()
-            phase = .signedOut(reason)
-            self.session.close()
-            snapshotTask?.cancel()
-            ListSnapshotStore.remove()
-            spotlight.removeAll()
-            isShowingSavedList = false
-            account = nil
-            draftSync?.stop()
-            isRecoveryKeyInCloud = false
-            rooms = []
-            roomsByID = [:]
-            roomsLoaded = false
-            encryption = nil
-            devices = nil
-            verification = nil
-            blockedCount = nil
-            storage = nil
-            // The next account starts with its own lists, not this one's searches and choices.
-            filters = [.chats: .all, .rooms: .all]
-            queries = [.chats: "", .rooms: ""]
-            verifyBannerDismissed = false
-            savedNeedsVerification = false
-            savedListCount = 0
-            DeviceEditor.shared.rename = nil
-            DeviceEditor.shared.signOut = nil
-            DeviceEditor.shared.signOutOthers = nil
-            rebuildLists()
-            navigation.reset()
-            media.clear()
-            linkPreviews.clear()
-            notifier.clearAll()
-        case .signedIn(let account):
-            // The core learns the photo a moment later; keep the saved one meanwhile.
-            if account.avatarUrl == nil, let saved = self.account, saved.userId == account.userId {
-                self.account = Account(userId: account.userId, displayName: account.displayName ?? saved.displayName,
-                                       avatarUrl: saved.avatarUrl, deviceId: account.deviceId, homeserver: account.homeserver)
-            } else {
-                self.account = account
-            }
-            phase = .signedIn
-            self.session.open()
+        }
+        if !removed.isEmpty { forget(accounts: removed) }
+        var lists = accountLists
+        for account in new where lists[account.id] == nil { lists[account.id] = ListBox() }
+        for id in removed { lists[id] = nil }
+        if Set(lists.keys) != Set(accountLists.keys) { accountLists = lists }
+        if !new.isEmpty {
+            phase = .ready
+        } else if hasStarted, !isSigningInFromCloud {
+            phase = .welcome
+        }
+        if new.isEmpty, !old.isEmpty { forgetEverything() }
+        // Only when accounts come or go: most reports are a connection changing.
+        if Set(new.map(\.id)) != Set(old.map(\.id)) || new.map(\.isSignedIn) != old.map(\.isSignedIn)
+            || new.map(\.categoryId) != old.map(\.categoryId) {
             refreshCloudState()
-            pushNotificationContext()
             followDraftSync()
+            mirrorOrganize()
         }
+        pushNotificationContext()
     }
 
-    func apply(account: Account) {
-        self.account = account
+    /// Accounts that went: what was theirs goes too.
+    private func forget(accounts removed: Set<AccountId>) {
+        navigation.forget(accounts: removed)
+        for id in removed {
+            encryption[id] = nil
+            devices[id] = nil
+            devicesFailed.remove(id)
+            blockedCounts[id] = nil
+            connectionNotices[id] = nil
+            noticeTasks[id]?.cancel()
+            noticeTasks[id] = nil
+            verifyBannerDismissed.remove(id)
+            savedNeedsVerification.remove(id)
+        }
+        if let verification, removed.contains(verification.accountID) { self.verification = nil }
+        notifier.clear(accounts: removed)
+        var badge = BadgeLedger.load(from: AppGroup.defaults)
+        badge.keep(only: Set(accounts.map(\.id)))
+        badge.save(to: AppGroup.defaults)
     }
 
-    func apply(connection: ConnectionState) {
-        self.connection = connection
-        noticeTask?.cancel()
-        if connection == .connecting, connectionNotice == .connected {
-            noticeTask = Task { [weak self] in
+    /// The last account went: back to the welcome screen with nothing of theirs left.
+    private func forgetEverything() {
+        push.reset()
+        gate.close()
+        snapshotTask?.cancel()
+        ListSnapshotStore.remove()
+        OrganizeMirror.remove()
+        spotlight.removeAll()
+        isShowingSavedList = false
+        draftSync?.stop()
+        directory = ConversationDirectory()
+        pending = [:]
+        settling = [:]
+        for box in conversationBoxes.values { box.summary = nil }
+        together.assign(.empty, isLoaded: false)
+        categoryLists = [:]
+        listsLoaded = false
+        storage = nil
+        query = .plain
+        DeviceEditor.shared.rename = nil
+        DeviceEditor.shared.signOut = nil
+        DeviceEditor.shared.signOutOthers = nil
+        navigation.reset()
+        media.clear()
+        linkPreviews.clear()
+        notifier.clearAll()
+    }
+
+    private func apply(connection: ConnectionState, for id: AccountId, signedIn: Bool) {
+        // A signed-out account isn't connecting; its banner says what to do instead.
+        let state: ConnectionState = signedIn ? connection : .connected
+        noticeTasks[id]?.cancel()
+        noticeTasks[id] = nil
+        let current = connectionNotices[id] ?? .connected
+        if state == .connecting, current == .connected {
+            noticeTasks[id] = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(2))
-                guard !Task.isCancelled, let self, self.connection == .connecting else { return }
-                self.connectionNotice = .connecting
+                guard !Task.isCancelled, let self, self.account(id)?.connection == .connecting else { return }
+                self.connectionNotices[id] = .connecting
             }
-        } else {
-            connectionNotice = connection
+        } else if current != state {
+            connectionNotices[id] = state
         }
     }
 
-    func apply(encryption: EncryptionStatus) {
-        let wasVerified = self.encryption?.isDeviceVerified
-        self.encryption = encryption
-        if wasVerified == false, encryption.isDeviceVerified, devices != nil {
-            refreshDevices()
+    /// What the connection says for the accounts a list shows: the worst of them, and which
+    /// account when it's only one of several.
+    func connectionNotice(for source: ListSource) -> (state: ConnectionState, account: AccountInfo?)? {
+        let shown = accounts(in: source)
+        let troubled = shown.compactMap { account in
+            connectionNotices[account.id].flatMap { $0 == .connected ? nil : (account, $0) }
+        }
+        guard let worst = troubled.max(by: { Self.severity($0.1) < Self.severity($1.1) }) else { return nil }
+        let isEveryone = troubled.count == shown.count
+        return (worst.1, isEveryone || !hasSeveralAccounts ? nil : worst.0)
+    }
+
+    private static func severity(_ state: ConnectionState) -> Int {
+        switch state {
+        case .connected: 0
+        case .connecting: 1
+        case .offline: 2
+        case .error: 3
+        }
+    }
+
+    /// The accounts a list draws from.
+    func accounts(in source: ListSource) -> [AccountInfo] {
+        switch source {
+        case .together: accounts
+        case .account(let id): accounts.filter { $0.id == id }
+        case .category(let id): accounts.filter { $0.categoryId == id }
+        }
+    }
+
+    func apply(encryption status: EncryptionStatus, account id: AccountId) {
+        let wasVerified = encryption[id]?.isDeviceVerified
+        encryption[id] = status
+        savedNeedsVerification.remove(id)
+        if wasVerified == false, status.isDeviceVerified, devices[id] != nil {
+            refreshDevices(for: id)
         }
     }
 
@@ -618,103 +959,110 @@ final class AppModel {
 
     /// Someone asked this device to verify. One at a time: a request during another waits for
     /// that one to finish (the other side can ask again).
-    func apply(verificationRequest peer: VerificationPeer) {
+    func apply(verificationRequest peer: VerificationPeer, account id: AccountId) {
         if let current = verification, !current.isFinished { return }
-        let incoming = VerificationModel(kind: .incoming(peer))
-        incoming.requesterName = rooms.first { $0.dmUserId == peer.userId }?.name
+        let incoming = VerificationModel(kind: .incoming(peer), accountID: id)
+        incoming.requesterName = directory.ordered.first { $0.accountId == id && $0.dmUserId == peer.userId }?.name
         verification = incoming
         Task { await incoming.start(model: self) }
     }
 
     /// Starts a verification and shows it.
-    func verify(_ kind: VerificationModel.Kind, fromSettings: Bool = false) {
+    func verify(_ kind: VerificationModel.Kind, account id: AccountId, fromSettings: Bool = false) {
         if let current = verification, !current.isFinished { current.cancel() }
-        let started = VerificationModel(kind: kind, fromSettings: fromSettings)
+        let started = VerificationModel(kind: kind, accountID: id, fromSettings: fromSettings)
         verification = started
         Task { await started.start(model: self) }
     }
 
-    /// Reloads the device list. Calls while one is loading ask for one more pass afterwards,
-    /// so the list always ends on the newest answer and never on a stale one.
-    func refreshDevices() {
-        guard !isRefreshingDevices else {
-            devicesNeedRefresh = true
+    /// Reloads an account's device list. Calls while one is loading ask for one more pass
+    /// afterwards, so the list always ends on the newest answer and never on a stale one.
+    func refreshDevices(for id: AccountId) {
+        guard !refreshingDevices.contains(id) else {
+            devicesNeedRefresh.insert(id)
             return
         }
-        isRefreshingDevices = true
+        guard let matrix = matrix(id) else { return }
+        refreshingDevices.insert(id)
         Task {
-            defer { isRefreshingDevices = false }
+            defer { refreshingDevices.remove(id) }
             repeat {
-                devicesNeedRefresh = false
+                devicesNeedRefresh.remove(id)
                 do {
-                    devices = try await client.sessions()
-                    devicesFailed = false
+                    devices[id] = try await matrix.sessions()
+                    devicesFailed.remove(id)
                 } catch {
-                    devicesFailed = devices == nil
+                    if devices[id] == nil { devicesFailed.insert(id) }
                 }
-            } while devicesNeedRefresh
+            } while devicesNeedRefresh.contains(id)
         }
     }
 
-    @ObservationIgnored private var isRefreshingDevices = false
-    @ObservationIgnored private var devicesNeedRefresh = false
+    @ObservationIgnored private var refreshingDevices: Set<AccountId> = []
+    @ObservationIgnored private var devicesNeedRefresh: Set<AccountId> = []
 
     func refreshNotificationPermission() async {
         notificationPermission = SettingsCopy.permission(await notifier.authorizationStatus())
     }
 
     func refreshStorage() async {
-        storage = await client.storageUsage()
+        storage = await messenger.storageUsage()
     }
 
-    func removeDevice(_ deviceID: String) {
-        devices?.removeAll { $0.deviceId == deviceID }
+    func removeDevice(_ deviceID: String, for id: AccountId) {
+        devices[id]?.removeAll { $0.deviceId == deviceID }
     }
 
+    // MARK: Lists from the core
 
-    /// At most one conversation added, removed or moved, and no preview filling in for the
-    /// first time.
-    nonisolated static func isSmallChange(from old: [RoomSummary], to new: [RoomSummary]) -> Bool {
-        let before = Dictionary(old.map { ($0.id, $0.preview) }, uniquingKeysWith: { first, _ in first })
-        let fillsIn = new.contains { room in
-            guard case .empty? = before[room.id] else { return false }
-            if case .empty = room.preview { return false }
-            return true
-        }
-        guard !fillsIn else { return false }
-        let changes = new.map(\.id).difference(from: old.map(\.id)).inferringMoves()
-        // A move is a removal and an insertion.
-        return changes.count <= 2
-    }
-
-    func apply(rooms: [RoomSummary], loaded: Bool) {
-        // The saved list stays until the live one is complete, so it never shrinks to the
-        // first few rooms and grows back.
+    func apply(lists update: ListUpdate) {
+        let state = update.state
+        // The saved lists stay until the live ones have caught up, so they never shrink to the
+        // first few conversations and grow back.
         if isShowingSavedList {
-            guard loaded || rooms.count >= savedListCount else { return }
+            guard state.isLoaded || update.directory.byRef.count >= directory.byRef.count else { return }
             isShowingSavedList = false
         }
-        let firstLoad = loaded && !roomsLoaded
-        // Read here or on another device: its notifications leave Notification Center.
-        let nowRead = rooms.filter { !$0.isUnread && roomsByID[$0.id]?.isUnread == true }.map(\.id)
-        if !nowRead.isEmpty { notifier.clear(roomIDs: Set(nowRead)) }
-        if loaded { notifier.removePlaceholdersSoon() }
-        animatesListChanges = roomsLoaded && loaded && Self.isSmallChange(from: self.rooms, to: rooms)
-        self.rooms = rooms
-        roomsByID = Dictionary(rooms.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        roomsLoaded = loaded
-        rebuildLists()
-        notifier.updateBadge(chats: unreadTotals[.chats] ?? 0, rooms: unreadTotals[.rooms] ?? 0)
-        snapshots += 1
-        // Back from the background, or woken to catch up: notifications that arrived meanwhile
-        // for conversations read on another device leave too, which `nowRead` can't see.
-        if loaded, sweepsReadNotifications {
-            sweepsReadNotifications = isCatchingUp
-            notifier.clearRead(in: rooms)
+        let firstLoad = state.isLoaded && !listsLoaded
+        animatesListChanges = listsLoaded && state.isLoaded && update.changes.changed.count <= 2
+            && update.changes.removed.count <= 1
+        directory = update.directory
+        for ref in update.changes.changed.union(update.changes.removed) {
+            if let box = conversationBoxes[ref] { box.summary = directory.byRef[ref] }
         }
-        if loaded {
+        settlePending()
+        // Read here or on another device: their notifications leave Notification Center.
+        if !update.changes.nowRead.isEmpty { notifier.clear(refs: update.changes.nowRead) }
+        if state.isLoaded { notifier.removePlaceholdersSoon() }
+        together.assign(state.together, isLoaded: state.isLoaded)
+        for list in state.accounts {
+            accountLists[list.accountId]?.assign(list.list, isLoaded: list.isLoaded)
+        }
+        var categories = categoryLists
+        for list in state.categories {
+            if let box = categories[list.categoryId] {
+                box.assign(list.list, isLoaded: state.isLoaded)
+            } else {
+                categories[list.categoryId] = ListBox(list: list.list, isLoaded: state.isLoaded)
+            }
+        }
+        let shownCategories = Set(state.categories.map(\.categoryId))
+        categories = categories.filter { shownCategories.contains($0.key) }
+        if Set(categories.keys) != Set(categoryLists.keys) { categoryLists = categories }
+        if requestedQuery == state.query { requestedQuery = nil }
+        if query != state.query, requestedQuery == nil { query = state.query }
+        if listsLoaded != state.isLoaded { listsLoaded = state.isLoaded }
+        updateBadge(state)
+        listUpdates += 1
+        // Back from the background, or woken to catch up: notifications that arrived meanwhile
+        // for conversations read on another device leave too.
+        if state.isLoaded, sweepsReadNotifications {
+            sweepsReadNotifications = isCatchingUp
+            notifier.clearRead(in: directory.ordered)
+        }
+        if state.isLoaded {
             saveSnapshotSoon()
-            spotlight.update(rooms)
+            spotlight.update(directory.ordered)
         }
         if firstLoad {
             Task {
@@ -724,23 +1072,36 @@ final class AppModel {
             #if DEBUG
             // Development and screenshots: `-XeniaOpenRoom "Coffee Chat"` opens it once loaded.
             if let name = UserDefaults.standard.string(forKey: "XeniaOpenRoom"),
-               let room = rooms.first(where: { $0.name == name || $0.id == name }) {
-                navigation.open(roomID: room.id, scope: room.isDm ? .chats : .rooms)
+               let summary = directory.ordered.first(where: { $0.name == name || $0.id == name }) {
+                navigation.open(summary.ref)
             }
             #endif
         }
     }
 
-    /// Saves the list a moment after it settles, not on every change.
+    /// The badge counts every account's unread conversations. With several accounts each
+    /// account's count is also kept apart, for the notification extension to update one of them.
+    private func updateBadge(_ state: ListState) {
+        notifier.updateBadge(Int(state.together.unread.total))
+        var ledger = BadgeLedger()
+        for list in state.accounts { ledger.set(Int(list.list.unread.total), for: list.accountId) }
+        ledger.save(to: AppGroup.defaults)
+    }
+
+    @ObservationIgnored private var snapshotTask: Task<Void, Never>?
+
+    /// Saves the lists a moment after they settle, not on every change.
     private func saveSnapshotSoon() {
         snapshotTask?.cancel()
         snapshotTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
-            guard let self, !Task.isCancelled, phase == .signedIn, roomsLoaded,
-                  let session = AppEnvironment.secretStore().load(key: AppEnvironment.sessionKey)
-            else { return }
-            let needsVerification = encryption.map(VerifyDeviceBanner.wouldShow) ?? savedNeedsVerification
-            ListSnapshotStore.save(ListSnapshot(account: account, rooms: rooms, needsVerification: needsVerification), session: session)
+            guard let self, !Task.isCancelled, phase == .ready, listsLoaded else { return }
+            let needsVerification = Set(signedInAccounts.filter { account in
+                encryption[account.id].map(VerifyDeviceBanner.wouldShow) ?? savedNeedsVerification.contains(account.id)
+            }.map(\.id))
+            let snapshot = await ListSnapshotStore.make(directory, accounts: accounts, needsVerification: needsVerification)
+            guard !Task.isCancelled else { return }
+            ListSnapshotStore.save(snapshot)
         }
     }
 
@@ -767,82 +1128,67 @@ final class AppModel {
         errorMessage = message
     }
 
-    // MARK: Lists
-
-    /// Chats and rooms in one list: it lives under `.chats`, with Chats' filter and search.
-    var isUnified: Bool { preferences.unifiedList }
-    /// The one list split under Chats and Rooms headings.
-    var isSectioned: Bool { preferences.unifiedList && preferences.sectionedList }
-
-    private func rebuildLists() {
-        var totals: [Scope: Int] = [:]
-        var summaries: [Scope: ArchiveSummary] = [:]
-        for scope in [Scope.chats, .rooms] {
-            // The list in one tab isn't worked out twice when the tabs are one list.
-            if !(isUnified && scope == .chats) {
-                setList(scope, client.filterRooms(
-                    rooms: rooms, scope: scope, filter: filters[scope] ?? .all, query: queries[scope] ?? ""
-                ))
-                setArchived(scope, client.filterRooms(rooms: rooms, scope: scope, filter: .archived, query: ""))
+    /// Runs an action on an account once it's back, saying what went wrong if it fails.
+    /// `failed` undoes what was shown before the core answered.
+    func run(
+        for account: AccountId?,
+        _ work: @escaping @MainActor () async throws -> Void,
+        failed: (@MainActor () -> Void)? = nil
+    ) {
+        Task {
+            do {
+                await gate.wait(for: account)
+                // Signed out or removed meanwhile: dropped, never run on another account.
+                if let account, !gate.isOpen(account) {
+                    failed?()
+                    return
+                }
+                try await work()
+            } catch {
+                failed?()
+                presentError(Copy.error(error))
             }
-            totals[scope] = Int(client.countUnread(rooms: rooms, scope: scope))
-            summaries[scope] = client.archiveSummary(rooms: rooms, scope: scope)
         }
-        if isUnified {
-            setList(.chats, client.filterAllRooms(rooms: rooms, filter: filters[.chats] ?? .all, query: queries[.chats] ?? ""))
-            setArchived(.chats, client.filterAllRooms(rooms: rooms, filter: .archived, query: ""))
-            totals[.chats] = Int(client.countUnread(rooms: rooms, scope: nil))
-            totals[.rooms] = 0
-            summaries[.chats] = client.archiveSummary(rooms: rooms, scope: nil)
-        }
-        // The tab badges read these: setting the same counts would draw the tabs again on every sync.
-        if totals != unreadTotals { unreadTotals = totals }
-        if summaries != archiveSummaries { archiveSummaries = summaries }
-    }
-
-    /// A list that hasn't changed (a message in a room it filters out) isn't drawn again.
-    private func setList(_ scope: Scope, _ list: [RoomSummary]) {
-        if lists[scope] != list { lists[scope] = list }
-    }
-
-    private func setArchived(_ scope: Scope, _ list: [RoomSummary]) {
-        if archivedLists[scope] != list { archivedLists[scope] = list }
     }
 
     // MARK: Settings that reach the core
 
     private func applyPreferences() {
-        client.setSendReadReceipts(enabled: preferences.sendReadReceipts)
-        client.setShowMembershipChanges(show: preferences.showMembershipChanges)
-        if lastUnified != preferences.unifiedList {
-            lastUnified = preferences.unifiedList
-            navigation.isUnified = preferences.unifiedList
-            rebuildLists()
-        }
+        messenger.setSendReadReceipts(enabled: preferences.sendReadReceipts)
+        messenger.setShowMembershipChanges(show: preferences.showMembershipChanges)
         pushNotificationContext()
         followDraftSync()
     }
 
     func pushNotificationContext() {
-        client.setNotificationContext(context: NotificationContext(
+        messenger.setNotificationContext(context: NotificationContext(
             isActive: isActive,
-            openRoomId: navigation.openRoomID,
+            openConversation: navigation.openConversation,
             roomsNotifyForAll: preferences.roomsNotifyForAll
         ))
     }
 }
 
-/// One conversation's summary, so a view can follow it without following every conversation.
-@Observable
-final class RoomBox {
-    var summary: RoomSummary?
-
-    init(summary: RoomSummary?) {
-        self.summary = summary
+extension AccountInfo {
+    /// A copy with some of what the person chooses changed, shown before the core confirms it.
+    func with(
+        name: String? = nil, color: UInt32? = nil, symbol: String? = nil, categoryId: String?? = nil, avatarUrl: String?? = nil
+    ) -> AccountInfo {
+        let newName = name ?? self.name
+        let trimmed = newName.trimmingCharacters(in: .whitespaces)
+        let newTitle = name == nil ? title : trimmed.isEmpty ? (displayName ?? address ?? title) : trimmed
+        return AccountInfo(
+            id: id, network: network, name: newName,
+            title: newTitle,
+            color: color ?? self.color, symbol: symbol ?? self.symbol, categoryId: categoryId ?? self.categoryId,
+            address: address, server: server, displayName: displayName, avatarUrl: avatarUrl ?? self.avatarUrl,
+            deviceId: deviceId, state: state, connection: connection, capabilities: capabilities
+        )
     }
 }
 
 extension Notification.Name {
-    /// A draft came from another device: `room`, `thread` (optional) and `text`.
+    /// A draft came from another device: `conversation` (a `ConversationRef.key`), `thread`
+    /// (optional) and `text`.
     static let xeniaDraftArrived = Notification.Name("xenia.draftArrived")
 }

@@ -18,6 +18,8 @@ final class VerificationModel: Identifiable {
 
     let id = UUID()
     let kind: Kind
+    /// The Matrix account verifying.
+    let accountID: AccountId
     /// Where the sheet shows: the Settings window, or the main window (Mac).
     let fromSettings: Bool
 
@@ -34,8 +36,9 @@ final class VerificationModel: Identifiable {
     @ObservationIgnored private var cancelRequested = false
     @ObservationIgnored private weak var model: AppModel?
 
-    init(kind: Kind, fromSettings: Bool = false) {
+    init(kind: Kind, accountID: AccountId, fromSettings: Bool = false) {
         self.kind = kind
+        self.accountID = accountID
         self.fromSettings = fromSettings
         if case .incoming(let peer) = kind {
             self.peer = peer
@@ -72,15 +75,16 @@ final class VerificationModel: Identifiable {
         let events = VerificationEvents()
         events.verification = self
         do {
+            guard let matrix = model.matrix(accountID) else { throw XeniaError.UnknownAccount }
             let started: Verification = switch kind {
             case .thisDevice:
-                try await model.client.verifyThisDevice(listener: events)
+                try await matrix.verifyThisDevice(listener: events)
             case .session(let deviceID, _):
-                try await model.client.verifySession(deviceId: deviceID, listener: events)
+                try await matrix.verifySession(deviceId: deviceID, listener: events)
             case .person(let userID, _):
-                try await model.client.verifyPerson(userId: userID, listener: events)
+                try await matrix.verifyPerson(userId: userID, listener: events)
             case .incoming(let peer):
-                try await model.client.incomingVerification(userId: peer.userId, flowId: peer.flowId, listener: events)
+                try await matrix.incomingVerification(userId: peer.userId, flowId: peer.flowId, listener: events)
             }
             verification = started
             if cancelRequested {
@@ -100,7 +104,7 @@ final class VerificationModel: Identifiable {
         guard !isFinished else { return }
         state = new
         // Either side's badge in the device list changes.
-        if case .done = new { model?.refreshDevices() }
+        if case .done = new { model?.refreshDevices(for: accountID) }
     }
 
     func accept() { act { try await $0.accept() } }

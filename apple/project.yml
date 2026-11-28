@@ -167,6 +167,7 @@ targets:
           - "Info.plist"
       - Shared/App/NotificationContent.swift
       - Shared/App/NotificationExtras.swift
+      - Shared/App/ConversationKey.swift
       - Shared/App/AppEnvironment.swift
       - Shared/Copy/Copy.swift
       - Shared/Copy/Inflect.swift
@@ -213,6 +214,7 @@ targets:
           - "*.entitlements"
           - "Info.plist"
       - Shared/App/NotificationContent.swift
+      - Shared/App/ConversationKey.swift
       - Shared/App/AppEnvironment.swift
       - Shared/Copy/Copy.swift
       - Shared/Copy/Inflect.swift
@@ -256,6 +258,7 @@ targets:
           - "*.entitlements"
           - "Info.plist"
       - Shared/App/AppEnvironment.swift
+      - Shared/App/ConversationKey.swift
       - Shared/Copy/Copy.swift
       - Shared/Copy/Inflect.swift
       - Shared/Copy/ShareCopy.swift

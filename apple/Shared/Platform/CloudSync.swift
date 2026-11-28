@@ -91,10 +91,10 @@ final class CloudPreferences {
     }
 }
 
-// MARK: - Account
+// MARK: - Accounts
 
-/// The account, kept in iCloud Keychain so Xenia signs in by itself on your other Apple devices:
-/// the server, your Matrix ID, your password and, once you have one, your recovery key.
+/// A Matrix account kept in iCloud Keychain so Xenia signs in by itself on your other Apple
+/// devices: the server, the Matrix ID, the password and, once there is one, the recovery key.
 ///
 /// iCloud Keychain is end-to-end encrypted: Apple can't read it. Each device still signs in as its
 /// own session with its own encryption keys (sharing one session between devices would break
@@ -106,18 +106,23 @@ nonisolated struct CloudAccount: Codable, Equatable, Sendable {
     var recoveryKey: String?
 }
 
-/// Reads and writes the `CloudAccount`. Every call is safe without iCloud: it just finds nothing.
+/// Reads and writes the `CloudAccount`s, one Keychain item each. The first account keeps the
+/// item it had before Xenia had several, so devices on older versions still sign in with it.
+/// Every call is safe without iCloud: it just finds nothing.
 nonisolated struct CloudAccountStore {
     private let service = "dev.xenia.account"
-    private let account = "matrix"
+    /// The item of the account from before there were several.
+    static let firstSlot = "matrix"
 
-    private var query: [String: Any] {
+    static func slot(for userID: String) -> String { "matrix:" + userID }
+
+    private func query(slot: String?) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: kCFBooleanTrue as Any,
         ]
+        if let slot { query[kSecAttrAccount as String] = slot }
         if let group = AppGroup.sharedKeychainGroup {
             query[kSecAttrAccessGroup as String] = group
         }
@@ -127,8 +132,39 @@ nonisolated struct CloudAccountStore {
         return query
     }
 
-    func load() -> CloudAccount? {
-        var query = query
+    /// Every account kept, the first one first.
+    func loadAll() -> [CloudAccount] {
+        var query = query(slot: nil)
+        query[kSecReturnAttributes as String] = true
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let items = result as? [[String: Any]] else { return [] }
+        let decoded: [(slot: String, account: CloudAccount)] = items.compactMap { item in
+            guard let data = item[kSecValueData as String] as? Data,
+                  let account = try? JSONDecoder().decode(CloudAccount.self, from: data) else { return nil }
+            return (item[kSecAttrAccount as String] as? String ?? "", account)
+        }
+        let first = decoded.filter { $0.slot == Self.firstSlot }.map(\.account)
+        var seen = Set(first.map(\.userID))
+        let rest = decoded.filter { $0.slot != Self.firstSlot }.map(\.account).filter { seen.insert($0.userID).inserted }
+        return first + rest
+    }
+
+    func load(userID: String) -> CloudAccount? {
+        loadAll().first { $0.userID == userID }
+    }
+
+    /// The item an account lives in: the first slot when it's that account's or still free.
+    private func slot(for userID: String) -> String {
+        let first = load(slot: Self.firstSlot)
+        if first == nil || first?.userID == userID { return Self.firstSlot }
+        return Self.slot(for: userID)
+    }
+
+    private func load(slot: String) -> CloudAccount? {
+        var query = query(slot: slot)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: AnyObject?
@@ -139,6 +175,7 @@ nonisolated struct CloudAccountStore {
     @discardableResult
     func save(_ value: CloudAccount) -> Bool {
         guard let data = try? JSONEncoder().encode(value) else { return false }
+        let query = query(slot: slot(for: value.userID))
         // Synced items can't be "this device only"; after first unlock is the strictest that syncs.
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -152,14 +189,18 @@ nonisolated struct CloudAccountStore {
         return status == errSecSuccess
     }
 
-    /// Updates the saved account in place (a new recovery key, a new password).
-    func update(_ change: (inout CloudAccount) -> Void) {
-        guard var current = load() else { return }
+    /// Updates a saved account in place (a new recovery key, a new password).
+    func update(userID: String, _ change: (inout CloudAccount) -> Void) {
+        guard var current = load(userID: userID) else { return }
         change(&current)
         save(current)
     }
 
-    func delete() {
-        SecItemDelete(query as CFDictionary)
+    func delete(userID: String) {
+        SecItemDelete(query(slot: slot(for: userID)) as CFDictionary)
+    }
+
+    func deleteAll() {
+        SecItemDelete(query(slot: nil) as CFDictionary)
     }
 }

@@ -87,7 +87,7 @@ nonisolated enum NotificationExtras {
             // system keeps (for suggestions) needn't hold the message.
             content: nil,
             speakableGroupName: message.isDirect ? nil : INSpeakableString(spokenPhrase: message.roomName),
-            conversationIdentifier: message.roomId,
+            conversationIdentifier: ConversationRef(accountId: message.accountId, id: message.roomId).key,
             serviceName: nil,
             sender: sender,
             attachments: nil
@@ -100,7 +100,7 @@ nonisolated enum NotificationExtras {
         let interaction = INInteraction(intent: intent, response: nil)
         interaction.direction = .incoming
         // So leaving the conversation takes it out of suggestions (`MessageDonation.forget`).
-        interaction.groupIdentifier = message.roomId
+        interaction.groupIdentifier = ConversationRef(accountId: message.accountId, id: message.roomId).key
         do {
             try await interaction.donate()
             return try content.updating(from: intent)

@@ -14,7 +14,7 @@ struct ConversationEntity: AppEntity, IndexedEntity {
     let id: String
     let name: String
     let isDirect: Bool
-    /// For a DM, the other person's Matrix ID.
+    /// For a DM, the other person's address.
     let userID: String?
     let alias: String?
     let lastActivity: Date?
@@ -22,17 +22,17 @@ struct ConversationEntity: AppEntity, IndexedEntity {
     let face: Data?
 
     @MainActor
-    init(_ room: RoomSummary, face: Data? = nil) {
-        id = room.id
+    init(_ room: ConversationSummary, face: Data? = nil) {
+        id = room.ref.key
         name = room.name
         isDirect = room.isDirect
         userID = room.dmUserId
         alias = room.alias
         lastActivity = room.timestampMs > 0 ? Date(timeIntervalSince1970: TimeInterval(room.timestampMs) / 1000) : nil
-        self.face = face ?? ConversationIndex.faces[room.id]
+        self.face = face ?? ConversationIndex.faces[room.ref.key]
     }
 
-    /// Who or where: the Matrix ID tells two people with the same name apart.
+    /// Who or where: the address tells two people with the same name apart.
     private var subtitle: String {
         if let userID { return userID }
         if let alias { return alias }
@@ -63,7 +63,7 @@ struct ConversationEntity: AppEntity, IndexedEntity {
     /// The handle on its own as well, so "@maya" or "design" finds the conversation too.
     private var keywords: [String] {
         [userID, alias].compactMap(\.self).flatMap { address in
-            [address, String(address.dropFirst().prefix { $0 != ":" })]
+            [address, address.hasPrefix("@") || address.hasPrefix("#") ? String(address.dropFirst().prefix { $0 != ":" }) : String(address.prefix { $0 != "@" })]
         }
     }
 }
@@ -73,26 +73,26 @@ struct ConversationQuery: EntityStringQuery {
 
     @MainActor
     func entities(for identifiers: [ConversationEntity.ID]) async throws -> [ConversationEntity] {
-        identifiers.compactMap { model.roomsByID[$0] }.map { ConversationEntity($0) }
+        identifiers.compactMap(ConversationRef.init(key:)).compactMap { model.conversation($0) }.map { ConversationEntity($0) }
     }
 
     @MainActor
     func entities(matching string: String) async throws -> [ConversationEntity] {
         // Xenia's lock keeps who you talk to out of Shortcuts too.
         guard !model.isLockedForIntents else { return [] }
-        return model.rooms.filter { room in
+        return model.allConversations.filter { room in
             !room.isInvite && [room.name, room.dmUserId, room.alias].contains { $0?.localizedStandardContains(string) == true }
         }.map { ConversationEntity($0) }
     }
 
-    /// Favorites first, then the most recent.
+    /// Pins first, as the list arranges them, then the most recent.
     @MainActor
     func suggestedEntities() async throws -> [ConversationEntity] {
         guard !model.isLockedForIntents else { return [] }
-        let rooms = model.rooms.filter { !$0.isInvite && !$0.isArchived }
-        let favorites = PinOrder.sorted(rooms.filter(\.isFavourite))
-        let recent = rooms.filter { !$0.isFavourite }.prefix(12)
-        return (favorites + recent).map { ConversationEntity($0) }
+        let pins = model.together.list.pins.filter { !$0.isInvite }
+        let pinned = Set(pins.map(\.ref))
+        let recent = model.allConversations.filter { !$0.isInvite && !$0.isArchived && !pinned.contains($0.ref) }.prefix(12)
+        return (pins + recent).map { ConversationEntity($0) }
     }
 }
 
@@ -112,14 +112,15 @@ struct OpenConversationIntent: OpenIntent {
     @MainActor
     func perform() async throws -> some IntentResult {
         // Opened from Spotlight or Siri with Xenia closed: the list may still be on its way.
-        if model.roomsByID[target.id] == nil {
+        let ref = ConversationRef(key: target.id)
+        if ref.flatMap({ model.conversation($0) }) == nil {
             try await model.readyForIntent()
             await model.waitForRooms()
         }
-        guard let room = model.roomsByID[target.id], !room.isInvite else {
+        guard let room = ref.flatMap({ model.conversation($0) }), !room.isInvite else {
             throw IntentError(message: String(localized: "You’re no longer in that conversation."))
         }
-        model.navigation.open(roomID: room.id, scope: room.scope)
+        model.navigation.open(room.ref)
         #if os(macOS)
         // Xenia keeps running with its windows closed.
         model.showMainWindow()
@@ -156,7 +157,9 @@ struct SendMessageIntent: AppIntent {
         try model.checkNotLockedForIntent()
         try await model.readyForIntent()
         do {
-            try await model.client.sendMessage(roomId: conversation.id, message: composeMessage(text: text, mentions: []))
+            guard let ref = ConversationRef(key: conversation.id) else { throw XeniaError.NotFound }
+            await model.gate.wait(for: ref.accountId)
+            try await model.messenger.sendMessage(conversation: ref, message: composeMessage(text: text, mentions: []))
         } catch {
             throw IntentError(message: Copy.error(error))
         }
@@ -177,11 +180,7 @@ struct MarkAllReadIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         try model.checkNotLockedForIntent()
         try await model.readyForIntent()
-        do {
-            try await model.client.markAllRead(scope: nil)
-        } catch {
-            throw IntentError(message: Copy.error(error))
-        }
+        await model.messenger.markAllRead(accounts: model.signedInAccounts.map(\.id), kind: nil)
         model.notifier.clearAll()
         return .result(dialog: "Everything is marked as read.")
     }
@@ -225,7 +224,7 @@ struct UnreadConversationsIntent: AppIntent {
         try model.checkNotLockedForIntent()
         try await model.readyForIntent()
         await model.waitForRooms()
-        let unread = model.rooms.filter { $0.isUnread && !$0.isInvite }
+        let unread = model.allConversations.filter { $0.isUnread && !$0.isInvite && !$0.isArchived }
         let mentioned = unread.filter { $0.unreadKind == .mention }
         let summary = IntentCopy.unread(conversations: unread.map(\.name), mentionedIn: mentioned.map(\.name))
         return .result(value: unread.map { ConversationEntity($0) }, dialog: "\(summary)")
@@ -237,7 +236,7 @@ extension AppModel {
     /// finds a conversation that's only missing because it hasn't loaded yet.
     func waitForRooms() async {
         let deadline = ContinuousClock.now + .seconds(10)
-        while !roomsLoaded, phase == .signedIn, ContinuousClock.now < deadline {
+        while !listsLoaded, phase != .welcome, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(100))
         }
     }
@@ -260,24 +259,24 @@ extension AppModel {
     }
 
     /// Back in session for an action run from Shortcuts or Siri, which may have launched Xenia;
-    /// signed out, the action says so instead of waiting for a session that won't come.
+    /// with no account, the action says so instead of waiting for one that won't come.
     func readyForIntent() async throws {
         await start()
         #if os(iOS)
         syncWhileAway()
         #endif
-        guard phase == .signedIn else {
+        guard phase == .ready else {
             throw IntentError(message: String(localized: "Sign in to Xenia first."))
         }
         // A saved session that fails to come back mustn't leave Shortcuts waiting forever.
         let opened = await withTaskGroup(of: Bool.self) { group in
-            group.addTask { await self.session.wait(); return true }
+            group.addTask { await self.gate.wait(); return true }
             group.addTask { try? await Task.sleep(for: .seconds(20)); return false }
             let first = await group.next() ?? false
             group.cancelAll()
             return first
         }
-        guard opened, phase == .signedIn else {
+        guard opened, phase == .ready else {
             throw IntentError(message: String(localized: "Xenia couldn’t connect. Open Xenia and try again."))
         }
     }
@@ -338,7 +337,7 @@ final class ConversationIndex {
     private static let faceLimit = 60
 
     /// What Spotlight holds for a conversation: it's indexed again only when this changes.
-    private struct Entry: Equatable {
+    private nonisolated struct Entry: Equatable, Sendable {
         let name: String
         let isDirect: Bool
         let userID: String?
@@ -347,7 +346,7 @@ final class ConversationIndex {
         /// To the hour: ranking needs no finer, and a busy chat isn't indexed on every message.
         let activeHour: Int64
 
-        init(_ room: RoomSummary) {
+        init(_ room: ConversationSummary) {
             name = room.name
             isDirect = room.isDirect
             userID = room.dmUserId
@@ -361,40 +360,53 @@ final class ConversationIndex {
     private var indexed: [String: Entry] = [:]
     /// Indexed without the photo they have, which wasn't on this device yet.
     private var faceless: Set<String> = []
-    /// Bumped on sign-out, so an update already running doesn't index the old account after it.
+    /// Bumped when the last account goes, so an update already running doesn't index after it.
     private var generation = 0
 
-    func update(_ rooms: [RoomSummary]) {
-        let live = rooms.filter { !$0.isInvite }
-        let current = Dictionary(live.map { ($0.id, Entry($0)) }, uniquingKeysWith: { first, _ in first })
-        guard current != indexed else { return }
+    /// Each conversation's entry by its key, worked out off the main thread.
+    @concurrent
+    private static func entries(_ live: [ConversationSummary]) async -> [String: Entry] {
+        Dictionary(live.map { (ConversationRef(accountId: $0.accountId, id: $0.id).key, Entry($0)) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    @concurrent
+    private static func live(_ rooms: [ConversationSummary]) async -> [ConversationSummary] {
+        rooms.filter { !$0.isInvite }
+    }
+
+    func update(_ rooms: [ConversationSummary]) {
         task?.cancel()
         let started = generation
         task = Task {
             // The list settles in bursts at launch: index once it's quiet.
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled, started == generation else { return }
+            let live = await Self.live(rooms)
+            let current = await Self.entries(live)
+            guard !Task.isCancelled, started == generation, current != indexed else { return }
             let wantsFace = Self.wantsFace(live)
             // A conversation indexed without its face gets it on the next pass that finds it.
             let changed = live.filter { room in
-                current[room.id] != indexed[room.id] || (faceless.contains(room.id) && wantsFace.contains(room.id))
+                let key = room.ref.key
+                return current[key] != indexed[key] || (faceless.contains(key) && wantsFace.contains(key))
             }
             let gone = indexed.keys.filter { current[$0] == nil }
-            let found = await Self.faces(for: changed.filter { wantsFace.contains($0.id) })
+            let found = await Self.faces(for: changed.filter { wantsFace.contains($0.ref.key) })
             guard !Task.isCancelled, started == generation else { return }
             for room in changed {
-                if let face = found[room.id] {
-                    Self.faces[room.id] = face
-                } else if indexed[room.id]?.avatarURL != room.avatarUrl {
-                    Self.faces[room.id] = nil
+                let key = room.ref.key
+                if let face = found[key] {
+                    Self.faces[key] = face
+                } else if indexed[key]?.avatarURL != room.avatarUrl {
+                    Self.faces[key] = nil
                 }
-                if room.avatarUrl != nil, Self.faces[room.id] == nil {
-                    faceless.insert(room.id)
+                if room.avatarUrl != nil, Self.faces[key] == nil {
+                    faceless.insert(key)
                 } else {
-                    faceless.remove(room.id)
+                    faceless.remove(key)
                 }
             }
-            let renamed = !gone.isEmpty || changed.contains { indexed[$0.id]?.name != $0.name }
+            let renamed = !gone.isEmpty || changed.contains { indexed[$0.ref.key]?.name != $0.name }
             let index = CSSearchableIndex.default()
             try? await index.indexAppEntities(changed.map { ConversationEntity($0) })
             guard started == generation else {
@@ -437,13 +449,13 @@ final class ConversationIndex {
         }
     }
 
-    private static func wantsFace(_ rooms: [RoomSummary]) -> Set<String> {
-        Set(rooms.filter(\.isFavourite).map(\.id) + rooms.prefix(faceLimit).map(\.id))
+    private static func wantsFace(_ rooms: [ConversationSummary]) -> Set<String> {
+        Set(rooms.filter(\.isPinned).map(\.ref.key) + rooms.prefix(faceLimit).map(\.ref.key))
     }
 
     /// Faces already on this device, as the list draws them. Nothing is downloaded here: a
     /// face that isn't on the device yet goes in once the list has shown it.
-    private static func faces(for rooms: [RoomSummary]) async -> [String: Data] {
+    private static func faces(for rooms: [ConversationSummary]) async -> [String: Data] {
         let wanted = rooms.compactMap { room in
             room.avatarUrl.map { (room, MediaLoader.avatarKey($0, points: Theme.Metrics.rowAvatar)) }
         }
@@ -453,7 +465,7 @@ final class ConversationIndex {
         var faces: [String: Data] = [:]
         for (room, key) in wanted {
             guard let image = media.cached(key).flatMap(cgImage) else { continue }
-            faces[room.id] = await shape(image, isRoom: room.isRoom)
+            faces[room.ref.key] = await shape(image, isRoom: room.isRoom)
         }
         return faces
     }
