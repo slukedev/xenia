@@ -384,13 +384,13 @@ impl PushDecoder {
         .await
     }
 
-    /// A photo scaled to fit (encrypted ones come whole).
+    /// A photo scaled to fit (encrypted Matrix ones come whole; XMPP ones are scaled here).
     pub async fn load_thumbnail(self: Arc<Self>, source: String, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
         let this = Arc::clone(&self);
         run(async move {
             match &this.backend {
                 Backend::Matrix(m) => crate::media::thumbnail_bytes(&m.client, source, width_px, height_px).await,
-                Backend::Xmpp(x) => x.load(&source).await,
+                Backend::Xmpp(x) => x.thumbnail(&source, width_px, height_px).await,
             }
         })
         .await
@@ -481,14 +481,17 @@ impl PushDecoder {
 
     /// Sends a reply typed into a notification. Replying isn't reading: no receipt goes out, and
     /// the conversation stays unread (my own message would otherwise count as reading it).
+    ///
+    /// For an XMPP account the app is running (or one the server can't be reached for from
+    /// here), the reply goes to the outbox and the app sends it; this returns once it's there.
+    /// Post the Darwin notification `dev.xenia.outbox` afterwards so a running app sends it at
+    /// once (see `Messenger::send_handed_off`).
     pub async fn send_reply(self: Arc<Self>, room_id: String, text: String) -> Result<()> {
         let this = Arc::clone(&self);
         run(async move {
             let m = match &this.backend {
                 Backend::Matrix(m) => m,
-                Backend::Xmpp(x) => {
-                    return x.send(&room_id, &[crate::share::Step::Text(text)], &|_| {}).await;
-                }
+                Backend::Xmpp(x) => return x.reply(&room_id, text).await,
             };
             let room_id = RoomId::parse(&room_id)?;
             let room = m.client.get_room(&room_id).ok_or(XeniaError::NotFound)?;

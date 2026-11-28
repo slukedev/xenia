@@ -6,11 +6,21 @@
 //! the app instead: copied into an outbox beside the stores, which the app sends through its send
 //! queue the next time it starts or comes back. A share that fails partway can be tried again, or
 //! handed over, without sending what already went a second time.
+//!
+//! XMPP accounts hand over too, when the app is running the account's session (see
+//! `networks::xmpp::session`): shares, and replies typed into a notification. The app sends
+//! them when the account next connects, when the extension tells it (`Messenger::send_handed_off`)
+//! or, at the latest, when it next looks at the outbox while connected. Encryption is decided
+//! when the app sends, as for anything typed in the app, so an encrypted conversation stays
+//! encrypted. The outbox is in the protected data folder, readable by this user only (0700
+//! folders, 0600 files).
 
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+use async_trait::async_trait;
 
 use eyeball::SharedObservable;
 use matrix_sdk::{
@@ -450,7 +460,9 @@ impl PendingShare {
     }
 
     /// Sends what hasn't been sent yet, and returns once the server has all of it. A share too
-    /// large for the extension is handed to the app instead.
+    /// large for the extension is handed to the app instead, and so is one to an XMPP account
+    /// the app is running (`HandedOff`): post the Darwin notification `dev.xenia.outbox` then,
+    /// so a running app sends it at once (see `Messenger::send_handed_off`).
     pub async fn send(self: Arc<Self>) -> Result<ShareOutcome> {
         let this = Arc::clone(&self);
         run(async move {
@@ -471,8 +483,16 @@ impl PendingShare {
                         state.next = start + sent;
                         state.done = this.steps[..state.next].iter().map(weight).sum();
                     };
-                    account.send(id, &this.steps[start..], &progress).await?;
-                    return Ok(ShareOutcome::Sent);
+                    return match account.send(id, &this.steps[start..], &progress).await? {
+                        crate::networks::xmpp::extension::Delivery::Sent => Ok(ShareOutcome::Sent),
+                        // The app is running the account: it sends the rest.
+                        crate::networks::xmpp::extension::Delivery::AppHasSession => {
+                            this.write_to_outbox().await?;
+                            Ok(ShareOutcome::HandedOff)
+                        }
+                        // Tried again from the sheet, or handed to the app with `hand_off`.
+                        crate::networks::xmpp::extension::Delivery::Unreachable => Err(XeniaError::ServerUnreachable),
+                    };
                 }
             };
             let room = client.get_room(room_id).ok_or(XeniaError::NotFound)?;
@@ -515,12 +535,12 @@ impl PendingShare {
             }
             self.steps[state.next.min(self.steps.len())..].to_vec()
         };
-        let Destination::Matrix { me, room_id, .. } = &self.destination else {
-            // XMPP shares always send from the extension.
-            return Err(XeniaError::Unsupported);
-        };
         if !remaining.is_empty() {
-            write_entry(&self.outbox, &self.account_id, me, room_id.as_str(), &remaining).await?;
+            let (me, conversation) = match &self.destination {
+                Destination::Matrix { me, room_id, .. } => (me.clone(), room_id.to_string()),
+                Destination::Xmpp { account, id } => (account.me().to_string(), id.clone()),
+            };
+            write_entry(&self.outbox, &self.account_id, &me, &conversation, &remaining).await?;
         }
         self.state.locked().handed_off = true;
         Ok(())
@@ -624,9 +644,22 @@ impl StoredStep {
     }
 }
 
+/// Readable by this user only: what's in the outbox may be meant for an encrypted conversation.
+#[cfg(unix)]
+async fn private(path: &Path, folder: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if folder { 0o700 } else { 0o600 };
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await
+}
+
+#[cfg(not(unix))]
+async fn private(_path: &Path, _folder: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Copies the steps' files into a new outbox entry and writes its manifest, then makes it visible
 /// to the app in one rename.
-async fn write_entry(
+pub(crate) async fn write_entry(
     outbox: &Path,
     account_id: &AccountId,
     user_id: &str,
@@ -637,6 +670,8 @@ async fn write_entry(
     let partial = outbox.join(format!("{PARTIAL_PREFIX}{name}"));
     tokio::fs::create_dir_all(&partial).await?;
     let result = async {
+        private(outbox, true).await?;
+        private(&partial, true).await?;
         let mut stored = Vec::new();
         for (index, step) in steps.iter().enumerate() {
             stored.push(match step {
@@ -644,11 +679,18 @@ async fn write_entry(
                 Step::File(file) => {
                     let copied = format!("{index}-file");
                     tokio::fs::copy(&file.path, partial.join(&copied)).await?;
+                    private(&partial.join(&copied), false).await?;
                     let thumbnail = match &file.thumbnail_path {
                         Some(path) => {
                             let name = format!("{index}-thumbnail");
                             // A poster frame that can't be copied is left out, as when sending.
-                            tokio::fs::copy(path, partial.join(&name)).await.ok().map(|_| name)
+                            match tokio::fs::copy(path, partial.join(&name)).await {
+                                Ok(_) => {
+                                    private(&partial.join(&name), false).await?;
+                                    Some(name)
+                                }
+                                Err(_) => None,
+                            }
                         }
                         None => None,
                     };
@@ -676,6 +718,7 @@ async fn write_entry(
         };
         let json = serde_json::to_vec(&manifest).map_err(XeniaError::generic)?;
         tokio::fs::write(partial.join(MANIFEST), json).await?;
+        private(&partial.join(MANIFEST), false).await?;
         tokio::fs::rename(&partial, outbox.join(&name)).await?;
         Ok(())
     }
@@ -758,23 +801,58 @@ pub(crate) async fn discard_handed_off(data_dir: &str, account: &AccountId, me: 
 /// Accounts draining the outbox now, so each drains it once at a time.
 static DRAINING: std::sync::Mutex<Vec<AccountId>> = std::sync::Mutex::new(Vec::new());
 
-/// Queues everything the share extension handed over for one account, in order, through the
-/// send queue (so each appears in its conversation at once and retries like any message), and
-/// removes each entry once queued. Run by the app when an account starts and when it comes
+/// Where one account's handed-over entries go out.
+#[async_trait]
+pub(crate) trait Outgoing: Send + Sync {
+    /// The conversation is still there to send to; an entry for one that's gone is dropped.
+    async fn has_conversation(&self, id: &str) -> bool;
+    /// Queues one step in the account's own send queue, from which it retries like any message.
+    async fn queue(&self, id: &str, step: &Step) -> Result<()>;
+}
+
+struct MatrixOutgoing<'a>(&'a Client);
+
+#[async_trait]
+impl Outgoing for MatrixOutgoing<'_> {
+    async fn has_conversation(&self, id: &str) -> bool {
+        RoomId::parse(id).ok().and_then(|id| self.0.get_room(&id)).is_some_and(|r| r.state() == RoomState::Joined)
+    }
+
+    async fn queue(&self, id: &str, step: &Step) -> Result<()> {
+        let room = self.0.get_room(&RoomId::parse(id)?).ok_or(XeniaError::NotFound)?;
+        queue_step(&room, step).await
+    }
+}
+
+/// Queues everything the share extension handed over for one Matrix account, in order, through
+/// the send queue (so each appears in its conversation at once and retries like any message),
+/// and removes each entry once queued. Run by the app when an account starts and when it comes
 /// back. Other accounts' entries are left for them.
 pub(crate) async fn send_handed_off(client: Client, data_dir: String, account: AccountId, me: String) {
+    drain_handed_off(&MatrixOutgoing(&client), &data_dir, &account, &me).await;
+}
+
+/// Queues one account's handed-over entries through `out`, oldest first, once at a time.
+/// Returns whether some of the account's entries are still waiting (they couldn't be sent).
+pub(crate) async fn drain_handed_off(out: &dyn Outgoing, data_dir: &str, account: &AccountId, me: &str) -> bool {
     {
         let mut draining = DRAINING.locked();
-        if draining.contains(&account) {
-            return;
+        if draining.contains(account) {
+            return false;
         }
         draining.push(account.clone());
     }
-    drain(&client, &data_dir, &account, &me).await;
-    DRAINING.locked().retain(|a| *a != account);
+    let left = drain(out, data_dir, account, me).await;
+    DRAINING.locked().retain(|a| a != account);
+    left
 }
 
-async fn drain(client: &Client, data_dir: &str, account: &AccountId, me: &str) {
+/// When the outbox last changed (an entry arrived or went), for noticing new entries cheaply.
+pub(crate) async fn outbox_changed_at(data_dir: &str) -> Option<std::time::SystemTime> {
+    tokio::fs::metadata(outbox_dir(data_dir)).await.ok()?.modified().ok()
+}
+
+async fn drain(out: &dyn Outgoing, data_dir: &str, account: &AccountId, me: &str) -> bool {
     let outbox = outbox_dir(data_dir);
     for folder in ready_entries(&outbox).await {
         let manifest_path = folder.join(MANIFEST);
@@ -788,16 +866,15 @@ async fn drain(client: &Client, data_dir: &str, account: &AccountId, me: &str) {
             EntryFate::Send => {}
         }
         let Some(mut manifest) = manifest else { continue };
-        let room = RoomId::parse(&manifest.room_id).ok().and_then(|id| client.get_room(&id));
-        let Some(room) = room.filter(|r| r.state() == RoomState::Joined) else {
+        if !out.has_conversation(&manifest.room_id).await {
             info!("Dropped a shared item for a conversation that's gone");
             let _ = tokio::fs::remove_dir_all(&folder).await;
             continue;
-        };
+        }
         let mut stopped = false;
         while !manifest.steps.is_empty() {
             let step = manifest.steps[0].clone().into_step(&folder);
-            if let Err(error) = queue_step(&room, &step).await {
+            if let Err(error) = out.queue(&manifest.room_id, &step).await {
                 warn!("Couldn't queue a shared item, trying again later: {error}");
                 stopped = true;
                 break;
@@ -809,10 +886,11 @@ async fn drain(client: &Client, data_dir: &str, account: &AccountId, me: &str) {
             }
         }
         if stopped {
-            break;
+            return true;
         }
         let _ = tokio::fs::remove_dir_all(&folder).await;
     }
+    false
 }
 
 async fn queue_step(room: &Room, step: &Step) -> Result<()> {
@@ -995,5 +1073,84 @@ mod tests {
         assert_eq!(copied.caption, photo.caption);
         // The poster frame couldn't be copied, so it's left out rather than failing the share.
         assert_eq!(copied.thumbnail_path, None);
+    }
+
+    /// Records what it was asked to send; fails on a step whose text is "fail".
+    #[derive(Default)]
+    struct Recorder {
+        sent: Mutex<Vec<(String, String)>>,
+        gone: Vec<String>,
+    }
+
+    #[async_trait]
+    impl Outgoing for Recorder {
+        async fn has_conversation(&self, id: &str) -> bool {
+            !self.gone.iter().any(|g| g == id)
+        }
+
+        async fn queue(&self, id: &str, step: &Step) -> Result<()> {
+            let Step::Text(text) = step else { return Err(XeniaError::Unsupported) };
+            if text == "fail" {
+                return Err(XeniaError::ServerUnreachable);
+            }
+            self.sent.locked().push((id.to_owned(), text.clone()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_app_sends_its_accounts_entries_in_order_and_keeps_what_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let outbox = outbox_dir(&data);
+        let me = "me@x.org";
+        let texts = |t: &[&str]| t.iter().map(|t| Step::Text((*t).into())).collect::<Vec<_>>();
+        let entries = [
+            (account(1), me, "bob@x.org", texts(&["one", "two"])),
+            (account(2), "other@x.org", "carol@x.org", texts(&["theirs"])),
+            (account(1), me, "gone@x.org", texts(&["lost"])),
+            (account(1), me, "bob@x.org", texts(&["three", "fail", "four"])),
+        ];
+        for (owner, user, conversation, steps) in &entries {
+            write_entry(&outbox, owner, user, conversation, steps).await.unwrap();
+            // Entries are ordered by the millisecond they were written in.
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        let before = outbox_changed_at(&data).await;
+        assert!(before.is_some());
+
+        let out = Recorder { gone: vec!["gone@x.org".into()], ..Recorder::default() };
+        assert!(drain_handed_off(&out, &data, &account(1), me).await, "something is left to retry");
+        let sent: Vec<String> = out.sent.locked().iter().map(|(_, t)| t.clone()).collect();
+        assert_eq!(sent, ["one", "two", "three"]);
+        // Left: the other account's entry, and what failed (without what already went).
+        let left = ready_entries(&outbox).await;
+        assert_eq!(left.len(), 2);
+        let kept = read_manifest(&left[1]).await.expect("manifest");
+        assert_eq!(kept.steps.len(), 2, "{kept:?}");
+        assert!(matches!(&kept.steps[0], StoredStep::Text { text } if text == "fail"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_outbox_is_readable_by_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        std::fs::write(&source, b"jpeg").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut photo = file("photo.jpg", Some(4));
+        photo.path = source.to_string_lossy().into_owned();
+        let outbox = dir.path().join("outbox");
+        write_entry(&outbox, &account(1), "me@x.org", "bob@x.org", &[Step::Text("secret".into()), Step::File(photo)])
+            .await
+            .unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&outbox), 0o700);
+        let entry = &ready_entries(&outbox).await[0];
+        assert_eq!(mode(entry), 0o700);
+        for file in std::fs::read_dir(entry).unwrap() {
+            assert_eq!(mode(&file.unwrap().path()), 0o600);
+        }
     }
 }

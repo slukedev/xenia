@@ -4,7 +4,9 @@
 //! for, or to send, it connects for a moment, and only while it holds the account's session
 //! lock (see `session.rs`): the app lets go of it whenever it's paused. When the app holds it
 //! (it's running and in front) the extension gives up at once and the push shows its generic
-//! words; the app has the message and announces it itself.
+//! words; the app has the message and announces it itself. What it would have sent goes to the
+//! share outbox for the app instead (`Delivery::AppHasSession`), which sends it encrypted as
+//! the conversation is (see `share.rs`).
 //!
 //! Fetching connects (the engine catches up on the archive from its last cursor, bounded by
 //! `MAX_MAM_PAGES`, and decrypts OMEMO as messages arrive), waits for the catch-up to finish or
@@ -14,7 +16,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use tokio::sync::broadcast::error::RecvError;
-use xenia_xmpp::{BareJid, ConversationKind, Jid, Message, SendOptions, XmppAccount, XmppEvent};
+use xenia_xmpp::{BareJid, ConversationKind, Jid, Message, MessageId, SendOptions, XmppAccount, XmppEvent};
 
 use super::{
     convert,
@@ -56,12 +58,25 @@ pub struct FetchedMessages {
     pub gave_up: bool,
 }
 
+/// How a send from an extension went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The server has it.
+    Sent,
+    /// The app is running the account's session: nothing was sent, and the app should get it.
+    AppHasSession,
+    /// The server couldn't be reached from here: nothing was sent.
+    Unreachable,
+}
+
 /// An XMPP account opened by an extension.
 pub(crate) struct XmppExtension {
     pub label: AccountLabel,
     account: XmppAccount,
     folder: PathBuf,
     media: PathBuf,
+    /// The share outbox, for what the app sends instead.
+    outbox: PathBuf,
 }
 
 impl Drop for XmppExtension {
@@ -83,7 +98,23 @@ pub(crate) async fn open(
     let engine = session::account_config(config, secrets, &label.id, jid, reach);
     let folder = engine.data_dir.clone();
     let account = XmppAccount::open(engine).await.map_err(convert::error)?;
-    Ok(Some(XmppExtension { media: session::media_folder(config, &label.id), label, account, folder }))
+    // The app's "Send read receipts", as it last saved it for the account.
+    account.set_send_receipts(LocalState::open(&folder).await.get().send_receipts.unwrap_or(true));
+    Ok(Some(XmppExtension {
+        media: session::media_folder(config, &label.id),
+        outbox: crate::share::outbox_dir(&config.data_dir),
+        label,
+        account,
+        folder,
+    }))
+}
+
+/// Why an extension isn't connected.
+enum NotConnected {
+    /// The app holds the account's session.
+    AppHasSession,
+    /// The server couldn't be reached in time.
+    Unreachable,
 }
 
 /// The session, connected while the lock is held.
@@ -103,20 +134,25 @@ impl XmppExtension {
         self.account.jid()
     }
 
-    /// Takes the account and connects, or `None` when the app holds it or the server can't be
-    /// reached in time.
-    async fn connect(&self) -> Option<Connected<'_>> {
-        let lock = SessionLock::acquire(&self.folder, LOCK_WAIT).await?;
+    #[cfg(test)]
+    pub(crate) fn sends_receipts(&self) -> bool {
+        self.account.sends_receipts()
+    }
+
+    /// Takes the account and connects, unless the app holds it or the server can't be reached
+    /// in time.
+    async fn connect(&self) -> std::result::Result<Connected<'_>, NotConnected> {
+        let lock = SessionLock::acquire(&self.folder, LOCK_WAIT).await.ok_or(NotConnected::AppHasSession)?;
         match tokio::time::timeout(CONNECT_WAIT, self.account.connect()).await {
-            Ok(Ok(())) => Some(Connected { account: &self.account, _lock: lock }),
+            Ok(Ok(())) => Ok(Connected { account: &self.account, _lock: lock }),
             Ok(Err(error)) => {
                 tracing::info!("An extension couldn't connect an XMPP account: {error}");
                 self.account.disconnect().await;
-                None
+                Err(NotConnected::Unreachable)
             }
             Err(_) => {
                 self.account.disconnect().await;
-                None
+                Err(NotConnected::Unreachable)
             }
         }
     }
@@ -124,7 +160,7 @@ impl XmppExtension {
     /// Connects briefly, catches up and words what arrived.
     pub(crate) async fn fetch(&self, rooms_notify_for_all: bool) -> FetchedMessages {
         let mut events = self.account.subscribe();
-        let Some(session) = self.connect().await else {
+        let Ok(session) = self.connect().await else {
             return FetchedMessages { messages: Vec::new(), gave_up: true };
         };
         let me = self.me().clone();
@@ -248,52 +284,61 @@ impl XmppExtension {
         tokio::fs::read(&path).await.map_err(XeniaError::from)
     }
 
+    /// A photo's thumbnail for a notification, scaled down here like the app's (a notification
+    /// extension has little memory for a whole photo).
+    pub(crate) async fn thumbnail(&self, handle: &str, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+        if convert::parse_avatar_handle(handle).is_some() {
+            return self.load(handle).await;
+        }
+        super::thumbnail(&self.account, handle, &self.media, width_px, height_px).await
+    }
+
     /// Sends text, and files after it, connected for as long as it takes. The conversation stays
-    /// as read or unread as it was.
+    /// as read or unread as it was. When the app is running the account, nothing is sent here
+    /// (`Delivery::AppHasSession`): the caller hands it to the app.
     pub(crate) async fn send(
         &self,
         id: &str,
         steps: &[crate::share::Step],
         progress: &(dyn Fn(usize) + Send + Sync),
-    ) -> Result<()> {
+    ) -> Result<Delivery> {
         let jid = Jid::new(id).map_err(|_| XeniaError::NotFound)?;
-        let session = self.connect().await.ok_or(XeniaError::ServerUnreachable)?;
-        let outcome = self.send_steps(&jid, steps, progress).await;
+        let session = match self.connect().await {
+            Ok(session) => session,
+            Err(NotConnected::AppHasSession) => return Ok(Delivery::AppHasSession),
+            Err(NotConnected::Unreachable) => return Ok(Delivery::Unreachable),
+        };
+        let mut outcome = Ok(());
+        for (index, step) in steps.iter().enumerate() {
+            match send_step(&self.account, &jid, step).await {
+                Ok(id) => {
+                    self.wait_until_sent(id).await;
+                    progress(index + 1);
+                }
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
         session.close().await;
-        outcome
+        outcome.map(|()| Delivery::Sent)
     }
 
-    async fn send_steps(
-        &self,
-        jid: &Jid,
-        steps: &[crate::share::Step],
-        progress: &(dyn Fn(usize) + Send + Sync),
-    ) -> Result<()> {
-        let me = self.me().clone();
-        let encrypted =
-            self.account.encryption_state(jid).await.map_err(convert::error)? == xenia_xmpp::EncryptionState::On;
-        for (index, step) in steps.iter().enumerate() {
-            let sent = match step {
-                crate::share::Step::Text(text) => self.account.send_message(jid, text, SendOptions::default()).await,
-                crate::share::Step::File(file) => {
-                    let path = std::path::Path::new(&file.path);
-                    let attachment = if encrypted {
-                        self.account.upload_file_encrypted(path, &file.filename, &file.mimetype).await
-                    } else {
-                        self.account.upload_file(path, &file.filename, &file.mimetype).await
-                    }
-                    .map_err(convert::error)?;
-                    let caption = file.caption.clone().unwrap_or_default();
-                    self.account
-                        .send_message(jid, &caption, SendOptions { reply_to: None, attachment: Some(attachment) })
-                        .await
-                }
-            };
-            let record = sent.map_err(|e| convert::error_for(&me, e))?;
-            self.wait_until_sent(record.id).await;
-            progress(index + 1);
+    /// Sends a reply typed into a notification, or hands it to the app when the app is running
+    /// the account or the server can't be reached from here: the app sends it later. (A reply
+    /// that failed once connected isn't handed over: the engine may already have it queued.)
+    pub(crate) async fn reply(&self, id: &str, text: String) -> Result<()> {
+        let steps = [crate::share::Step::Text(text)];
+        match self.send(id, &steps, &|_| {}).await? {
+            Delivery::Sent => Ok(()),
+            Delivery::AppHasSession | Delivery::Unreachable => self.hand_off(id, &steps).await,
         }
-        Ok(())
+    }
+
+    /// Leaves steps in the outbox for the app.
+    pub(crate) async fn hand_off(&self, id: &str, steps: &[crate::share::Step]) -> Result<()> {
+        crate::share::write_entry(&self.outbox, &self.label.id, self.me().as_str(), id, steps).await
     }
 
     /// Waits (briefly) for the server to confirm a message, so disconnecting doesn't leave it
@@ -337,4 +382,26 @@ impl XmppExtension {
             })
             .collect()
     }
+}
+
+/// Sends one step of a share as the conversation is: a file goes up encrypted (AES-GCM, its key
+/// in the OMEMO message) when the conversation is encrypted. Returns the message's id.
+pub(crate) async fn send_step(account: &XmppAccount, jid: &Jid, step: &crate::share::Step) -> Result<MessageId> {
+    let sent = match step {
+        crate::share::Step::Text(text) => account.send_message(jid, text, SendOptions::default()).await,
+        crate::share::Step::File(file) => {
+            let encrypted =
+                account.encryption_state(jid).await.map_err(convert::error)? == xenia_xmpp::EncryptionState::On;
+            let path = std::path::Path::new(&file.path);
+            let attachment = if encrypted {
+                account.upload_file_encrypted(path, &file.filename, &file.mimetype).await
+            } else {
+                account.upload_file(path, &file.filename, &file.mimetype).await
+            }
+            .map_err(convert::error)?;
+            let caption = file.caption.clone().unwrap_or_default();
+            account.send_message(jid, &caption, SendOptions { reply_to: None, attachment: Some(attachment) }).await
+        }
+    };
+    sent.map(|record| record.id).map_err(|e| convert::error_for(account.jid(), e))
 }

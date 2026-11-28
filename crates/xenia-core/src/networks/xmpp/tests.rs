@@ -96,6 +96,7 @@ impl App {
             device_name: "Xenia on iPhone".into(),
             user_agent: "Xenia/test".into(),
             default_server: "matrix.org".into(),
+            srv_resolver: None,
         };
         let secrets = Secrets::with(&[]);
         let heard = Arc::new(Heard::default());
@@ -143,6 +144,47 @@ impl App {
     fn label(&self, account: &AccountId) -> AccountLabel {
         self.messenger.accounts().into_iter().find(|a| a.id == *account).expect("account").label()
     }
+
+    /// The same device after a relaunch: a new Messenger on the same folders and secrets.
+    async fn relaunch(self) -> Self {
+        self.messenger.pause().await;
+        let messenger = Messenger::with_factory(
+            self.config.clone(),
+            Arc::clone(&self.secrets) as Arc<dyn SecretStore>,
+            Arc::clone(&self.heard) as Arc<dyn MessengerListener>,
+            engines_reaching(self.reach.clone()),
+        );
+        messenger.clone().start().await;
+        Self { messenger, ..self }
+    }
+
+    /// An extension's view of one of this device's accounts.
+    async fn extension(&self, account: &AccountId) -> super::extension::XmppExtension {
+        let secrets: Arc<dyn SecretStore> = Arc::clone(&self.secrets) as Arc<dyn SecretStore>;
+        super::extension::open(&self.config, &secrets, self.label(account), &self.reach)
+            .await
+            .expect("opens")
+            .expect("signed in")
+    }
+
+    fn outbox_entries(&self) -> usize {
+        std::fs::read_dir(std::path::Path::new(&self.config.data_dir).join("outbox"))
+            .map(|entries| entries.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).count())
+            .unwrap_or(0)
+    }
+}
+
+/// Waits for `check`, polling.
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !check() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn says(row: &ConversationSummary, text: &str) -> bool {
+    matches!(&row.preview, RoomPreview::Message { body: Body::Text { text: t }, .. } if t == text)
 }
 
 fn row(state: &ListState, account: &AccountId, id: &str) -> Option<ConversationSummary> {
@@ -565,4 +607,260 @@ async fn a_new_device_after_verifying_needs_a_decision_before_sending() {
         .await
         .expect("accepts");
     app.messenger.send_message(to_bob, compose_message("second".into(), Vec::new())).await.expect("sends now");
+}
+
+/// Two devices' accounts (or two accounts on one device) that are contacts.
+async fn contacts_across(a: &App, alice: &AccountInfo, b: &App, bob: &AccountInfo) {
+    a.messenger.start_direct_chat(alice.id.clone(), address("bob")).await.expect("chat");
+    b.conversation_until(&bob.id, &address("alice"), "the request", |r| r.is_invite).await;
+    b.messenger.accept_invite(chat(bob, "alice")).await.expect("accepts");
+    a.conversation_until(&alice.id, &address("bob"), "bob", |r| !r.is_invite).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_extensions_send_while_the_app_runs_goes_out_from_the_app_encrypted() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let phone = App::start(&server).await;
+    let alice = phone.sign_in("alice").await;
+    let elsewhere = App::start(&server).await;
+    let bob = elsewhere.sign_in("bob").await;
+    contacts_across(&phone, &alice, &elsewhere, &bob).await;
+    phone.conversation_until(&alice.id, &address("bob"), "an encrypted chat", |r| r.encryption == OMEMO).await;
+
+    // The app is in front and holds the session: the share sheet can't connect, so what it
+    // would send waits in the outbox, inside the data folder.
+    let extension = phone.extension(&alice.id).await;
+    let steps = [crate::share::Step::Text("shared while open".into())];
+    let delivery = extension.send(&address("bob"), &steps, &|_| {}).await.expect("decides");
+    assert_eq!(delivery, super::extension::Delivery::AppHasSession);
+    extension.hand_off(&address("bob"), &steps).await.expect("hands off");
+    assert_eq!(phone.outbox_entries(), 1);
+
+    // The extension tells the app, which sends it as it sends anything: encrypted.
+    phone.messenger.send_handed_off().await;
+    elsewhere
+        .conversation_until(&bob.id, &address("alice"), "the share", |r| {
+            says(r, "shared while open") && r.encryption == OMEMO
+        })
+        .await;
+    eventually("an empty outbox", || phone.outbox_entries() == 0).await;
+    let rows = Arc::new(Rows::default());
+    let _view = elsewhere
+        .messenger
+        .timeline(chat(&bob, "alice"), TimelineFocus::Live, Arc::clone(&rows) as Arc<dyn TimelineListener>)
+        .await
+        .expect("opens");
+    rows.until("encrypted rows", |u| {
+        u.encryption == OMEMO && messages(u).any(|m| text_of(m) == Some("shared while open"))
+    })
+    .await;
+
+    // A reply typed into a notification, with nobody telling the app: it finds it by itself.
+    extension.reply(&address("bob"), "replied from a notification".into()).await.expect("handed off");
+    elsewhere
+        .conversation_until(&bob.id, &address("alice"), "the reply", |r| says(r, "replied from a notification"))
+        .await;
+    eventually("an empty outbox again", || phone.outbox_entries() == 0).await;
+
+    // Removing the account takes what it handed over with it.
+    extension.hand_off(&address("bob"), &[crate::share::Step::Text("never sent".into())]).await.expect("hands off");
+    phone.messenger.clone().remove_account(alice.id.clone()).await.expect("removes");
+    assert_eq!(phone.outbox_entries(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_read_receipts_setting_reaches_the_account_and_its_extensions() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    let app = App::start(&server).await;
+    let alice = app.sign_in("alice").await;
+    assert!(app.extension(&alice.id).await.sends_receipts(), "on by default");
+    app.messenger.set_send_read_receipts(false);
+    let state = std::path::Path::new(&app.config.data_dir).join("xmpp").join(alice.id.as_str()).join("state.json");
+    eventually("the setting saved", || {
+        std::fs::read_to_string(&state).is_ok_and(|s| s.contains("\"send_receipts\":false"))
+    })
+    .await;
+    assert!(!app.extension(&alice.id).await.sends_receipts());
+    // A relaunch starts from the app's setting again.
+    app.messenger.set_send_read_receipts(true);
+    eventually("on again", || std::fs::read_to_string(&state).is_ok_and(|s| s.contains("\"send_receipts\":true")))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn group_invitations_survive_a_relaunch_and_owners_rename_for_everyone() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let app = App::start(&server).await;
+    let alice = app.sign_in("alice").await;
+    let bob = app.sign_in("bob").await;
+    let group =
+        app.messenger.create_group(alice.id.clone(), "Book club".into(), vec![address("bob")]).await.expect("creates");
+    let owned = app.conversation_until(&alice.id, &group.id, "the group", |r| r.name == "Book club").await;
+    app.conversation_until(&bob.id, &group.id, "the invitation", |r| r.is_invite).await;
+
+    let app = app.relaunch().await;
+    let invited = app.conversation_until(&bob.id, &group.id, "the invitation, still", |r| r.is_invite).await;
+    assert_eq!(invited.inviter_name.as_deref(), Some("alice"));
+    let at_bob = ConversationRef::new(&bob.id, group.id.clone());
+    app.messenger.accept_invite(at_bob.clone()).await.expect("accepts after the relaunch");
+    app.conversation_until(&bob.id, &group.id, "joined", |r| !r.is_invite && r.renames_only_for_me).await;
+    app.conversation_until(&alice.id, &group.id, "owned", |r| !r.renames_only_for_me).await;
+    assert!(!owned.is_invite);
+
+    // The owner renames the group for everyone in it.
+    app.messenger.set_conversation_name(group.clone(), "Readers".into()).await.expect("renames");
+    app.conversation_until(&alice.id, &group.id, "renamed", |r| r.name == "Readers").await;
+    app.conversation_until(&bob.id, &group.id, "renamed for bob", |r| r.name == "Readers").await;
+
+    // Bob isn't an owner: he renames only his bookmark.
+    app.messenger.set_conversation_name(at_bob, "Alice's club".into()).await.expect("renames his");
+    app.conversation_until(&bob.id, &group.id, "bob's name", |r| r.name == "Alice's club").await;
+    let state = app.messenger.list_state();
+    assert_eq!(row(&state, &alice.id, &group.id).map(|r| r.name).as_deref(), Some("Readers"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pins_their_order_and_marked_unread_follow_the_account_to_its_other_devices() {
+    let server = quark_or_skip!(Options::default());
+    for user in ["alice", "bob", "carol"] {
+        server.create_user(user).await;
+    }
+    let phone = App::start(&server).await;
+    let at_phone = phone.sign_in("alice").await;
+    let laptop = App::start(&server).await;
+    let at_laptop = laptop.sign_in("alice").await;
+    // Chats both devices have: messages to people with no devices yet go in the clear.
+    for user in ["bob", "carol"] {
+        phone.messenger.start_direct_chat(at_phone.id.clone(), address(user)).await.expect("chat");
+        phone
+            .messenger
+            .send_message(chat(&at_phone, user), compose_message("hi".into(), Vec::new()))
+            .await
+            .expect("sends");
+        laptop.conversation_until(&at_laptop.id, &address(user), "the chat on the laptop", |r| says(r, "hi")).await;
+    }
+
+    phone.messenger.set_pinned(chat(&at_phone, "bob"), true).await.expect("pins");
+    phone.messenger.set_pinned(chat(&at_phone, "carol"), true).await.expect("pins");
+    phone.messenger.arrange_pins(vec![chat(&at_phone, "carol"), chat(&at_phone, "bob")]).await.expect("arranges");
+    let state = laptop
+        .list_until("both pins on the laptop, in order", |s| {
+            let pins = s.accounts.iter().find(|a| a.account_id == at_laptop.id).map(|a| &a.list.pins);
+            pins.is_some_and(|p| {
+                p.iter().map(|r| r.id.as_str()).eq([address("carol"), address("bob")].iter().map(String::as_str))
+            })
+        })
+        .await;
+    assert!(state.accounts.iter().all(|a| a.list.pins.iter().all(|p| p.pin_order.is_some())));
+
+    phone.messenger.set_marked_unread(chat(&at_phone, "bob"), true).await.expect("marks unread");
+    laptop
+        .conversation_until(&at_laptop.id, &address("bob"), "marked unread", |r| r.is_marked_unread && r.is_unread)
+        .await;
+    laptop.messenger.mark_read(chat(&at_laptop, "bob")).await.expect("reads");
+    phone.conversation_until(&at_phone.id, &address("bob"), "read on the laptop", |r| !r.is_marked_unread).await;
+
+    laptop.messenger.set_pinned(chat(&at_laptop, "carol"), false).await.expect("unpins");
+    phone.conversation_until(&at_phone.id, &address("carol"), "unpinned", |r| !r.is_pinned).await;
+}
+
+/// A small PNG, `width` by `height`.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::DynamicImage::new_rgb8(width, height)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encodes");
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn photos_get_small_thumbnails_the_server_searches_and_avatars_go() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let app = App::start(&server).await;
+    let alice = app.sign_in("alice").await;
+    let bob = app.sign_in("bob").await;
+    contacts(&app, &alice, &bob).await;
+    for (account, other) in [(&alice, "bob"), (&bob, "alice")] {
+        app.messenger.set_conversation_encryption(chat(account, other), false).await.expect("in the clear");
+    }
+    app.conversation_until(&bob.id, &address("alice"), "in the clear", |r| {
+        r.encryption == EncryptionState::NotEncrypted
+    })
+    .await;
+
+    // A photo arrives whole; its thumbnail is small.
+    let photo = app._dir.path().join("photo.png");
+    std::fs::write(&photo, png(1600, 900)).expect("writes");
+    let alice_rows = Arc::new(Rows::default());
+    let alice_view = app
+        .messenger
+        .timeline(chat(&alice, "bob"), TimelineFocus::Live, Arc::clone(&alice_rows) as Arc<dyn TimelineListener>)
+        .await
+        .expect("opens");
+    let attachment = crate::timeline::Attachment {
+        path: photo.to_string_lossy().into_owned(),
+        filename: "photo.png".into(),
+        mimetype: "image/png".into(),
+        size: std::fs::metadata(&photo).ok().map(|m| m.len()),
+        width: Some(1600),
+        height: Some(900),
+        duration_ms: None,
+        blurhash: None,
+        caption: None,
+        thumbnail_path: None,
+    };
+    alice_view.send_attachment(attachment, None).await.expect("sends the photo");
+    let bob_rows = Arc::new(Rows::default());
+    let _bob_view = app
+        .messenger
+        .timeline(chat(&bob, "alice"), TimelineFocus::Live, Arc::clone(&bob_rows) as Arc<dyn TimelineListener>)
+        .await
+        .expect("opens");
+    let received = bob_rows.message_until("the photo", |m| matches!(m.content, MessageContent::Image { .. })).await;
+    let MessageContent::Image { media, .. } = &received.content else { panic!("a photo") };
+    let thumbnail =
+        app.messenger.load_thumbnail(bob.id.clone(), media.source.clone(), 300, 300).await.expect("a thumbnail");
+    let small = image::load_from_memory(&thumbnail).expect("decodes");
+    assert_eq!((small.width(), small.height()), (320, 180));
+    let again = app.messenger.load_thumbnail(bob.id.clone(), media.source.clone(), 300, 300).await.expect("cached");
+    assert_eq!(again, thumbnail);
+
+    // Words the server can read: found there and here, shown once.
+    app.messenger
+        .send_message(chat(&alice, "bob"), compose_message("pizza tonight?".into(), Vec::new()))
+        .await
+        .expect("sends");
+    app.conversation_until(&bob.id, &address("alice"), "the question", |r| says(r, "pizza tonight?")).await;
+    for scope in [
+        crate::search::SearchScope::Conversation { conversation: chat(&bob, "alice") },
+        crate::search::SearchScope::Accounts { accounts: vec![bob.id.clone()], kind: None },
+    ] {
+        let search = app
+            .messenger
+            .search_messages("pizza".into(), scope, crate::search::SearchFilters::default())
+            .await
+            .expect("searches");
+        let mut hits = Vec::new();
+        while let Some(batch) = Arc::clone(&search).next_batch().await.expect("a batch") {
+            hits.extend(batch);
+        }
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].event_id.starts_with('m'), "this device's copy: {:?}", hits[0]);
+        assert!(Arc::clone(&search).coverage().await.includes_server, "the server answered");
+    }
+
+    // An avatar, then none.
+    app.messenger.set_avatar(alice.id.clone(), png(64, 64), "image/png".into()).await.expect("sets");
+    let has_avatar = |app: &App| app.messenger.accounts().iter().any(|a| a.id == alice.id && a.avatar_url.is_some());
+    eventually("the avatar", || has_avatar(&app)).await;
+    app.messenger.remove_avatar(alice.id.clone()).await.expect("removes");
+    eventually("no avatar", || !has_avatar(&app)).await;
+    drop(alice_view);
 }

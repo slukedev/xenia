@@ -26,9 +26,14 @@ impl Messenger {
     }
 
     /// Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
-    /// privately where the network can (Matrix), so only my own devices know.
+    /// privately where the network can (Matrix), so only my own devices know; XMPP sends
+    /// neither delivery receipts nor read markers then, and marks it read on this device.
     pub fn set_send_read_receipts(&self, enabled: bool) {
         self.settings.public_receipts.store(enabled, Ordering::Relaxed);
+        let engines = self.all_engines();
+        crate::runtime::spawn(async move {
+            futures_util::future::join_all(engines.iter().map(|e| e.receipts_changed(enabled))).await;
+        });
     }
 
     /// Whether conversations show people joining, leaving and changing their names. Takes

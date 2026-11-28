@@ -176,6 +176,12 @@ pub struct ConversationSummary {
     pub draft: Option<String>,
     /// The latest message I sent is still sending, or failed.
     pub last_send_state: Option<SendState>,
+    /// Renaming it changes only what I call it (an XMPP contact's name, or a group's bookmark
+    /// when I don't own the group), not its name for everyone in it. The app says so beside
+    /// the name field.
+    #[uniffi(default = false)]
+    #[serde(default)]
+    pub renames_only_for_me: bool,
 }
 
 /// The archived conversations in a list, for the row that leads to them.

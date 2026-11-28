@@ -37,20 +37,11 @@ const ENCRYPTION_CHECKS_AT_ONCE: usize = 4;
 /// How long one encryption check may take before it's left for the next rebuild.
 const ENCRYPTION_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// An invitation to a group, until it's accepted or declined.
-#[derive(Debug, Clone)]
-pub(crate) struct RoomInvite {
-    pub from: BareJid,
-    pub password: Option<String>,
-    pub received_ms: i64,
-}
-
 #[derive(Default)]
 struct Inner {
     summaries: HashMap<String, ConversationSummary>,
     encryption: HashMap<String, EncryptionState>,
     checking: HashSet<String>,
-    room_invites: HashMap<BareJid, RoomInvite>,
     /// My nickname in each group.
     nicks: HashMap<String, String>,
     /// The first list went out: later changes may notify.
@@ -147,21 +138,9 @@ impl Lists {
         self.inner.locked().nicks.get(room.to_string().as_str()).cloned()
     }
 
-    pub(crate) fn take_room_invite(&self, room: &BareJid) -> Option<RoomInvite> {
-        self.inner.locked().room_invites.remove(room)
-    }
-
     fn handle(&self, event: XmppEvent) {
         match event {
-            XmppEvent::RoomInvite { room, from, password, .. } => {
-                let received_ms = chrono::Utc::now().timestamp_millis();
-                self.inner.locked().room_invites.insert(room, RoomInvite { from, password, received_ms });
-                self.refresh();
-            }
-            XmppEvent::RoomJoined { room } => {
-                self.inner.locked().room_invites.remove(&room);
-                self.forget_encryption(room.as_str());
-            }
+            XmppEvent::RoomJoined { room } => self.forget_encryption(room.as_str()),
             XmppEvent::DevicesChanged { jid } => self.forget_encryption(jid.as_str()),
             XmppEvent::SubscriptionRequest(request) => {
                 // Someone I asked to be a contact asks back: that's my yes already.
@@ -183,6 +162,7 @@ impl Lists {
             | XmppEvent::RosterChanged
             | XmppEvent::BookmarksChanged
             | XmppEvent::MarksChanged
+            | XmppEvent::RoomInvite { .. }
             | XmppEvent::AvatarChanged { .. }
             | XmppEvent::OccupantsChanged { .. }
             | XmppEvent::RoomLeft { .. }
@@ -209,11 +189,17 @@ impl Lists {
         let roster: HashMap<BareJid, xenia_xmpp::Contact> =
             self.account.roster().await.unwrap_or_default().into_iter().map(|c| (c.jid.clone(), c)).collect();
         let requests = self.account.subscription_requests().await.unwrap_or_default();
+        let invites = self.account.room_invitations().await.unwrap_or_default();
+        let marks: HashMap<String, xenia_xmpp::ConversationMark> = self
+            .account
+            .conversation_marks()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.conversation.to_string(), m))
+            .collect();
         let local = self.state.get();
-        let (encryption, invites) = {
-            let inner = self.inner.locked();
-            (inner.encryption.clone(), inner.room_invites.clone())
-        };
+        let encryption = self.inner.locked().encryption.clone();
         let mut to_check = Vec::new();
         let mut rows: Vec<ConversationSummary> = Vec::with_capacity(conversations.len() + requests.len());
         let mut seen: HashSet<String> = HashSet::new();
@@ -228,19 +214,23 @@ impl Lists {
                     EncryptionState::Unknown
                 }
             };
-            let occupants =
-                if conversation.kind == ConversationKind::Group { self.account.occupants(&bare).len() } else { 0 };
+            let is_group = conversation.kind == ConversationKind::Group;
+            let occupants = if is_group { self.account.occupants(&bare).len() } else { 0 };
+            let mark = marks.get(&id);
             let summary = convert::summary(SummaryInput {
                 account_id: &self.account_id,
                 conversation,
                 fallback_name: contact.and_then(|c| c.nickname.clone()),
                 avatar_url: contact.and_then(|c| convert::avatar_handle(&c.jid, c.avatar_hash.as_deref())),
                 encryption: state,
-                pin: local.pins.get(&id).copied(),
+                pin: mark.filter(|m| m.pinned).map(|m| m.pin_order),
+                marked_unread: mark.is_some_and(|m| m.marked_unread),
                 mode: local.modes.get(&id).copied(),
                 draft: local.drafts.get(&id).cloned(),
                 member_count: occupants as u64,
-                is_public: conversation.kind == ConversationKind::Group && state == EncryptionState::Unavailable,
+                is_public: is_group && state == EncryptionState::Unavailable,
+                // Only a group's owner renames it for everyone; others rename their bookmark.
+                renames_only_for_me: !is_group || !self.account.is_room_owner(&bare),
             });
             seen.insert(id);
             rows.push(summary);
@@ -270,7 +260,8 @@ impl Lists {
             }
             seen.insert(id);
         }
-        for (room, invite) in invites {
+        for invite in invites {
+            let room = invite.room;
             let id = room.to_string();
             if seen.contains(&id) {
                 continue;

@@ -110,6 +110,10 @@ impl NetworkAccount for MatrixNetwork {
         self.account.resume().await;
     }
 
+    async fn send_handed_off(&self) {
+        self.account.send_handed_off().await;
+    }
+
     fn conversations(&self) -> Arc<Vec<ConversationSummary>> {
         self.account.room_snapshot()
     }

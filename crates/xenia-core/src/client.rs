@@ -965,6 +965,23 @@ impl MatrixAccount {
         }
     }
 
+    /// Sends what the share extension handed over, now (the app heard it left something).
+    /// Not while paused: `resume` sends it.
+    pub(crate) async fn send_handed_off(&self) {
+        if *self.paused.lock().await {
+            return;
+        }
+        let core = self.active.read().await.as_ref().map(|a| Arc::clone(&a.core));
+        if let Some(core) = core {
+            crate::runtime::spawn(crate::share::send_handed_off(
+                core.client.clone(),
+                self.config.data_dir.clone(),
+                core.account_id.clone(),
+                core.user_id.clone(),
+            ));
+        }
+    }
+
     // MARK: Conversation actions
     // Shared by the list's menus and swipes, the Mac menu bar and the info screen, so every
     // door does the same thing.
@@ -1430,6 +1447,7 @@ mod tests {
             device_name: String::new(),
             user_agent: String::new(),
             default_server: String::new(),
+            srv_resolver: None,
         };
         MatrixAccount::new(
             account_id(),
@@ -1558,6 +1576,7 @@ mod tests {
             device_name: String::new(),
             user_agent: String::new(),
             default_server: String::new(),
+            srv_resolver: None,
         };
         let secrets = Arc::new(Secrets::default());
         let mine = MatrixAccount::new(

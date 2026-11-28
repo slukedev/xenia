@@ -413,6 +413,7 @@ impl Device {
             device_name: String::new(),
             user_agent: String::new(),
             default_server: "example.org".into(),
+            srv_resolver: None,
         };
         let fakes = Arc::clone(&self.fakes);
         let factory: EngineFactory = Arc::new(move |record, cx| {

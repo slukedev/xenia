@@ -1,7 +1,13 @@
-//! What this device keeps about an XMPP account beyond xenia-xmpp's database: pins and their
-//! order, notification modes, drafts and the push registration. XMPP has no standard place for
-//! these per conversation, so they live in the account's folder (`state.json`, written whole or
-//! not at all), where the extensions read the modes too.
+//! What this device keeps about an XMPP account beyond xenia-xmpp's database: notification
+//! modes, drafts, whether receipts go out, and the push registration. They live in the
+//! account's folder (`state.json`, written whole or not at all), where the extensions read the
+//! modes and the receipts setting too.
+//!
+//! Modes and drafts stay on this device on purpose: a conversation muted on the phone may well
+//! ring on the Mac, and a half-written message belongs to the device it was typed on (the app
+//! may sync drafts itself). Pins, their order and marked-unread follow the account to its other
+//! devices through xenia-xmpp's private PEP node instead; pins this file held before that are
+//! moved there once (`pins`).
 
 use std::{
     collections::BTreeMap,
@@ -30,13 +36,17 @@ pub(crate) struct PushState {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Saved {
-    /// Pinned conversations and their places (0 to 1), `None` for pins without one.
-    #[serde(default)]
+    /// Pins from before they synced across devices, waiting to move to the engine's marks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pins: BTreeMap<String, Option<f64>>,
     #[serde(default)]
     pub modes: BTreeMap<String, NotificationMode>,
     #[serde(default)]
     pub drafts: BTreeMap<String, String>,
+    /// Receipts and read markers go out (the app's "Send read receipts"), so the extensions
+    /// follow it too. `None`: on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_receipts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<PushState>,
     /// The app server looked for and not found, so launches don't ask every time: the server's

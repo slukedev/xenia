@@ -122,6 +122,7 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> Conver
         timestamp_ms,
         draft: cx.draft.clone().filter(|d| !d.trim().is_empty()),
         last_send_state,
+        renames_only_for_me: false,
         id,
         name,
     }

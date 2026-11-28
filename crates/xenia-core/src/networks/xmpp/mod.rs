@@ -8,8 +8,10 @@
 //!   notification extension can connect for a moment (`extension.rs`).
 //! - Conversations: the conversations xenia-xmpp keeps (chats, group chats, private messages in
 //!   groups), contact requests and group invitations, one `ConversationSummary` each, with `id`
-//!   the address (`lists.rs`). Pins, their order, notification modes and drafts are this
+//!   the address (`lists.rs`). Pins, their order and marked-unread follow the account to its
+//!   other devices (xenia-xmpp's private PEP node); notification modes and drafts are this
 //!   device's (`state.rs`); archive is xenia-xmpp's; unread counts come from read markers.
+//!   Group invitations wait in the engine's database until answered.
 //! - Messages: local history first, then the archive (MAM) when it runs out; carbons, receipts,
 //!   markers, typing, corrections, retractions, reactions, replies and files (HTTP upload,
 //!   encrypted in encrypted conversations) map one to one (`timeline.rs`). Text is XEP-0393
@@ -87,7 +89,7 @@ pub(crate) const CAPABILITIES: AccountCapabilities = AccountCapabilities {
     group_settings: true,
     pins: true,
     archive: true,
-    marked_unread: false,
+    marked_unread: true,
     notification_modes: true,
     drafts: true,
     replies: true,
@@ -126,6 +128,13 @@ pub(crate) const CAPABILITIES: AccountCapabilities = AccountCapabilities {
 
 /// How long the app waits for an extension to let go of the session lock.
 const APP_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// How often a connected app looks for what an extension handed it (when the extension's
+/// notification didn't reach it).
+const OUTBOX_CHECK: Duration = Duration::from_secs(10);
+/// How long before something handed over that couldn't be sent is tried again.
+const OUTBOX_RETRY: Duration = Duration::from_secs(60);
+/// How long a handed-over message for a group waits for the group to be joined after a connect.
+const GROUP_JOIN_WAIT: Duration = Duration::from_secs(15);
 /// The largest file loaded into memory for the app (bigger ones are saved with `save_media`).
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -206,6 +215,10 @@ impl XmppNetwork {
     /// Starts the account's lists, connection and push, and reports it signed in.
     async fn go_live(self: &Arc<Self>, account: XmppAccount, lock: Option<SessionLock>) -> Arc<Live> {
         let state = Arc::new(LocalState::open(&self.folder()).await);
+        let receipts = self.settings.public_receipts.load(Ordering::Relaxed);
+        account.set_send_receipts(receipts);
+        state.change(|s| s.send_receipts = Some(receipts)).await;
+        move_pins_to_marks(&account, &state).await;
         let lists = Lists::new(
             self.id.clone(),
             account.clone(),
@@ -216,6 +229,7 @@ impl XmppNetwork {
         );
         let mut tasks = lists.start();
         tasks.push(self.watch_connection(account.clone(), Arc::clone(&state)));
+        tasks.push(self.watch_outbox(account.clone()));
         let live = Arc::new(Live {
             account: account.clone(),
             state,
@@ -261,8 +275,40 @@ impl XmppNetwork {
         })
     }
 
-    /// What follows every connect: the profile, and the push registration.
+    /// Looks for what an extension handed over while the app runs the session: when the
+    /// outbox changed, and again a while after something couldn't be sent.
+    fn watch_outbox(self: &Arc<Self>, account: XmppAccount) -> TaskGuard {
+        let me = Arc::downgrade(self);
+        TaskGuard::spawn(async move {
+            let mut seen = None;
+            let mut retry_at: Option<tokio::time::Instant> = None;
+            loop {
+                tokio::time::sleep(OUTBOX_CHECK).await;
+                let Some(network) = me.upgrade() else { return };
+                if network.paused.load(Ordering::Acquire) || !account.connection_state().is_connected() {
+                    continue;
+                }
+                let changed = crate::share::outbox_changed_at(&network.config.data_dir).await;
+                let due = retry_at.is_some_and(|at| tokio::time::Instant::now() >= at);
+                if changed != seen || due {
+                    seen = changed;
+                    let left = network.drain_outbox(&account).await;
+                    retry_at = left.then(|| tokio::time::Instant::now() + OUTBOX_RETRY);
+                }
+            }
+        })
+    }
+
+    /// Sends what an extension handed over for this account. Returns whether some is left.
+    async fn drain_outbox(&self, account: &XmppAccount) -> bool {
+        let out = XmppOutgoing(account);
+        crate::share::drain_handed_off(&out, &self.config.data_dir, &self.id, account.jid().as_str()).await
+    }
+
+    /// What follows every connect: the profile, the push registration, and what an extension
+    /// handed over.
     async fn after_connect(&self, account: &XmppAccount, state: &LocalState) {
+        self.drain_outbox(account).await;
         self.uploads.store(account.server_info().upload_service.is_some(), Ordering::Release);
         let me = account.jid().clone();
         let name = account.fetch_nickname(&me).await.ok().flatten();
@@ -439,6 +485,9 @@ impl NetworkAccount for Arc<XmppNetwork> {
             }
             live.lock.lock().await.take();
         }
+        if let Some(jid) = session::saved(self.secrets.as_ref(), &self.id).and_then(|s| s.jid()) {
+            crate::share::discard_handed_off(&self.config.data_dir, &self.id, jid.as_str()).await;
+        }
         self.secrets.delete(crate::session::session_key(&self.id));
         remove_folder(&self.folder()).await;
         remove_folder(&session::media_folder(&self.config, &self.id)).await;
@@ -467,6 +516,19 @@ impl NetworkAccount for Arc<XmppNetwork> {
         }
     }
 
+    async fn receipts_changed(&self, enabled: bool) {
+        let Ok(live) = self.live().await else { return };
+        live.account.set_send_receipts(enabled);
+        live.state.change(|s| s.send_receipts = Some(enabled)).await;
+    }
+
+    async fn send_handed_off(&self) {
+        let Ok(account) = self.account().await else { return };
+        if !self.paused.load(Ordering::Acquire) && account.connection_state().is_connected() {
+            self.drain_outbox(&account).await;
+        }
+    }
+
     fn conversations(&self) -> Arc<Vec<ConversationSummary>> {
         Arc::clone(&self.snapshot.locked())
     }
@@ -489,34 +551,27 @@ impl NetworkAccount for Arc<XmppNetwork> {
         account.mark_read(&jid_of(&id)?).await.map_err(convert::error)
     }
 
-    async fn set_marked_unread(&self, _id: String, _unread: bool) -> Result<()> {
-        Err(XeniaError::Unsupported)
+    async fn set_marked_unread(&self, id: String, unread: bool) -> Result<()> {
+        self.change_mark(&id, |m| m.marked_unread = unread).await
     }
 
     async fn set_pinned(&self, id: String, pinned: bool) -> Result<()> {
-        let live = self.live().await?;
-        live.state
-            .change(|s| {
-                if pinned {
-                    s.pins.entry(id).or_insert(None);
-                } else {
-                    s.pins.remove(&id);
-                }
-            })
-            .await;
-        live.lists.refresh();
-        Ok(())
+        self.change_mark(&id, |m| {
+            if m.pinned != pinned {
+                m.pin_order = None;
+            }
+            m.pinned = pinned;
+        })
+        .await
     }
 
     async fn set_pin_order(&self, id: String, order: f64) -> Result<()> {
-        let live = self.live().await?;
-        live.state
-            .change(|s| {
-                s.pins.insert(id, Some(order));
-            })
-            .await;
-        live.lists.refresh();
-        Ok(())
+        let order = order.is_finite().then(|| order.clamp(0.0, 1.0));
+        self.change_mark(&id, |m| {
+            m.pinned = true;
+            m.pin_order = order;
+        })
+        .await
     }
 
     async fn set_archived(&self, id: String, archived: bool) -> Result<()> {
@@ -552,9 +607,10 @@ impl NetworkAccount for Arc<XmppNetwork> {
     async fn accept_invite(&self, id: String) -> Result<()> {
         let live = self.live().await?;
         let jid = bare_of(&id)?;
-        if let Some(invite) = live.lists.take_room_invite(&jid) {
+        let invited = live.account.room_invitations().await.map_err(convert::error)?.iter().any(|i| i.room == jid);
+        if invited {
             let nick = my_nick(&live.account);
-            live.account.join_room(&jid, &nick, invite.password.as_deref()).await.map_err(convert::error)?;
+            live.account.accept_room_invitation(&jid, &nick).await.map_err(convert::error)?;
             bookmark(&live.account, &jid, None, &nick).await;
             return Ok(());
         }
@@ -566,7 +622,7 @@ impl NetworkAccount for Arc<XmppNetwork> {
     async fn decline_invite(&self, id: String) -> Result<()> {
         let live = self.live().await?;
         let jid = bare_of(&id)?;
-        if live.lists.take_room_invite(&jid).is_some() {
+        if live.account.decline_room_invitation(&jid).await.map_err(convert::error)? {
             live.lists.refresh();
             return Ok(());
         }
@@ -642,6 +698,15 @@ impl NetworkAccount for Arc<XmppNetwork> {
             Some(ConversationKind::Group) => {
                 let nick = my_nick(&account);
                 let existing = account.bookmarks().await.map_err(convert::error)?.into_iter().find(|b| b.room == jid);
+                // The owner renames the group for everyone; then the bookmark keeps no name of
+                // its own, so the group's shows here too. Anyone else renames their bookmark.
+                let for_everyone = account.is_room_owner(&jid);
+                if for_everyone {
+                    account.rename_room(&jid, name.as_deref().unwrap_or_default()).await.map_err(convert::error)?;
+                    if existing.as_ref().is_none_or(|b| b.name.is_none()) {
+                        return Ok(());
+                    }
+                }
                 let mut saved = existing.unwrap_or(xenia_xmpp::Bookmark {
                     room: jid,
                     name: None,
@@ -649,7 +714,7 @@ impl NetworkAccount for Arc<XmppNetwork> {
                     autojoin: true,
                     password: None,
                 });
-                saved.name = name;
+                saved.name = if for_everyone { None } else { name };
                 saved.password = None;
                 account.set_bookmark(&saved).await.map_err(convert::error)
             }
@@ -768,6 +833,21 @@ impl NetworkAccount for Arc<XmppNetwork> {
 
     async fn search(&self, query: String, area: SearchArea, filters: SearchFilters) -> Result<Arc<dyn SearchEngine>> {
         let account = self.account().await?;
+        // The server is asked only about chats it can read: not encrypted ones.
+        let readable: std::collections::HashSet<BareJid> = self
+            .conversations()
+            .iter()
+            .filter(|c| c.is_dm && !c.is_invite && c.encryption == crate::models::EncryptionState::NotEncrypted)
+            .filter_map(|c| bare_of(&c.id).ok())
+            .collect();
+        let server = match &area {
+            SearchArea::Conversation { id } => bare_of(id)
+                .ok()
+                .filter(|jid| readable.contains(jid))
+                .map(|jid| search::ServerScope { readable: std::iter::once(jid.clone()).collect(), with: Some(jid) }),
+            SearchArea::Everywhere { kind: Some(crate::models::Scope::Rooms) } => None,
+            SearchArea::Everywhere { .. } => Some(search::ServerScope { with: None, readable }),
+        };
         let conversations = match area {
             SearchArea::Conversation { id } => {
                 vec![(jid_of(&id)?, self.kind_of(&account, &id).await.unwrap_or(ConversationKind::Chat))]
@@ -784,7 +864,7 @@ impl NetworkAccount for Arc<XmppNetwork> {
                 })
                 .collect(),
         };
-        Ok(search::XmppSearch::new(self.id.clone(), account, query, filters, conversations))
+        Ok(search::XmppSearch::new(self.id.clone(), account, query, filters, conversations, server))
     }
 
     async fn set_encryption(&self, id: String, enabled: bool) -> Result<()> {
@@ -937,7 +1017,12 @@ impl NetworkAccount for Arc<XmppNetwork> {
     }
 
     async fn remove_avatar(&self) -> Result<()> {
-        Err(XeniaError::Unsupported)
+        let account = self.account().await?;
+        account.remove_avatar().await.map_err(|e| convert::error(e).for_profile_change())?;
+        let me = account.jid().clone();
+        let name = account.fetch_nickname(&me).await.ok().flatten();
+        self.events.on_account_changed(XmppNetwork::profile_of(&account, name, None));
+        Ok(())
     }
 
     async fn blocked_people(&self) -> Result<Vec<Person>> {
@@ -972,9 +1057,11 @@ impl NetworkAccount for Arc<XmppNetwork> {
         account.avatar(&jid).await.map_err(convert::error)?.map(|a| a.bytes).ok_or(XeniaError::NotFound)
     }
 
-    async fn load_thumbnail(&self, source: String, _width_px: u32, _height_px: u32) -> Result<Vec<u8>> {
-        // XMPP servers don't scale files: the photo comes whole, like an encrypted Matrix one.
-        self.load_media(source).await
+    async fn load_thumbnail(&self, source: String, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+        // XMPP servers don't scale files (and can't, for encrypted ones): the photo comes whole
+        // and is scaled down here, once per size, with bounded decoding.
+        let account = self.account().await?;
+        thumbnail(&account, &source, &session::media_folder(&self.config, &self.id), width_px, height_px).await
     }
 
     async fn load_media(&self, source: String) -> Result<Vec<u8>> {
@@ -1013,6 +1100,30 @@ impl NetworkAccount for Arc<XmppNetwork> {
 }
 
 impl XmppNetwork {
+    /// Changes how a conversation is marked (pins, marked-unread), on every device of the
+    /// account.
+    async fn change_mark(&self, id: &str, change: impl FnOnce(&mut xenia_xmpp::ConversationMark)) -> Result<()> {
+        let live = self.live().await?;
+        let conversation = jid_of(id)?;
+        let mut mark = live
+            .account
+            .conversation_marks()
+            .await
+            .map_err(convert::error)?
+            .into_iter()
+            .find(|m| m.conversation == conversation)
+            .unwrap_or(xenia_xmpp::ConversationMark {
+                conversation,
+                pinned: false,
+                pin_order: None,
+                marked_unread: false,
+            });
+        change(&mut mark);
+        live.account.set_conversation_mark(mark).await.map_err(convert::error)?;
+        live.lists.refresh();
+        Ok(())
+    }
+
     /// What kind of conversation an ID is, from the engine's database.
     async fn kind_of(&self, account: &XmppAccount, id: &str) -> Option<ConversationKind> {
         let jid = jid_of(id).ok()?;
@@ -1056,6 +1167,88 @@ async fn bookmark(account: &XmppAccount, room: &BareJid, name: Option<String>, n
     if let Err(error) = account.set_bookmark(&saved).await {
         warn!("Couldn't bookmark a group: {error}");
     }
+}
+
+/// Where what an extension handed over goes out: through the engine, which encrypts it as the
+/// conversation is and keeps it in its own outbox until the server has it.
+struct XmppOutgoing<'a>(&'a XmppAccount);
+
+#[async_trait]
+impl crate::share::Outgoing for XmppOutgoing<'_> {
+    async fn has_conversation(&self, id: &str) -> bool {
+        let Ok(jid) = jid_of(id) else { return false };
+        self.0.conversation(&jid).await.ok().flatten().is_some()
+    }
+
+    async fn queue(&self, id: &str, step: &crate::share::Step) -> Result<()> {
+        let jid = jid_of(id)?;
+        // Groups are joined again after a connect: give it a moment.
+        let deadline = tokio::time::Instant::now() + GROUP_JOIN_WAIT;
+        loop {
+            let conversation = self.0.conversation(&jid).await.map_err(convert::error)?.ok_or(XeniaError::NotFound)?;
+            if conversation.kind != ConversationKind::Group || conversation.joined {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(XeniaError::ServerUnreachable);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        extension::send_step(self.0, &jid, step).await.map(|_| ())
+    }
+}
+
+/// Moves pins this device kept before they synced across devices into the engine's marks
+/// (once), unless the account has marks already.
+async fn move_pins_to_marks(account: &XmppAccount, state: &LocalState) {
+    let pins = state.get().pins;
+    if pins.is_empty() {
+        return;
+    }
+    if account.conversation_marks().await.is_ok_and(|m| m.is_empty()) {
+        for (id, order) in &pins {
+            let Ok(conversation) = jid_of(id) else { continue };
+            let mark =
+                xenia_xmpp::ConversationMark { conversation, pinned: true, pin_order: *order, marked_unread: false };
+            if let Err(error) = account.set_conversation_mark(mark).await {
+                warn!("Couldn't move a pin: {error}");
+                return;
+            }
+        }
+    }
+    state.change(|s| s.pins.clear()).await;
+}
+
+/// A downscaled copy of a photo for showing in a conversation: made once per size from the
+/// downloaded file and cached beside it. Only photos get one; a format that can't be decoded
+/// here (HEIC) comes whole, as before, when it's small enough.
+pub(crate) async fn thumbnail(
+    account: &XmppAccount,
+    source: &str,
+    folder: &Path,
+    width_px: u32,
+    height_px: u32,
+) -> Result<Vec<u8>> {
+    let id = parse_file_handle(source).ok_or(XeniaError::NotFound)?;
+    let message = account.message(id).await.map_err(convert::error)?.ok_or(XeniaError::NotFound)?;
+    let attachment = message.attachment.as_ref().ok_or(XeniaError::NotFound)?;
+    if !convert::is_image(&message) {
+        return Err(XeniaError::NotFound);
+    }
+    // Not even downloaded when it says it's too big to decode (it's checked again on disk).
+    if attachment.size.is_some_and(|s| s > crate::thumbnails::MAX_SOURCE_BYTES) {
+        return Err(XeniaError::TooLarge);
+    }
+    let size = crate::thumbnails::Size::bucket(width_px, height_px);
+    let path = download(account, source, folder).await?;
+    let cached = crate::thumbnails::cached_path(&path, size);
+    if let Ok(bytes) = tokio::fs::read(&cached).await {
+        return Ok(bytes);
+    }
+    let mime = attachment.mime.clone();
+    tokio::task::spawn_blocking(move || crate::thumbnails::make(&path, mime.as_deref(), size, &cached))
+        .await
+        .map_err(XeniaError::generic)?
 }
 
 /// Downloads the file behind a handle into the media folder once, returning where it is.

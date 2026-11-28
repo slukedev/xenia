@@ -76,6 +76,7 @@ pub fn config(dir: &Path, name: &str) -> ClientConfig {
         device_name: format!("Xenia {name}"),
         user_agent: format!("Xenia/{name}"),
         default_server: "localhost:8008".into(),
+        srv_resolver: None,
     }
 }
 

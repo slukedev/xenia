@@ -181,6 +181,12 @@ pub(crate) trait NetworkAccount: Send + Sync {
     async fn resume(&self);
     /// The device's network changed (Wi-Fi to cellular): reconnect now rather than on a timeout.
     async fn network_changed(&self) {}
+    /// The app's "Send read receipts" changed (`DeviceSettings::public_receipts` has the new
+    /// value). Networks that read it when they send receipts need nothing here.
+    async fn receipts_changed(&self, _enabled: bool) {}
+    /// What an extension handed to the app (the share outbox) goes out now, if this account
+    /// is running and has anything there.
+    async fn send_handed_off(&self) {}
     /// The latest list, in the network's order, for actions that read it.
     fn conversations(&self) -> Arc<Vec<ConversationSummary>>;
     /// Media and saved files this account keeps on the device, in bytes.

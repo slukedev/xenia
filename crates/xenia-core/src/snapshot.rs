@@ -97,6 +97,7 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             draft: Some("See you".into()),
             last_send_state: None,
+            renames_only_for_me: false,
         };
         let account = AccountLabel {
             id: account_id.clone(),

@@ -49,6 +49,8 @@ const START_ID: &str = "start";
 
 #[derive(Default)]
 struct State {
+    /// The row a search jumped to, once found (a server's search names it by its archive id).
+    focus_row: Option<String>,
     messages: BTreeMap<MessageId, Message>,
     /// Messages quoted by replies, from outside what's loaded.
     quoted: HashMap<MessageId, Message>,
@@ -154,14 +156,26 @@ impl Shared {
             }
             state.ready = true;
         }
-        if let TimelineFocus::Event { event_id } = &self.focus
-            && let Some(target) = parse_row_id(event_id)
-        {
+        if let TimelineFocus::Event { event_id } = &self.focus {
+            // A row of this device's, or a message the server's search found by its archive id.
+            let found = |state: &State| match (parse_row_id(event_id), convert::parse_archive_handle(event_id)) {
+                (Some(target), _) => state.messages.contains_key(&target).then(|| event_id.clone()),
+                (None, Some(archive_id)) => state
+                    .messages
+                    .values()
+                    .find(|m| m.stanza_id.as_deref() == Some(archive_id))
+                    .map(|m| convert::row_id(m.id)),
+                (None, None) => None,
+            };
             for _ in 0..MAX_JUMP_PAGES {
-                if self.state.locked().messages.contains_key(&target) {
-                    break;
-                }
-                if !self.load_page_before().await {
+                let reached = {
+                    let mut state = self.state.locked();
+                    let row = found(&state);
+                    let reached = row.is_some();
+                    state.focus_row = row;
+                    reached
+                };
+                if reached || !self.load_page_before().await {
                     break;
                 }
             }
@@ -408,7 +422,7 @@ impl Shared {
             }
             let focused_row_id = match &self.focus {
                 TimelineFocus::Event { event_id } => rows.iter_mut().find_map(|row| match row {
-                    TimelineRow::Message { message } if message.id == *event_id => {
+                    TimelineRow::Message { message } if message.id == *state.focus_row.as_ref().unwrap_or(event_id) => {
                         message.is_highlighted = true;
                         Some(message.id.clone())
                     }

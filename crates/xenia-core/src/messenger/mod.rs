@@ -340,6 +340,18 @@ impl Messenger {
         .await
     }
 
+    /// Sends what the share sheet or a notification handed to the app while it was running:
+    /// call it when an extension says it left something in the outbox (it posts the Darwin
+    /// notification `dev.xenia.outbox`). Accounts also send what's there whenever they connect
+    /// or come back, so a missed call only delays it.
+    pub async fn send_handed_off(&self) {
+        let engines = self.all_engines();
+        run(async move {
+            futures_util::future::join_all(engines.iter().map(|e| e.send_handed_off())).await;
+        })
+        .await
+    }
+
     /// The device's network changed (Wi-Fi to cellular, a VPN): every account reconnects now
     /// rather than when its connection times out.
     pub async fn network_changed(&self) {

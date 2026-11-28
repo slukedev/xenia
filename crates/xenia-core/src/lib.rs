@@ -55,6 +55,7 @@ mod snapshot;
 mod sync;
 mod text;
 mod threads;
+mod thumbnails;
 mod timeline;
 mod verification;
 

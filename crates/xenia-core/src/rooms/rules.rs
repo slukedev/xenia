@@ -142,6 +142,7 @@ pub(crate) mod tests {
             timestamp_ms: 0,
             draft: None,
             last_send_state: None,
+            renames_only_for_me: false,
         }
     }
 

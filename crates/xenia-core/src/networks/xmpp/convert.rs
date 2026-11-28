@@ -146,6 +146,18 @@ pub(crate) fn parse_avatar_handle(handle: &str) -> Option<BareJid> {
     BareJid::new(rest.split('#').next()?).ok()
 }
 
+const ARCHIVE_PREFIX: &str = "xmpp-archive:";
+
+/// The event ID of a message the server's search found and this device doesn't have yet: its
+/// archive id, which a timeline opened on it pages back to.
+pub(crate) fn archive_handle(archive_id: &str) -> String {
+    format!("{ARCHIVE_PREFIX}{archive_id}")
+}
+
+pub(crate) fn parse_archive_handle(handle: &str) -> Option<&str> {
+    handle.strip_prefix(ARCHIVE_PREFIX).filter(|id| !id.is_empty())
+}
+
 /// The row ID (and event ID) of a message.
 pub(crate) fn row_id(id: xenia_xmpp::MessageId) -> String {
     format!("m{}", id.0)
@@ -198,6 +210,14 @@ fn caption(message: &Message) -> Option<String> {
 
 fn emote(body: &str) -> Option<&str> {
     body.strip_prefix("/me ").map(str::trim_start)
+}
+
+/// Whether a message's file is a photo.
+pub(crate) fn is_image(message: &Message) -> bool {
+    message
+        .attachment
+        .as_ref()
+        .is_some_and(|a| matches!(file_kind(a.mime.as_deref(), &file_name(message)), FileKind::Image))
 }
 
 /// What a message says, for previews, quotes and notifications.
@@ -440,13 +460,18 @@ pub(crate) struct SummaryInput<'a> {
     pub fallback_name: Option<String>,
     pub avatar_url: Option<String>,
     pub encryption: EncryptionState,
-    /// This device's choices.
+    /// Pinned (with its place), synced across the account's devices.
     pub pin: Option<Option<f64>>,
+    /// Marked unread, synced across the account's devices.
+    pub marked_unread: bool,
+    /// This device's choices.
     pub mode: Option<NotificationMode>,
     pub draft: Option<String>,
     pub member_count: u64,
     /// A group anyone can join, or one that hides real addresses.
     pub is_public: bool,
+    /// See `ConversationSummary::renames_only_for_me`.
+    pub renames_only_for_me: bool,
 }
 
 /// The display name of a conversation.
@@ -474,7 +499,7 @@ pub(crate) fn summary(input: SummaryInput<'_>) -> ConversationSummary {
     let is_muted = mode == Some(NotificationMode::Mute);
     let facts = UnreadFacts {
         is_invite: false,
-        is_marked_unread: false,
+        is_marked_unread: input.marked_unread,
         mention_count: u64::from(mentions),
         unread_count: u64::from(conversation.unread_count),
         is_muted,
@@ -525,7 +550,7 @@ pub(crate) fn summary(input: SummaryInput<'_>) -> ConversationSummary {
         member_count: if is_direct { 2 } else { input.member_count },
         unread_count: facts.unread_count,
         mention_count: facts.mention_count,
-        is_marked_unread: false,
+        is_marked_unread: input.marked_unread,
         is_muted,
         notification_mode: mode.unwrap_or(NotificationMode::AllMessages),
         has_own_notification_mode: mode.is_some(),
@@ -536,6 +561,7 @@ pub(crate) fn summary(input: SummaryInput<'_>) -> ConversationSummary {
         timestamp_ms: conversation.last_activity_ms,
         draft: input.draft.filter(|d| !d.trim().is_empty()),
         last_send_state,
+        renames_only_for_me: input.renames_only_for_me,
         id,
     }
 }
@@ -590,6 +616,7 @@ pub(crate) fn invite_summary(
         timestamp_ms,
         draft: None,
         last_send_state: None,
+        renames_only_for_me: !is_room,
     }
 }
 
@@ -655,10 +682,12 @@ mod tests {
             avatar_url: None,
             encryption: EncryptionState::Encrypted { protocol: EncryptionProtocol::Omemo },
             pin: None,
+            marked_unread: false,
             mode: None,
             draft: None,
             member_count: 0,
             is_public: false,
+            renames_only_for_me: true,
         }
     }
 
@@ -701,6 +730,19 @@ mod tests {
         assert_eq!(summary.pin_order, Some(0.25));
         assert_eq!(summary.draft.as_deref(), Some("unsent"));
         assert!(summary.has_own_notification_mode);
+    }
+
+    #[test]
+    fn a_conversation_marked_unread_counts_as_unread_with_nothing_new() {
+        let account = AccountId::new_random();
+        let me = me();
+        let chat = conversation(Some(message(1, "x", false)), 0);
+        let mut row = input(&account, &me, &chat);
+        row.marked_unread = true;
+        let summary = summary(row);
+        assert!(summary.is_marked_unread && summary.is_unread);
+        assert_eq!(summary.unread_count, 0);
+        assert!(summary.renames_only_for_me);
     }
 
     #[test]
