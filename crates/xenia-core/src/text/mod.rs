@@ -5,12 +5,14 @@
 
 mod compose;
 mod rich;
+mod styling;
 
 use std::sync::LazyLock;
 
 pub use compose::*;
 use regex::Regex;
 pub use rich::*;
+pub use styling::*;
 use unicode_normalization::UnicodeNormalization;
 
 // One emoji: a pictograph with its variation selector or skin tone, zero-width-joined parts
