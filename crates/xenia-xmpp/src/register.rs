@@ -19,13 +19,16 @@ use tokio_xmpp::{
     xmlstream::{FallibleStreamElement, ReadError, Timeouts as StreamTimeouts, XmlStream, XmppStreamElement},
 };
 
+use std::time::Duration;
+
 use crate::{
     XmppAccount,
     config::AccountConfig,
     error::{Result, XmppError},
+    models::{ServerCheck, ServerFeatures},
     payloads::{Command, Preauth},
     tls::TlsConfigs,
-    transport::{BoxedStream, NonzaQueue, SecureConnector},
+    transport::{BoxedStream, NonzaQueue, Probe, SecureConnector},
     uri::{XmppUri, contact_uri, parse_uri, plausible_token, uri_in_invite_page},
     util::new_id,
 };
@@ -131,7 +134,56 @@ async fn register_on_stream(
     }
 }
 
+/// A connector for a stream that never signs in (registration, the server check).
+fn unauthenticated_connector(config: &AccountConfig, connect_timeout: Duration) -> Result<SecureConnector> {
+    Ok(SecureConnector {
+        tls: TlsConfigs::new(&config.trust)?,
+        server: config.server.clone(),
+        allow_plaintext_loopback: config.allow_plaintext_loopback,
+        connect_timeout,
+        kill: CancellationToken::new(),
+        nonzas: NonzaQueue::default(),
+        resolver: config.srv_resolver.clone().unwrap_or_else(|| std::sync::Arc::new(crate::transport::HickoryResolver)),
+    })
+}
+
+/// How long the server check waits for any one step, and for all of it.
+const CHECK_STEP: Duration = Duration::from_secs(5);
+const CHECK_LIMIT: Duration = Duration::from_secs(10);
+
 impl XmppAccount {
+    /// Checks, before signing in, that the domain of `config.jid` hosts an XMPP server this
+    /// account could sign in to: found as signing in finds it (SRV, then the domain itself),
+    /// reached over TLS with a certificate valid for the domain, offering a sign-in mechanism
+    /// we'd use. Reads the stream features and closes the stream: no account name, password or
+    /// stanza is sent. Takes at most a few seconds; only `config`'s jid domain, trust, server,
+    /// SRV resolver and timeouts are used.
+    pub async fn check_server(config: &AccountConfig) -> ServerCheck {
+        let connector = match unauthenticated_connector(config, config.timeouts.connect.min(CHECK_STEP)) {
+            Ok(connector) => connector,
+            Err(error) => return ServerCheck::Unreachable { message: error.to_string() },
+        };
+        let step = config.timeouts.request.min(CHECK_STEP);
+        let timeouts = StreamTimeouts { read_timeout: step, response_timeout: step };
+        let domain = Jid::from(BareJid::from_parts(None, config.jid.domain()));
+        let probe = match tokio::time::timeout(CHECK_LIMIT, connector.probe(&domain, timeouts)).await {
+            Ok(probe) => probe,
+            Err(_) => return ServerCheck::Unreachable { message: "the server didn't answer in time".into() },
+        };
+        match probe {
+            Probe::Features { can_authenticate: false, .. } => {
+                ServerCheck::Insecure { message: "no sign-in mechanism we trust".into() }
+            }
+            Probe::Features { features, .. } => {
+                ServerCheck::Ready(ServerFeatures { can_register: features.in_band_registration })
+            }
+            Probe::NotXmpp => ServerCheck::NotXmpp,
+            Probe::Unreachable(error) => ServerCheck::Unreachable { message: error.to_string() },
+            Probe::Refused(XmppError::CertificateInvalid { message }) => ServerCheck::CertificateInvalid { message },
+            Probe::Refused(error) => ServerCheck::Insecure { message: error.to_string() },
+        }
+    }
+
     /// Makes the account `config.jid` on its server (XEP-0077), with an invite token when sign-up
     /// needs one, then opens it and signs in. The password goes to the secret store only.
     pub async fn register(config: AccountConfig, password: &str, preauth: Option<&str>) -> Result<XmppAccount> {
@@ -143,18 +195,7 @@ impl XmppAccount {
         if preauth.is_some_and(|t| !plausible_token(t)) {
             return Err(XmppError::InviteInvalid);
         }
-        let connector = SecureConnector {
-            tls: TlsConfigs::new(&config.trust)?,
-            server: config.server.clone(),
-            allow_plaintext_loopback: config.allow_plaintext_loopback,
-            connect_timeout: config.timeouts.connect,
-            kill: CancellationToken::new(),
-            nonzas: NonzaQueue::default(),
-            resolver: config
-                .srv_resolver
-                .clone()
-                .unwrap_or_else(|| std::sync::Arc::new(crate::transport::HickoryResolver)),
-        };
+        let connector = unauthenticated_connector(&config, config.timeouts.connect)?;
         let timeouts =
             StreamTimeouts { read_timeout: config.timeouts.request, response_timeout: config.timeouts.request };
         let domain = Jid::from(BareJid::from_parts(None, config.jid.domain()));

@@ -4,10 +4,16 @@
 
 use std::sync::Arc;
 
-use xenia_xmpp::{BareJid, XmppAccount, XmppUri, parse_uri};
+use xenia_xmpp::{AccountConfig, BareJid, ServerCheck, XmppAccount, XmppUri, parse_uri};
 
-use super::{XmppNetwork, convert};
-use crate::error::{Result, XeniaError};
+use super::{
+    XmppNetwork, convert,
+    session::{Reach, apply_reach},
+};
+use crate::{
+    error::{Result, XeniaError},
+    platform::ClientConfig,
+};
 
 /// What a scanned or pasted link is, for the app to offer the right next step. The app passes
 /// the link itself on (`Messenger::sign_up_with_link`, `Messenger::redeem_contact_link`,
@@ -51,6 +57,73 @@ pub fn parse_onboarding_link(text: String) -> Option<OnboardingLink> {
         XmppUri::Address { jid } => OnboardingLink::Address { address: jid.to_string() },
         XmppUri::InvitePage { host, .. } => OnboardingLink::InvitePage { host },
     })
+}
+
+/// What `Messenger::check_xmpp_server` found where an address points, for the sign-in field's
+/// mark before the password step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum XmppServerCheck {
+    /// An XMPP server that signing in would accept, with a valid certificate. `can_sign_up`: it
+    /// offers making accounts (perhaps only with an invitation).
+    Ready { can_sign_up: bool },
+    /// The text has no domain to look at yet.
+    InvalidAddress,
+    /// Something answered, but not as an XMPP server for this domain.
+    NotAServer,
+    /// The server's certificate isn't valid for the domain (expired, self-signed, another name).
+    CertificateInvalid,
+    /// The server doesn't offer a secure sign-in (TLS, a mechanism Xenia trusts).
+    Insecure,
+    /// Nothing answered: no such domain, nothing listening, or no network.
+    Unreachable,
+}
+
+/// The domain an address typed to sign in names: "luke@example.org", "xmpp:luke@example.org" or
+/// just "example.org".
+pub(crate) fn typed_domain(typed: &str) -> Option<BareJid> {
+    let typed = typed.trim().trim_start_matches("xmpp:");
+    let after_at = typed.rsplit_once('@').map_or(typed, |(_, domain)| domain);
+    let domain = after_at.split('/').next()?.trim_end_matches('.');
+    if domain.is_empty() || domain.contains(char::is_whitespace) {
+        return None;
+    }
+    BareJid::new(domain).ok().filter(|jid| jid.node().is_none())
+}
+
+/// Looks for the XMPP server of the address's domain as signing in would, without signing in.
+pub(crate) async fn check_server(config: &ClientConfig, reach: &Reach, typed: &str) -> XmppServerCheck {
+    let Some(domain) = typed_domain(typed) else { return XmppServerCheck::InvalidAddress };
+    let mut engine = AccountConfig::new(&config.data_dir, domain, Arc::new(NoSecrets));
+    apply_reach(&mut engine, config, reach);
+    match XmppAccount::check_server(&engine).await {
+        ServerCheck::Ready(features) => XmppServerCheck::Ready { can_sign_up: features.can_register },
+        ServerCheck::NotXmpp => XmppServerCheck::NotAServer,
+        ServerCheck::CertificateInvalid { message } => {
+            tracing::info!("The XMPP server's certificate isn't valid: {message}");
+            XmppServerCheck::CertificateInvalid
+        }
+        ServerCheck::Insecure { message } => {
+            tracing::info!("The XMPP server isn't secure enough: {message}");
+            XmppServerCheck::Insecure
+        }
+        ServerCheck::Unreachable { message } => {
+            tracing::debug!("No XMPP server answered: {message}");
+            XmppServerCheck::Unreachable
+        }
+    }
+}
+
+/// The check never signs in, so it has no secrets to keep.
+struct NoSecrets;
+
+impl xenia_xmpp::SecretStore for NoSecrets {
+    fn load(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn save(&self, _: &str, _: &str) -> bool {
+        false
+    }
+    fn delete(&self, _: &str) {}
 }
 
 /// An address typed to sign in: "luke@example.org", with or without "xmpp:".
@@ -169,5 +242,17 @@ mod tests {
         assert_eq!(new_address("chat.example.org", ""), Err(XeniaError::InvalidUsername));
         assert_eq!(address("xmpp:luke@example.org").expect("address").as_str(), "luke@example.org");
         assert_eq!(address("example.org"), Err(XeniaError::InvalidCredentials));
+    }
+
+    #[test]
+    fn the_server_check_looks_at_the_domain_of_whatever_is_typed() {
+        let domain = |typed: &str| typed_domain(typed).map(|jid| jid.to_string());
+        assert_eq!(domain("luke@example.org").as_deref(), Some("example.org"));
+        assert_eq!(domain(" xmpp:luke@example.org/phone ").as_deref(), Some("example.org"));
+        assert_eq!(domain("example.org").as_deref(), Some("example.org"));
+        assert_eq!(domain("luke@Example.org.").as_deref(), Some("example.org"));
+        for unusable in ["", "luke@", "@", "luke@exa mple.org", "luke@/phone"] {
+            assert_eq!(domain(unusable), None, "{unusable:?}");
+        }
     }
 }

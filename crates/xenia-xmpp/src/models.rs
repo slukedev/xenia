@@ -601,6 +601,29 @@ pub struct OmemoDevice {
     pub has_session: bool,
 }
 
+/// What [`XmppAccount::check_server`](crate::XmppAccount::check_server) found at a domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerCheck {
+    /// An XMPP server that signing in would accept.
+    Ready(ServerFeatures),
+    /// Something answered, but not as an XMPP server for the domain.
+    NotXmpp,
+    /// The server's certificate isn't valid for the domain.
+    CertificateInvalid { message: String },
+    /// The server doesn't offer what a secure sign-in needs (TLS, a SASL mechanism over it).
+    Insecure { message: String },
+    /// Nothing answered: no such domain, no server listening, or no network.
+    Unreachable { message: String },
+}
+
+/// What a server offers before signing in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerFeatures {
+    /// The server offers in-band registration (XEP-0077). Signing up may still need an
+    /// invitation, or be refused: many servers offer the feature whatever their policy.
+    pub can_register: bool,
+}
+
 /// A device that needs the person's decision before messages can be sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndecidedDevice {

@@ -156,6 +156,8 @@ pub struct Messenger {
     secrets: Arc<dyn SecretStore>,
     listener: Arc<dyn MessengerListener>,
     factory: EngineFactory,
+    /// How XMPP servers are reached (tests point it at a local server), for the server check.
+    xmpp_reach: crate::networks::xmpp::session::Reach,
     settings: DeviceSettings,
     /// The accounts in the app's order, being added ones included (they're not shown).
     slots: RwLock<Vec<Slot>>,
@@ -208,6 +210,17 @@ impl Messenger {
     /// Checks what a typed Matrix server address offers, for the sign-in screen.
     pub async fn check_matrix_server(&self, address: String) -> Result<ServerInfo> {
         run(MatrixAccount::check_server(address)).await
+    }
+
+    /// Checks where a typed XMPP address points, for the sign-in field: that its domain hosts a
+    /// reachable XMPP server with a valid certificate (found and checked as signing in would)
+    /// and whether it offers making accounts. Never signs in or sends the address, only reads
+    /// the server's stream features; answers within about ten seconds. Debounce typing in the
+    /// app: each call opens a connection.
+    pub async fn check_xmpp_server(&self, address: String) -> crate::networks::xmpp::onboarding::XmppServerCheck {
+        let config = self.config.clone();
+        let reach = self.xmpp_reach.clone();
+        run(async move { crate::networks::xmpp::onboarding::check_server(&config, &reach, &address).await }).await
     }
 
     /// Adds an account and signs in to it. It's saved only once signed in: a failure leaves
@@ -370,6 +383,27 @@ impl Messenger {
         listener: Arc<dyn MessengerListener>,
         factory: EngineFactory,
     ) -> Arc<Self> {
+        Self::with_engines(config, secrets, listener, factory, crate::networks::xmpp::session::Reach::default())
+    }
+
+    /// A Messenger whose XMPP accounts, and server checks, reach servers as `reach` says.
+    #[cfg(test)]
+    pub(crate) fn reaching(
+        config: ClientConfig,
+        secrets: Arc<dyn SecretStore>,
+        listener: Arc<dyn MessengerListener>,
+        reach: crate::networks::xmpp::session::Reach,
+    ) -> Arc<Self> {
+        Self::with_engines(config, secrets, listener, engines_reaching(reach.clone()), reach)
+    }
+
+    fn with_engines(
+        config: ClientConfig,
+        secrets: Arc<dyn SecretStore>,
+        listener: Arc<dyn MessengerListener>,
+        factory: EngineFactory,
+        xmpp_reach: crate::networks::xmpp::session::Reach,
+    ) -> Arc<Self> {
         crate::client::init_tracing();
         let lists = ListHub::new(Arc::clone(&listener));
         let publisher = lists.start();
@@ -379,6 +413,7 @@ impl Messenger {
             secrets,
             listener,
             factory,
+            xmpp_reach,
             settings: DeviceSettings::default(),
             slots: RwLock::default(),
             aside: std::sync::Mutex::default(),
