@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { MAX_BODY_BYTES, WINDOW_MS, relay, relaysFromEnvironment, replayCache, signedText } from '../lib/xmpp.js';
+import { throttle } from '../lib/throttle.js';
 
 const SECRET = 'a-long-shared-secret-for-the-test-gateway';
 const ACCOUNT = '3f2a9c1e-7b4d-4e8f-9a6b-0c1d2e3f4a5b';
@@ -37,7 +38,13 @@ function recorder(answer = () => ({ status: 200 })) {
 }
 
 function deps(send, extra = {}) {
-  return { relays, seen: replayCache(), send, now: NOW, log: quiet, ...extra };
+  return { relays, seen: replayCache(), throttle: throttle(), send, now: NOW, log: quiet, ...extra };
+}
+
+/** That an `apns-expiration` header lies about `seconds` from now. */
+function assertExpiresIn(header, seconds) {
+  const left = Number(header) - Date.now() / 1000;
+  assert.ok(left > seconds - 60 && left <= seconds, `${header} is ${left} seconds away`);
 }
 
 test('a high-priority wake-up is an alert the extension can handle, naming only the account', async () => {
@@ -47,7 +54,9 @@ test('a high-priority wake-up is an alert the extension can handle, naming only 
   assert.equal(sent.length, 1);
   assert.equal(sent[0].environment, 'sandbox');
   assert.equal(sent[0].token, TOKEN);
-  assert.deepEqual(sent[0].headers, { 'apns-topic': 'dev.xenia.matrix', 'apns-push-type': 'alert', 'apns-priority': '10' });
+  const { 'apns-expiration': expiration, ...headers } = sent[0].headers;
+  assert.deepEqual(headers, { 'apns-topic': 'dev.xenia.matrix', 'apns-push-type': 'alert', 'apns-priority': '10' });
+  assertExpiresIn(expiration, 24 * 3600);
   assert.deepEqual(sent[0].payload, {
     aps: { 'mutable-content': 1, alert: { 'loc-key': 'New Message' }, sound: 'default' },
     network: 'xmpp',
@@ -59,7 +68,10 @@ test('a normal-priority wake-up is a silent background push', async () => {
   const { sent, send } = recorder();
   await relay(signed(wake({ priority: 'normal', environment: null, account: null })), deps(send));
   assert.equal(sent[0].environment, 'production', 'production unless the device said otherwise');
-  assert.deepEqual(sent[0].headers, { 'apns-topic': 'dev.xenia.matrix', 'apns-push-type': 'background', 'apns-priority': '5' });
+  const { 'apns-expiration': expiration, ...headers } = sent[0].headers;
+  assert.deepEqual(headers, { 'apns-topic': 'dev.xenia.matrix', 'apns-push-type': 'background', 'apns-priority': '5' });
+  assertExpiresIn(expiration, 3600);
+  assert.equal(sent[0].headers['apns-collapse-id'], undefined, 'Apple keeps only the newest background push anyway');
   assert.deepEqual(sent[0].payload, { aps: { 'content-available': 1 }, network: 'xmpp' });
 });
 
@@ -93,12 +105,32 @@ test('stale, future and replayed requests are refused', async () => {
   assert.equal(sent.length, 1);
 });
 
-test('the replay cache forgets old IDs and stays bounded', () => {
+test('the replay cache forgets IDs only once they are past the window, and is full rather than forgetful', () => {
   const seen = replayCache(3);
-  assert.ok(seen.remember('a', 0));
-  assert.ok(!seen.remember('a', 1));
-  assert.ok(seen.remember('a', 2 * WINDOW_MS + 1), 'long past the window');
-  for (const id of ['b', 'c', 'd', 'e']) assert.ok(seen.remember(id, 2 * WINDOW_MS + 2));
+  assert.equal(seen.remember('a', 0), 'new');
+  assert.equal(seen.remember('a', 1), 'seen');
+  assert.equal(seen.remember('a', 2 * WINDOW_MS + 1), 'new', 'long past the window');
+  for (const id of ['b', 'c']) assert.equal(seen.remember(id, 2 * WINDOW_MS + 2), 'new');
+  assert.equal(seen.remember('d', 2 * WINDOW_MS + 3), 'full');
+  assert.equal(seen.remember('a', 2 * WINDOW_MS + 3), 'seen', 'still remembered while full');
+  assert.equal(seen.remember('d', 4 * WINDOW_MS + 2), 'new', 'room again once the oldest expire');
+});
+
+test('a full replay cache refuses wake-ups for the relay to retry, without asking Apple', async () => {
+  const { sent, send } = recorder();
+  const seen = replayCache(1);
+  assert.equal((await relay(signed(wake()), deps(send, { seen }))).status, 200);
+  assert.equal((await relay(signed(wake()), deps(send, { seen }))).status, 503);
+  assert.equal(sent.length, 1);
+});
+
+test('one device gets a limited number of wake-ups a minute, then 429 so the relay keeps it', async () => {
+  const { sent, send } = recorder();
+  const limit = throttle(2);
+  const each = () => relay(signed(wake()), deps(send, { throttle: limit }));
+  assert.deepEqual([(await each()).status, (await each()).status, (await each()).status], [200, 200, 429]);
+  assert.equal((await relay(signed(wake({ token: 'ab'.repeat(32) })), deps(send, { throttle: limit }))).status, 200, 'other devices are not held back');
+  assert.equal(sent.length, 3);
 });
 
 test('oversized, malformed and unservable requests never reach Apple', async () => {
@@ -138,6 +170,7 @@ test('relay secrets come from the environment, one per server', () => {
   assert.throws(() => relaysFromEnvironment({ XMPP_RELAY_SECRETS: 'chat.example=short' }));
   assert.throws(() => relaysFromEnvironment({ XMPP_RELAY_SECRETS: SECRET }));
   assert.throws(() => relaysFromEnvironment({ XMPP_RELAY_SECRETS: `bad key=${SECRET}` }));
+  assert.throws(() => relaysFromEnvironment({ XMPP_RELAY_SECRETS: `chat.example=${SECRET},chat.example=${SECRET}x` }), /twice/);
 });
 
 test('the endpoint answers 503 until it has a key and relay secrets, so relays keep their devices', async () => {
@@ -153,7 +186,10 @@ test('the endpoint answers 503 until it has a key and relay secrets, so relays k
   try {
     const health = await call({ method: 'GET' });
     assert.deepEqual([health.code, health.sent], [200, { gateway: 'xenia', network: 'xmpp', configured: false }]);
-    assert.equal((await call({ method: 'POST', body: signed(wake()).body })).code, 503);
+    const json = { 'content-type': 'application/json' };
+    assert.equal((await call({ method: 'POST', headers: json, body: signed(wake()).body })).code, 503);
+    assert.equal((await call({ method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(signed(wake()).body) })).code, 415);
+    assert.equal((await call({ method: 'POST', body: signed(wake()).body })).code, 415);
     assert.equal((await call({ method: 'PUT' })).code, 405);
   } finally {
     process.env = saved;

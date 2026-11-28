@@ -7,7 +7,8 @@
 // message from the account's archive itself.
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { TOPIC, accountOf, isDeadToken } from './gateway.js';
+import { ALERT_TTL_SECONDS, TOPIC, WAKE_TTL_SECONDS, accountOf, isDeadToken } from './gateway.js';
+import { expiresIn } from './apns.js';
 
 /** What the signature starts with, so it can't be taken for a signature over anything else. */
 export const SIGNATURE_CONTEXT = 'quark-push-v1';
@@ -22,8 +23,9 @@ export const MAX_BODY_BYTES = 2048;
 /** How far a request's time may be from ours. Relays sign each request as they send it. */
 export const WINDOW_MS = 5 * 60_000;
 
-/** Request IDs remembered per instance, to refuse a replay within the window. */
-const MAX_SEEN = 10_000;
+/** Request IDs remembered per instance, to refuse a replay within the window: an ID stays for
+ *  twice the window, so this allows about 40 wake-ups a second per instance. */
+export const MAX_SEEN = 50_000;
 
 /** Shared secrets shorter than this are too easy to guess. */
 const MIN_SECRET_LENGTH = 32;
@@ -50,6 +52,7 @@ export function relaysFromEnvironment(env = process.env) {
     const secret = pair.slice(split + 1);
     if (split < 1 || !KEY_ID.test(keyID)) throw new Error('XMPP_RELAY_SECRETS: each entry is key_id=secret');
     if (secret.length < MIN_SECRET_LENGTH) throw new Error(`XMPP_RELAY_SECRETS: the secret for ${keyID} is shorter than ${MIN_SECRET_LENGTH} characters`);
+    if (relays.has(keyID)) throw new Error(`XMPP_RELAY_SECRETS: ${keyID} is listed twice`);
     relays.set(keyID, secret);
   }
   return relays;
@@ -72,19 +75,22 @@ function sameSignature(given, expected) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** Request IDs seen recently, with when each can be forgotten. */
+/** Request IDs seen recently, with when each can be forgotten. An ID is never forgotten before
+ *  then: when the cache is full, new requests are refused instead. */
 export function replayCache(limit = MAX_SEEN) {
   const seen = new Map();
   return {
-    /** False when `id` was seen within the window; otherwise remembers it. */
+    /** 'new' (and remembers `id`), 'seen' within the window, or 'full'. */
     remember(id, now) {
+      // In order of arrival, so of expiry too: the expired ones are at the front.
       for (const [old, until] of seen) {
-        if (until > now && seen.size < limit) break;
+        if (until > now) break;
         seen.delete(old);
       }
-      if (seen.has(id)) return false;
+      if (seen.has(id)) return 'seen';
+      if (seen.size >= limit) return 'full';
       seen.set(id, now + 2 * WINDOW_MS);
-      return true;
+      return 'new';
     },
   };
 }
@@ -124,6 +130,7 @@ export function apnsWake(body) {
       'apns-push-type': high ? 'alert' : 'background',
       // Background pushes must go out at 5; Apple refuses them at 10.
       'apns-priority': high ? '10' : '5',
+      'apns-expiration': expiresIn(high ? ALERT_TTL_SECONDS : WAKE_TTL_SECONDS),
     },
     payload: high
       ? { aps: { 'mutable-content': 1, alert: { 'loc-key': 'New Message' }, sound: 'default' }, ...custom }
@@ -134,14 +141,15 @@ export function apnsWake(body) {
 /**
  * Handles one relay request. `request` is `{ body, signature, size }`: the parsed JSON body, the
  * `X-Quark-Signature` header and the body's length in bytes. `deps` holds `relays` (from
- * `relaysFromEnvironment`), `seen` (a `replayCache`), `send(request)`, which delivers to APNs and
- * resolves to `{ status, reason }` or throws on a network failure, and optionally `now` and `log`.
+ * `relaysFromEnvironment`), `seen` (a `replayCache`), `throttle` (see throttle.js), `send(request)`,
+ * which delivers to APNs and resolves to `{ status, reason }` or throws on a network failure, and
+ * optionally `now` and `log`.
  *
  * Resolves to the HTTP status and body for the relay: 200 when Apple took it, 410 when the token is
- * dead (the relay drops the device), 429 to slow down, 502 to try again later, and 4xx for
- * requests that will never work.
+ * dead (the relay drops the device), 429 to slow down, 502 or 503 to try again later, and other 4xx
+ * for requests that will never work.
  */
-export async function relay(request, { relays, seen, send, now = Date.now(), log = console }) {
+export async function relay(request, { relays, seen, throttle, send, now = Date.now(), log = console }) {
   if (!(request.size <= MAX_BODY_BYTES)) return { status: 413, body: { error: 'Too large' } };
   const body = request.body;
   if (!wellFormed(body)) return { status: 400, body: { error: 'Malformed wake-up' } };
@@ -154,10 +162,16 @@ export async function relay(request, { relays, seen, send, now = Date.now(), log
   if (Math.abs(now - body.ts) > WINDOW_MS || !REQUEST_ID.test(body.id)) {
     return { status: 401, body: { error: 'Stale or malformed request' } };
   }
-  if (!seen.remember(`${body.key}:${body.id}`, now)) return { status: 409, body: { error: 'Already handled' } };
+  const seenBefore = seen.remember(`${body.key}:${body.id}`, now);
+  if (seenBefore === 'seen') return { status: 409, body: { error: 'Already handled' } };
+  if (seenBefore === 'full') {
+    log.error('The replay cache is full; refusing wake-ups until it empties');
+    return { status: 503, body: { error: 'Too many wake-ups; try again shortly' } };
+  }
 
   const wake = apnsWake(body);
   if (wake.status) return { status: wake.status, body: { error: wake.error } };
+  if (!throttle.allow(wake.token, now)) return { status: 429, body: { error: 'Too many wake-ups for this device' } };
   try {
     const { status, reason } = await send(wake);
     if (status === 200) return { status: 200, body: { ok: true } };
