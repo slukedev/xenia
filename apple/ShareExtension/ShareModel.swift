@@ -65,6 +65,17 @@ final class ShareModel {
         phase == .ready && selected != nil && !isSending && !(content?.pieces.isEmpty ?? true)
     }
 
+    /// Whether the app can take over a failed share. An XMPP account sends from here or not at
+    /// all: only one process can hold its session, and the app sends from its own composer.
+    var canSendLater: Bool {
+        guard let target = selected else { return false }
+        return network(of: target) != .xmpp
+    }
+
+    private func network(of target: ShareTarget) -> Network? {
+        accounts.first { $0.id == target.accountId }?.network
+    }
+
     /// Once something has gone, the share can't change: trying again sends the rest of it.
     var isCommitted: Bool { isSending || pending != nil }
 
@@ -172,7 +183,12 @@ final class ShareModel {
                 isSending = false
                 // Nothing went yet: the choice and the message can still change.
                 if share.nothingSent() { pending = nil }
-                failure = Copy.error(error)
+                // An XMPP account that can't connect from here is most often busy in the app.
+                if network(of: target) == .xmpp, case .ServerUnreachable? = error as? XeniaError {
+                    failure = ShareCopy.accountBusy
+                } else {
+                    failure = Copy.error(error)
+                }
             }
         }
     }

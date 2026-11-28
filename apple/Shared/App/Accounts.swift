@@ -32,6 +32,23 @@ extension EncryptionState {
     }
 }
 
+/// The lock on a conversation's header: closed when it's end-to-end encrypted, open when it's
+/// known not to be, and nothing while that's still being worked out.
+struct EncryptionLock: Equatable {
+    let isClosed: Bool
+
+    init?(_ state: EncryptionState?) {
+        switch state {
+        case .encrypted?: isClosed = true
+        case .notEncrypted?, .unavailable?: isClosed = false
+        case .unknown?, nil: return nil
+        }
+    }
+
+    var symbol: String { isClosed ? "lock.fill" : "lock.open.fill" }
+    var label: String { isClosed ? AccountsCopy.encrypted : AccountsCopy.notEncrypted }
+}
+
 extension AccountInfo {
     nonisolated var isSignedIn: Bool { state == .signedIn }
 

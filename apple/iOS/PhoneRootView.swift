@@ -204,6 +204,7 @@ private struct PhoneConversationScreen: View {
 
     @Environment(AppModel.self) private var model
     @State private var showingMentions = false
+    @State private var showingEncryption = false
     @State private var chosenMention: MentionDestination?
 
     var body: some View {
@@ -224,13 +225,11 @@ private struct PhoneConversationScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Button {
+                ConversationHeader(room: room, encryption: model.encryptionState(ref)) {
                     model.navigation.path.append(.info(ref))
-                } label: {
-                    ConversationHeader(room: room, encryption: model.encryptionState(ref))
+                } openEncryption: {
+                    showingEncryption = true
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("\(room?.name ?? ""), Details"))
             }
             if room?.isInvite != true {
                 if account?.capabilities.threads == true {
@@ -279,6 +278,10 @@ private struct PhoneConversationScreen: View {
             .environment(\.accountID, ref.accountId)
             .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $showingEncryption) {
+            EncryptionSummary(ref: ref)
+                .presentationDetents([.medium, .large])
+        }
         .continuesOnOtherDevices(room)
         .onAppear { model.pushNotificationContext() }
     }
@@ -296,37 +299,60 @@ private struct PhoneConversationScreen: View {
 }
 
 /// As in Messages: the photo, and under it the name on a little glass pill, so it reads over
-/// bubbles scrolling beneath. A lock that's open says the conversation isn't end-to-end encrypted.
+/// bubbles scrolling beneath. The photo and name open Details; the lock on the pill, closed or
+/// open, opens the conversation's encryption.
 private struct ConversationHeader: View {
     let room: ConversationSummary?
     let encryption: EncryptionState?
+    let openDetails: () -> Void
+    let openEncryption: () -> Void
 
     @Environment(AppModel.self) private var model
 
     var body: some View {
         VStack(spacing: -4) {
             if let room {
-                ConversationAvatar(room: room, size: Theme.Metrics.headerAvatar + 8)
-                    .environment(\.showsAccountBadges, model.hasSeveralAccounts)
-                    .zIndex(1)
-            }
-            HStack(spacing: 3) {
-                if encryption?.isKnownUnencrypted == true {
-                    Image(systemName: "lock.open.fill")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel(Text(AccountsCopy.notEncrypted))
+                Button(action: openDetails) {
+                    ConversationAvatar(room: room, size: Theme.Metrics.headerAvatar + 8)
+                        .environment(\.showsAccountBadges, model.hasSeveralAccounts)
                 }
-                Text(room?.name ?? "")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                Image(systemName: "chevron.forward")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(.secondary)
+                .buttonStyle(.plain)
+                .accessibilityHidden(true)
+                .zIndex(1)
+            }
+            HStack(spacing: 0) {
+                if let lock = EncryptionLock(encryption) {
+                    Button(action: openEncryption) {
+                        Image(systemName: lock.symbol)
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 8)
+                            .padding(.trailing, 3)
+                            .padding(.vertical, 3)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(lock.label))
+                    .accessibilityHint(Text(EncryptionCopy.title))
+                }
+                Button(action: openDetails) {
+                    HStack(spacing: 3) {
+                        Text(room?.name ?? "")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.forward")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.leading, EncryptionLock(encryption) == nil ? 8 : 0)
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 3)
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("\(room?.name ?? ""), Details"))
             }
             .foregroundStyle(.primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
             .glassEffect(.regular, in: .capsule)
         }
         .frame(maxWidth: 220)

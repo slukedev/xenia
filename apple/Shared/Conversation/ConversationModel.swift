@@ -326,16 +326,80 @@ final class ConversationModel {
         }
         Task {
             await controller.setTyping(typing: false)
-            do {
+            await attempt {
                 if let editID {
                     try await controller.edit(rowId: editID, message: message)
                 } else {
                     try await controller.send(message: message, replyTo: replyID)
                 }
-            } catch {
-                fail(error)
-                giveBack(typed)
+            } giveBack: { [weak self] in
+                self?.giveBack(typed)
             }
+        }
+    }
+
+    // MARK: New devices
+
+    /// Devices of people in the conversation (or mine) that appeared since I last decided, which
+    /// held up a send: shown with Accept and Verify before it goes.
+    struct NewDevices: Identifiable {
+        let id = UUID()
+        let identities: [EncryptionIdentity]
+    }
+
+    var newDevices: NewDevices?
+    /// What new devices held up: sent again once they're decided, given back if not.
+    @ObservationIgnored private var held: (send: () async throws -> Void, giveBack: () -> Void)?
+    @ObservationIgnored private var newDevicesDecided = false
+
+    /// Sends; a send held up by new devices waits for the person to decide on them, and any other
+    /// failure says what happened and gives back what was being sent. Nothing goes unencrypted
+    /// in its place: the core refuses that itself.
+    private func attempt(_ send: @escaping () async throws -> Void, giveBack: @escaping () -> Void) async {
+        do {
+            try await send()
+        } catch XeniaError.UndecidedDevices(let identities) {
+            if let earlier = held {
+                // Two sends held up at once go out together, in order, after the sheet that's
+                // already up. Devices only the second one met are asked about when it's tried.
+                var earlierSent = false
+                held = (
+                    {
+                        if !earlierSent {
+                            try await earlier.send()
+                            earlierSent = true
+                        }
+                        try await send()
+                    },
+                    {
+                        if !earlierSent { earlier.giveBack() }
+                        giveBack()
+                    }
+                )
+            } else {
+                held = (send, giveBack)
+                newDevicesDecided = false
+                newDevices = NewDevices(identities: identities)
+            }
+        } catch {
+            fail(error)
+            giveBack()
+        }
+    }
+
+    /// Every new device has an answer: the held send goes once the sheet is gone.
+    func decidedNewDevices() {
+        newDevicesDecided = true
+    }
+
+    /// The New Devices sheet closed.
+    func closedNewDevices() {
+        guard let held else { return }
+        self.held = nil
+        if newDevicesDecided {
+            Task { await attempt(held.send, giveBack: held.giveBack) }
+        } else {
+            held.giveBack()
         }
     }
 
@@ -391,14 +455,15 @@ final class ConversationModel {
                 return
             }
             Self.log.info("Sending \(attachment.filename, privacy: .private) (\(attachment.mimetype, privacy: .public))")
-            do {
+            // Queued or refused, the core no longer needs the temporary copy; held up by new
+            // devices, it's kept until they're decided.
+            await attempt {
                 try await controller.sendAttachment(attachment: attachment, replyTo: replyID)
-            } catch {
-                Self.log.error("Sending an attachment failed: \(String(describing: error), privacy: .private)")
-                fail(error)
+                AttachmentMaker.remove(attachment)
+            } giveBack: {
+                Self.log.error("An attachment wasn't sent")
+                AttachmentMaker.remove(attachment)
             }
-            // Queued or refused, the core no longer needs the temporary copy.
-            AttachmentMaker.remove(attachment)
         }
     }
 

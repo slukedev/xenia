@@ -98,6 +98,9 @@ struct AccountPage: View {
                     if account.isSignedIn, account.capabilities.displayName {
                         Section { DisplayNameRow(account: account) }
                     }
+                    if account.isSignedIn, account.network == .xmpp {
+                        Section { ShareContactRow(account: account) }
+                    }
                     securitySection(account)
                     if account.isSignedIn, account.capabilities.notificationKeywords {
                         KeywordsSection(account: account)

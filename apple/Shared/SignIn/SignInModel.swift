@@ -159,9 +159,6 @@ final class SignInModel {
 }
 
 /// The XMPP sign-in form: an address and a password; the server is found from the address.
-///
-/// Creating an account on the server, invitation links and QR codes slot in beside `signIn` as
-/// the core offers them (`XMPPOnboarding`).
 @Observable
 final class XMPPSignInModel {
     let purpose: SignInPurpose
@@ -219,12 +216,4 @@ final class XMPPSignInModel {
             return nil
         }
     }
-}
-
-/// What the XMPP sign-in offers besides an address and password. Off until the core can do
-/// each: account creation on the server (in-band registration and invitation tokens) and
-/// scanning an onboarding QR code.
-enum XMPPOnboarding {
-    static let canCreateAccount = false
-    static let canScanCode = false
 }

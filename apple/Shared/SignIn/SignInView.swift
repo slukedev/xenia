@@ -3,13 +3,20 @@ import SwiftUI
 
 /// The first launch, with no accounts: Xenia, and the networks to add one from.
 struct WelcomeView: View {
+    @Environment(AppModel.self) private var model
+
     var body: some View {
+        @Bindable var navigation = model.navigation
         NavigationStack {
             AddAccountView(isWelcome: true) { _ in }
         }
         #if os(macOS)
         .frame(minWidth: 480, minHeight: 560)
         #endif
+        // An invitation opened from another app before there's an account.
+        .sheet(item: $navigation.sheet) { sheet in
+            SheetContent(sheet: sheet)
+        }
     }
 }
 
@@ -232,6 +239,9 @@ struct XMPPSignInForm: View {
     @Environment(AppModel.self) private var model
     @FocusState private var focus: Field?
     @State private var signedIn = 0
+    @State private var creating: SignUpPrefill?
+    @State private var usingCode = false
+    @State private var code: String?
 
     enum Field { case address, password }
 
@@ -274,12 +284,39 @@ struct XMPPSignInForm: View {
             }
         } footer: {
             if !form.isAccountFixed {
-                XMPPOnboardingButtons()
+                XMPPOnboardingButtons {
+                    creating = SignUpPrefill(server: form.server ?? "")
+                } useCode: {
+                    focus = nil
+                    usingCode = true
+                }
             }
         }
         .animation(Theme.Motion.contentFade, value: form.server)
         .sensoryFeedback(.success, trigger: signedIn)
         .defaultFocus($focus, form.isAccountFixed ? .password : .address)
+        .navigationDestination(item: $creating) { prefill in
+            CreateAccountForm(form: CreateAccountModel(prefill: prefill), done: done)
+        }
+        .sheet(isPresented: $usingCode, onDismiss: followCode) {
+            CodeSheet { raw in
+                code = raw
+                usingCode = false
+            }
+        }
+    }
+
+    /// Once the code's sheet is gone: an invitation to make an account continues here; anything
+    /// else (a contact to add, a chat to open) goes to the app, which closes Add Account to ask.
+    private func followCode() {
+        guard let raw = code, let parsed = OnboardingRoute.parse(raw) else { return }
+        code = nil
+        let accounts = model.accounts.filter { $0.network == .xmpp && $0.isSignedIn }.map(\.id)
+        if case .createAccount(let prefill) = OnboardingRoute.route(parsed.link, raw: parsed.raw, accounts: accounts) {
+            creating = prefill
+        } else {
+            Task { await model.links.openOnboarding(parsed.raw) }
+        }
     }
 
     private func submit() {
@@ -293,19 +330,20 @@ struct XMPPSignInForm: View {
     }
 }
 
-/// Create Account and Scan Code under the XMPP sign-in, as the core offers them.
+/// Create Account, and an invitation's code: scanned on iPhone; pasted, dropped or read from an
+/// image on the Mac.
 private struct XMPPOnboardingButtons: View {
-    @State private var isCreating = false
-    @State private var isScanning = false
+    let createAccount: () -> Void
+    let useCode: () -> Void
 
     var body: some View {
         VStack(spacing: Theme.Spacing.m) {
-            if XMPPOnboarding.canCreateAccount {
-                Button(AccountsCopy.createAccount) { isCreating = true }
-            }
-            if XMPPOnboarding.canScanCode {
-                Button(AccountsCopy.scanCode, systemImage: "qrcode.viewfinder") { isScanning = true }
-            }
+            Button(AccountsCopy.createAccount, action: createAccount)
+            #if os(iOS)
+            Button(AccountsCopy.scanCode, systemImage: "qrcode.viewfinder", action: useCode)
+            #else
+            Button(OnboardingCopy.useInvitation, action: useCode)
+            #endif
         }
         .font(.footnote)
         .buttonStyle(.borderless)
@@ -314,9 +352,12 @@ private struct XMPPOnboardingButtons: View {
 
 // MARK: - Shared form pieces
 
-/// A sign-in page: the network's mark, the fields, what went wrong, and Sign In.
-private struct SignInPage<Fields: View, Footer: View>: View {
+/// A sign-in page: the network's mark, the fields, what went wrong, and Sign In (or the
+/// page's own action).
+struct SignInPage<Fields: View, Footer: View>: View {
     let network: Network
+    var title: String?
+    var submitTitle = AccountsCopy.signIn
     let error: String?
     let isSigningIn: Bool
     let canSubmit: Bool
@@ -342,7 +383,7 @@ private struct SignInPage<Fields: View, Footer: View>: View {
                         .transition(.opacity)
                 }
                 #if os(macOS)
-                SignInButton(isSigningIn: isSigningIn, canSubmit: canSubmit, action: submit)
+                SignInButton(title: submitTitle, isSigningIn: isSigningIn, canSubmit: canSubmit, action: submit)
                     .padding(.top, Theme.Spacing.xxl)
                 #endif
                 footer
@@ -357,20 +398,20 @@ private struct SignInPage<Fields: View, Footer: View>: View {
         .scrollDismissesKeyboard(.interactively)
         .scrollBounceBehavior(.basedOnSize)
         .background(Color.groupedBackground)
-        .navigationTitle(AccountsCopy.networkName(network))
+        .navigationTitle(title ?? AccountsCopy.networkName(network))
         .inlineTitle()
         .sensoryFeedback(trigger: error) { _, new in new == nil ? nil : .error }
         #if os(iOS)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                SignInButton(isSigningIn: isSigningIn, canSubmit: canSubmit, action: submit)
+                SignInButton(title: submitTitle, isSigningIn: isSigningIn, canSubmit: canSubmit, action: submit)
             }
         }
         #endif
     }
 }
 
-private struct FieldCard<Content: View>: View {
+struct FieldCard<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -387,7 +428,7 @@ private struct FieldCard<Content: View>: View {
     }
 }
 
-private struct FieldRow<Field: View>: View {
+struct FieldRow<Field: View>: View {
     let label: String
     @ViewBuilder let field: Field
 
@@ -505,6 +546,7 @@ private struct ServerStatusGlyph: View {
 }
 
 private struct SignInButton: View {
+    let title: String
     let isSigningIn: Bool
     let canSubmit: Bool
     let action: () -> Void
@@ -512,7 +554,7 @@ private struct SignInButton: View {
     var body: some View {
         Button(action: action) {
             ZStack {
-                Text(AccountsCopy.signIn).opacity(isSigningIn ? 0 : 1)
+                Text(title).opacity(isSigningIn ? 0 : 1)
                 if isSigningIn {
                     ProgressView()
                         .controlSize(.small)
@@ -531,11 +573,11 @@ private struct SignInButton: View {
         #endif
         .disabled(!canSubmit)
         .keyboardShortcut(.defaultAction)
-        .accessibilityLabel(Text(AccountsCopy.signIn))
+        .accessibilityLabel(Text(title))
     }
 }
 
-private extension View {
+extension View {
     func signInFieldStyle() -> some View {
         self
             .autocorrectionDisabled()

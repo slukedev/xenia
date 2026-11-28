@@ -38,6 +38,10 @@ struct SheetContent: View {
             AddAccountSheet()
         case .signInAgain(let id):
             SignInAgainView(accountID: id)
+        case .createXMPPAccount(let prefill):
+            CreateAccountSheet(prefill: prefill)
+        case .encryptionDevices(let ref):
+            DevicesSheet(ref: ref)
         }
     }
 }
