@@ -170,6 +170,9 @@ final class XMPPSignInModel {
         didSet { if password != oldValue { error = nil } }
     }
     private(set) var isSigningIn = false
+    /// Whether the address's domain hosts an XMPP server Xenia can sign in to, checked as the
+    /// address is typed.
+    private(set) var serverCheck: SignInModel.ServerCheck = .idle
     var error: String?
 
     init(purpose: SignInPurpose = .add, address: String = "") {
@@ -178,6 +181,43 @@ final class XMPPSignInModel {
     }
 
     var isAccountFixed: Bool { purpose != .add }
+
+    /// Checks the domain after a pause in typing. Run it as a task keyed by `server`, so a new
+    /// domain cancels the check of the one before; the core's check signs in to nothing.
+    func checkServer(with messenger: Messenger) async {
+        guard let domain = server else {
+            serverCheck = .idle
+            return
+        }
+        serverCheck = .checking
+        do {
+            try await Task.sleep(for: .milliseconds(400))
+        } catch {
+            return  // The domain changed while waiting.
+        }
+        let result = await messenger.checkXmppServer(address: domain)
+        // The core's check doesn't stop when the task is cancelled: an answer about an earlier
+        // domain must not replace the current one's.
+        guard !Task.isCancelled, domain == server else { return }
+        serverCheck = Self.checkState(for: result, domain: domain)
+    }
+
+    /// The mark and words for what the check found. A server that answered that it can't be
+    /// used blocks signing in; one that couldn't be reached (offline, say) gets to try.
+    static func checkState(for result: XmppServerCheck, domain: String) -> SignInModel.ServerCheck {
+        switch result {
+        case .ready: .ready
+        case .invalidAddress: .idle
+        case .notAServer: .problem(OnboardingCopy.notAnXMPPServer(domain), blocksSignIn: true)
+        case .certificateInvalid: .problem(OnboardingCopy.invalidCertificate, blocksSignIn: true)
+        case .insecure: .problem(OnboardingCopy.insecureServer, blocksSignIn: true)
+        case .unreachable: .problem(OnboardingCopy.unreachableServer(domain), blocksSignIn: false)
+        }
+    }
+
+    private var isProblem: Bool {
+        if case .problem(_, blocksSignIn: true) = serverCheck { true } else { false }
+    }
 
     /// "luke@example.org": the part after the @, once there is one.
     var server: String? { Self.domain(of: address) }
@@ -191,7 +231,7 @@ final class XMPPSignInModel {
     }
 
     var canSubmit: Bool {
-        !isSigningIn && server != nil && !password.isEmpty
+        !isSigningIn && server != nil && !password.isEmpty && !isProblem
     }
 
     func signIn(model: AppModel) async -> AccountInfo? {
