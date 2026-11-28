@@ -163,11 +163,10 @@ impl GcmStream {
             self.ghash.update(&[block]);
             self.pending.clear();
         }
-        let whole = data.len() - data.len() % 16;
-        let blocks: Vec<ghash::Block> =
-            data[..whole].chunks_exact(16).map(|c| ghash::Block::try_from(c).unwrap_or_default()).collect();
+        let (chunks, rest) = data.as_chunks::<16>();
+        let blocks: Vec<ghash::Block> = chunks.iter().map(|c| ghash::Block::from(*c)).collect();
         self.ghash.update(&blocks);
-        self.pending.extend_from_slice(&data[whole..]);
+        self.pending.extend_from_slice(rest);
     }
 
     pub fn encrypt(&mut self, buf: &mut [u8]) {
