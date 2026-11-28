@@ -268,7 +268,7 @@ extension Copy {
     // MARK: Renaming
 
     static let renameEllipsis = String(localized: "Rename…")
-    static let rename = String(localized: "Rename", comment: "Saves a conversation's new name")
+    static let rename = String(localized: "Rename")
     static let renameTitle = String(localized: "Rename Conversation")
     static let renamePlaceholder = String(localized: "Name")
     /// Renaming an XMPP contact, or a group someone else owns, changes only what I call it.
