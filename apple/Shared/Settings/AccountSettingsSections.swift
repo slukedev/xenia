@@ -8,6 +8,8 @@ import UniformTypeIdentifiers
 
 /// People whose messages and invitations don't reach you, with Unblock.
 struct BlockedPeopleSections: View {
+    let account: AccountInfo
+
     @Environment(AppModel.self) private var model
     @State private var people: [Person]?
     @State private var failed = false
@@ -52,8 +54,8 @@ struct BlockedPeopleSections: View {
 
     private func load() async {
         do {
-            people = try await model.client.blockedPeople()
-            model.blockedCount = people?.count
+            people = try await model.messenger.blockedPeople(accountId: account.id)
+            model.blockedCounts[account.id] = people?.count
         } catch {
             failed = true
         }
@@ -64,9 +66,9 @@ struct BlockedPeopleSections: View {
         Task {
             defer { unblocking = nil }
             do {
-                try await model.client.unblock(userId: person.userId)
+                try await model.messenger.unblock(accountId: account.id, userId: person.userId)
                 withAnimation(Theme.Motion.row) { people?.removeAll { $0.userId == person.userId } }
-                model.blockedCount = people?.count
+                model.blockedCounts[account.id] = people?.count
             } catch {
                 self.error = Copy.error(error)
             }
@@ -79,11 +81,16 @@ struct BlockedPeopleSections: View {
 /// Words that notify like a mention. They live in the account's push rules, so every device
 /// (and every Matrix app) follows them.
 struct KeywordsSection: View {
+    let account: AccountInfo
+
     @Environment(AppModel.self) private var model
     @State private var keywords: [String]?
     @State private var newWord = ""
     @State private var error: String?
     @FocusState private var adding: Bool
+
+    /// Keywords live in a Matrix account's push rules.
+    private var matrix: MatrixAccount? { model.matrix(account.id) }
 
     var body: some View {
         Section {
@@ -122,7 +129,7 @@ struct KeywordsSection: View {
             Text("Get notified when a message contains these words.")
         }
         .task {
-            keywords = (try? await model.client.notificationKeywords()) ?? []
+            keywords = (try? await model.matrix(account.id)?.notificationKeywords()) ?? []
         }
         .errorAlert("Couldn’t Change Keywords", message: $error)
     }
@@ -137,7 +144,7 @@ struct KeywordsSection: View {
         withAnimation(Theme.Motion.row) { keywords = ((keywords ?? []) + [word]).sorted { $0.lowercased() < $1.lowercased() } }
         adding = true
         Task {
-            do { try await model.client.addNotificationKeyword(keyword: word) } catch {
+            do { try await matrix?.addNotificationKeyword(keyword: word) } catch {
                 withAnimation(Theme.Motion.row) { keywords?.removeAll { $0 == word } }
                 self.error = Copy.error(error)
             }
@@ -147,9 +154,9 @@ struct KeywordsSection: View {
     private func remove(_ word: String) {
         withAnimation(Theme.Motion.row) { keywords?.removeAll { $0 == word } }
         Task {
-            do { try await model.client.removeNotificationKeyword(keyword: word) } catch {
+            do { try await matrix?.removeNotificationKeyword(keyword: word) } catch {
                 self.error = Copy.error(error)
-                keywords = try? await model.client.notificationKeywords()
+                keywords = try? await matrix?.notificationKeywords()
             }
         }
     }
@@ -211,7 +218,7 @@ struct StorageSection: View {
         Task {
             defer { clearing = false }
             do {
-                try await model.client.clearMediaCache()
+                try await model.messenger.clearMediaCache()
                 model.media.clear()
                 model.linkPreviews.clear()
                 cleared = true
@@ -228,6 +235,7 @@ struct StorageSection: View {
 /// Your photo, with Choose Photo and Remove Photo. The chosen image is cropped square and scaled
 /// to 512 px before it's sent.
 struct ProfilePhotoButton: View {
+    let account: AccountInfo
     let size: CGFloat
     @Environment(AppModel.self) private var model
     @State private var picking = false
@@ -237,7 +245,7 @@ struct ProfilePhotoButton: View {
     @State private var error: String?
 
     var body: some View {
-        if let account = model.account {
+        if account.capabilities.profilePhoto {
             Menu {
                 #if os(iOS)
                 Button("Choose Photo…", systemImage: "photo.on.rectangle") { picking = true }
@@ -248,7 +256,7 @@ struct ProfilePhotoButton: View {
                     Button("Remove Photo", systemImage: "trash", role: .destructive, action: remove)
                 }
             } label: {
-                AvatarView(name: account.displayName ?? account.userId, seed: account.userId, url: account.avatarUrl, size: size)
+                AvatarView(name: account.displayName ?? account.displayTitle, seed: account.seed, url: account.avatarUrl, size: size, account: account.id)
                     .overlay {
                         if uploading {
                             Circle().fill(.black.opacity(0.35))
@@ -295,6 +303,8 @@ struct ProfilePhotoButton: View {
                 }
             }
             .errorAlert("Couldn’t Change Your Photo", message: $error)
+        } else {
+            AvatarView(name: account.displayName ?? account.displayTitle, seed: account.seed, url: account.avatarUrl, size: size, account: account.id)
         }
     }
 
@@ -308,14 +318,14 @@ struct ProfilePhotoButton: View {
             error = String(localized: "Xenia couldn’t read that image.")
             return
         }
-        do { try await model.client.setAvatar(data: jpeg, mimetype: "image/jpeg") } catch { self.error = Copy.profilePhotoError(error) }
+        do { try await model.messenger.setAvatar(accountId: account.id, data: jpeg, mimetype: "image/jpeg") } catch { self.error = Copy.profilePhotoError(error) }
     }
 
     private func remove() {
         uploading = true
         Task {
             defer { uploading = false }
-            do { try await model.client.removeAvatar() } catch { self.error = Copy.profilePhotoError(error) }
+            do { try await model.messenger.removeAvatar(accountId: account.id) } catch { self.error = Copy.profilePhotoError(error) }
         }
     }
 }

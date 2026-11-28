@@ -167,7 +167,7 @@ struct VerificationView: View {
             case .ended?:
                 if !verification.isIncoming {
                     primary("Try Again") {
-                        model.verify(verification.kind, fromSettings: verification.fromSettings)
+                        model.verify(verification.kind, account: verification.accountID, fromSettings: verification.fromSettings)
                     }
                 }
                 secondary("Close") { dismiss() }

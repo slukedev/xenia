@@ -1,153 +1,212 @@
 import XeniaCore
 import SwiftUI
 
-/// Sign In to Xenia: username and password first, the server one tap away and checked live.
-struct SignInView: View {
-    let endedReason: SignOutReason?
-
-    @State private var form = SignInModel(server: AppEnvironment.defaultServer)
-
+/// The first launch, with no accounts: Xenia, and the networks to add one from.
+struct WelcomeView: View {
     var body: some View {
-        SignInForm(form: form, endedReason: endedReason)
+        NavigationStack {
+            AddAccountView(isWelcome: true) { _ in }
+        }
+        #if os(macOS)
+        .frame(minWidth: 480, minHeight: 560)
+        #endif
     }
 }
 
-private struct SignInForm: View {
-    @Bindable var form: SignInModel
-    let endedReason: SignOutReason?
+/// Add Account, from Settings or the welcome screen: Matrix or XMPP, as Mail asks which kind.
+struct AddAccountSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            AddAccountView(isWelcome: false) { account in
+                dismiss()
+                model.navigation.page = account.id
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", role: .cancel) { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(width: 460, height: 520)
+        #endif
+    }
+}
+
+/// The networks to add an account from, each pushing its own sign-in.
+struct AddAccountView: View {
+    let isWelcome: Bool
+    let added: (AccountInfo) -> Void
+
+    var body: some View {
+        Form {
+            if isWelcome {
+                Section {
+                    VStack(spacing: Theme.Spacing.m) {
+                        Image("Logo")
+                            .resizable()
+                            .frame(width: 76, height: 76)
+                            .clipShape(.rect(cornerRadius: 76 * 0.225, style: .continuous))
+                            .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+                            .accessibilityHidden(true)
+                        Text(AccountsCopy.welcomeTitle)
+                            .font(.largeTitle.bold())
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, Theme.Spacing.l)
+                    .listRowBackground(Color.clear)
+                }
+            }
+            Section {
+                ForEach([Network.matrix, .xmpp], id: \.self) { network in
+                    NavigationLink(value: network) {
+                        HStack(spacing: Theme.Spacing.m) {
+                            NetworkGlyph(network: network, side: 36)
+                            Text(AccountsCopy.networkName(network))
+                                .font(.title3.weight(.semibold))
+                        }
+                        .padding(.vertical, Theme.Spacing.xxs)
+                    }
+                }
+            } header: {
+                if isWelcome { Text(AccountsCopy.addAccount) }
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle(isWelcome ? "" : AccountsCopy.addAccount)
+        .inlineTitle()
+        .navigationDestination(for: Network.self) { network in
+            switch network {
+            case .matrix: MatrixSignInForm(form: SignInModel(server: AppEnvironment.defaultServer), done: added)
+            case .xmpp: XMPPSignInForm(form: XMPPSignInModel(), done: added)
+            }
+        }
+    }
+}
+
+/// Sign In Again for an account its server signed out: the same form, with who it is filled in.
+struct SignInAgainView: View {
+    let accountID: AccountId
 
     @Environment(AppModel.self) private var model
-    @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let account = model.account(accountID) {
+                    switch account.network {
+                    case .matrix:
+                        MatrixSignInForm(
+                            form: SignInModel(
+                                server: account.server ?? AppEnvironment.defaultServer,
+                                purpose: .again(accountID),
+                                username: account.address ?? ""
+                            )
+                        ) { _ in dismiss() }
+                    case .xmpp:
+                        XMPPSignInForm(form: XMPPSignInModel(purpose: .again(accountID), address: account.address ?? "")) { _ in dismiss() }
+                    }
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", role: .cancel) { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(width: 460, height: 520)
+        #endif
+        .onChange(of: model.account(accountID) == nil) { _, removed in
+            if removed { dismiss() }
+        }
+    }
+}
+
+/// A network's mark: Matrix's bracketed m, XMPP's speech bubbles.
+struct NetworkGlyph: View {
+    let network: Network
+    let side: CGFloat
+
+    var body: some View {
+        Group {
+            switch network {
+            case .matrix:
+                Text(verbatim: "[m]")
+                    .font(.system(size: side * 0.42, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .frame(width: side, height: side)
+                    .background(Color(white: 0.12).gradient, in: .rect(cornerRadius: side * 0.24, style: .continuous))
+            case .xmpp:
+                Image(systemName: "bubble.left.and.bubble.right.fill")
+                    .font(.system(size: side * 0.44, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: side, height: side)
+                    .background(Color.blue.gradient, in: .rect(cornerRadius: side * 0.24, style: .continuous))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Matrix
+
+/// Matrix sign-in: username and password first, the server one tap away and checked live.
+struct MatrixSignInForm: View {
+    @State var form: SignInModel
+    let done: (AccountInfo) -> Void
+
+    @Environment(AppModel.self) private var model
     @FocusState private var focus: Field?
     @State private var signedIn = 0
 
     enum Field { case username, password, server }
 
     var body: some View {
-        #if os(macOS)
-        content
-            .frame(minWidth: 480, minHeight: 560)
-            .background(.background)
-        #else
-        ScrollView {
-            content
-                .padding(.horizontal, Theme.Spacing.l)
-                .padding(.vertical, Theme.Spacing.xxl)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .scrollBounceBehavior(.basedOnSize)
-        .background(Color.groupedBackground)
-        .safeAreaInset(edge: .bottom) {
-            VStack(spacing: Theme.Spacing.m) {
-                SignInButton(form: form, action: submit)
-                NewcomerLink()
-            }
-            .padding(.horizontal, Theme.Spacing.l)
-            .padding(.bottom, Theme.Spacing.s)
-            .background(Color.groupedBackground)
-        }
-        #endif
-    }
-
-    private var content: some View {
-        VStack(spacing: 0) {
-            Image("Logo")
-                .resizable()
-                .frame(width: logoSize, height: logoSize)
-                .clipShape(.rect(cornerRadius: logoSize * 0.225, style: .continuous))
-                .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
-                .accessibilityHidden(true)
-                .padding(.bottom, Theme.Spacing.l)
-
-            Text("Sign In to Xenia")
-                .font(titleFont)
-                .multilineTextAlignment(.center)
-                .accessibilityAddTraits(.isHeader)
-            Text("Use your Matrix account, on any server.")
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.top, Theme.Spacing.s)
-                .padding(.bottom, endedReason == nil ? Theme.Spacing.xxl : Theme.Spacing.l)
-
-            if let endedReason {
-                EndedNotice(reason: endedReason)
-                    .padding(.bottom, Theme.Spacing.l)
-            }
-
+        SignInPage(network: .matrix, error: form.error, isSigningIn: form.isSigningIn, canSubmit: form.canSubmit, submit: submit) {
             FieldCard {
-                FieldRow(label: "Username") {
-                    TextField("name or @name:server", text: $form.username)
+                FieldRow(label: AccountsCopy.username) {
+                    TextField(AccountsCopy.matrixAddressPrompt, text: $form.username)
                         .textContentType(.username)
                         .focused($focus, equals: .username)
                         .onSubmit { focus = .password }
                         .submitLabel(.next)
                         .signInFieldStyle()
+                        .disabled(form.isAccountFixed)
                 }
                 Divider().padding(.leading, Theme.Spacing.l)
-                FieldRow(label: "Password") {
-                    SecureField("Required", text: $form.password)
+                FieldRow(label: AccountsCopy.password) {
+                    SecureField(AccountsCopy.required, text: $form.password)
                         .textContentType(.password)
                         .focused($focus, equals: .password)
                         .onSubmit(submit)
                         .submitLabel(.go)
                 }
             }
-
-            ServerCard(form: form, focus: $focus)
-                .padding(.top, Theme.Spacing.xl)
-
-            if let error = form.error {
-                Label(error, systemImage: "exclamationmark.circle.fill")
-                    .font(.footnote)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, Theme.Spacing.l)
-                    .padding(.horizontal, Theme.Spacing.l)
-                    .transition(.opacity)
+            if !form.isAccountFixed {
+                ServerCard(form: form, focus: $focus)
+                    .padding(.top, Theme.Spacing.xl)
             }
-
-            #if os(macOS)
-            SignInButton(form: form, action: submit)
-                .padding(.top, Theme.Spacing.xxl)
-            NewcomerLink()
-                .padding(.top, Theme.Spacing.l)
-            #endif
+        } footer: {
+            if !form.isAccountFixed {
+                Link(destination: URL(string: "https://matrix.org/try-matrix/")!) {
+                    Text(AccountsCopy.findServer)
+                        .font(.footnote)
+                        .foregroundStyle(.tint)
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .frame(maxWidth: columnWidth)
-        .frame(maxWidth: .infinity)
-        .animation(Theme.Motion.contentFade, value: form.error)
-        .sensoryFeedback(trigger: form.error) { _, new in new == nil ? nil : .error }
         .sensoryFeedback(.success, trigger: signedIn)
         .task(id: form.server) {
-            await form.checkServer(with: model.client)
+            await form.checkServer(with: model.messenger)
         }
-        .defaultFocus($focus, .username)
-    }
-
-    private var logoSize: CGFloat {
-        #if os(macOS)
-        64
-        #else
-        76
-        #endif
-    }
-
-    private var titleFont: Font {
-        #if os(macOS)
-        .title.bold()
-        #else
-        .largeTitle.bold()
-        #endif
-    }
-
-    private var columnWidth: CGFloat {
-        #if os(macOS)
-        340
-        #else
-        440
-        #endif
+        .defaultFocus($focus, form.isAccountFixed ? .password : .username)
     }
 
     private func submit() {
@@ -155,32 +214,159 @@ private struct SignInForm: View {
         focus = nil
         let password = form.password
         Task {
-            if let account = await form.signIn(with: model.client) {
-                signedIn += 1
-                model.rememberAccount(account, password: password)
-            }
+            guard let account = await form.signIn(model: model) else { return }
+            signedIn += 1
+            model.rememberAccount(account, password: password)
+            done(account)
         }
     }
 }
 
-private struct EndedNotice: View {
-    let reason: SignOutReason
+// MARK: - XMPP
+
+/// XMPP sign-in: an address and a password, the server found from the address.
+struct XMPPSignInForm: View {
+    @State var form: XMPPSignInModel
+    let done: (AccountInfo) -> Void
+
+    @Environment(AppModel.self) private var model
+    @FocusState private var focus: Field?
+    @State private var signedIn = 0
+
+    enum Field { case address, password }
 
     var body: some View {
-        Text(message)
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal, Theme.Spacing.l)
+        SignInPage(network: .xmpp, error: form.error, isSigningIn: form.isSigningIn, canSubmit: form.canSubmit, submit: submit) {
+            FieldCard {
+                FieldRow(label: AccountsCopy.address) {
+                    TextField(AccountsCopy.addressPrompt, text: $form.address)
+                        .textContentType(.username)
+                        .focused($focus, equals: .address)
+                        .onSubmit { focus = .password }
+                        .submitLabel(.next)
+                        .signInFieldStyle()
+                        #if os(iOS)
+                        .keyboardType(.emailAddress)
+                        #endif
+                        .disabled(form.isAccountFixed)
+                }
+                Divider().padding(.leading, Theme.Spacing.l)
+                FieldRow(label: AccountsCopy.password) {
+                    SecureField(AccountsCopy.required, text: $form.password)
+                        .textContentType(.password)
+                        .focused($focus, equals: .password)
+                        .onSubmit(submit)
+                        .submitLabel(.go)
+                }
+            }
+            if let server = form.server {
+                FieldCard {
+                    FieldRow(label: AccountsCopy.server) {
+                        Text(server)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.top, Theme.Spacing.xl)
+                .transition(.opacity)
+            }
+        } footer: {
+            if !form.isAccountFixed {
+                XMPPOnboardingButtons()
+            }
+        }
+        .animation(Theme.Motion.contentFade, value: form.server)
+        .sensoryFeedback(.success, trigger: signedIn)
+        .defaultFocus($focus, form.isAccountFixed ? .password : .address)
     }
 
-    private var message: String {
-        switch reason {
-        case .sessionRevoked:
-            String(localized: "You were signed out. Sign in again to continue.")
-        case .restoreFailed:
-            String(localized: "Xenia couldn’t open your last session. Sign in again to continue.")
+    private func submit() {
+        guard form.canSubmit else { return }
+        focus = nil
+        Task {
+            guard let account = await form.signIn(model: model) else { return }
+            signedIn += 1
+            done(account)
         }
+    }
+}
+
+/// Create Account and Scan Code under the XMPP sign-in, as the core offers them.
+private struct XMPPOnboardingButtons: View {
+    @State private var isCreating = false
+    @State private var isScanning = false
+
+    var body: some View {
+        VStack(spacing: Theme.Spacing.m) {
+            if XMPPOnboarding.canCreateAccount {
+                Button(AccountsCopy.createAccount) { isCreating = true }
+            }
+            if XMPPOnboarding.canScanCode {
+                Button(AccountsCopy.scanCode, systemImage: "qrcode.viewfinder") { isScanning = true }
+            }
+        }
+        .font(.footnote)
+        .buttonStyle(.borderless)
+    }
+}
+
+// MARK: - Shared form pieces
+
+/// A sign-in page: the network's mark, the fields, what went wrong, and Sign In.
+private struct SignInPage<Fields: View, Footer: View>: View {
+    let network: Network
+    let error: String?
+    let isSigningIn: Bool
+    let canSubmit: Bool
+    let submit: () -> Void
+    @ViewBuilder let fields: Fields
+    @ViewBuilder let footer: Footer
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                NetworkGlyph(network: network, side: 64)
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+                    .padding(.bottom, Theme.Spacing.xl)
+                fields
+                if let error {
+                    Label(error, systemImage: "exclamationmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, Theme.Spacing.l)
+                        .padding(.horizontal, Theme.Spacing.l)
+                        .transition(.opacity)
+                }
+                #if os(macOS)
+                SignInButton(isSigningIn: isSigningIn, canSubmit: canSubmit, action: submit)
+                    .padding(.top, Theme.Spacing.xxl)
+                #endif
+                footer
+                    .padding(.top, Theme.Spacing.l)
+            }
+            .frame(maxWidth: 440)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, Theme.Spacing.l)
+            .padding(.vertical, Theme.Spacing.xl)
+            .animation(Theme.Motion.contentFade, value: error)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .scrollBounceBehavior(.basedOnSize)
+        .background(Color.groupedBackground)
+        .navigationTitle(AccountsCopy.networkName(network))
+        .inlineTitle()
+        .sensoryFeedback(trigger: error) { _, new in new == nil ? nil : .error }
+        #if os(iOS)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                SignInButton(isSigningIn: isSigningIn, canSubmit: canSubmit, action: submit)
+            }
+        }
+        #endif
     }
 }
 
@@ -202,7 +388,7 @@ private struct FieldCard<Content: View>: View {
 }
 
 private struct FieldRow<Field: View>: View {
-    let label: LocalizedStringKey
+    let label: String
     @ViewBuilder let field: Field
 
     var body: some View {
@@ -235,14 +421,14 @@ private struct FieldRow<Field: View>: View {
 
 private struct ServerCard: View {
     @Bindable var form: SignInModel
-    var focus: FocusState<SignInForm.Field?>.Binding
+    var focus: FocusState<MatrixSignInForm.Field?>.Binding
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.s) {
             FieldCard {
                 if form.isEditingServer {
-                    FieldRow(label: "Server") {
-                        TextField("matrix.org", text: $form.server)
+                    FieldRow(label: AccountsCopy.server) {
+                        TextField(AppEnvironment.defaultServer, text: $form.server)
                             .textContentType(.URL)
                             .focused(focus, equals: .server)
                             .onSubmit { form.isEditingServer = false }
@@ -256,7 +442,7 @@ private struct ServerCard: View {
                         form.isEditingServer = true
                         focus.wrappedValue = .server
                     } label: {
-                        FieldRow(label: "Server") {
+                        FieldRow(label: AccountsCopy.server) {
                             HStack(spacing: Theme.Spacing.s) {
                                 Spacer(minLength: 0)
                                 ServerStatusGlyph(check: form.serverCheck)
@@ -276,18 +462,14 @@ private struct ServerCard: View {
                     .accessibilityHint(Text("Changes the server"))
                 }
             }
-            Group {
-                if case .problem(let message, _) = form.serverCheck {
-                    Text(message).foregroundStyle(.red)
-                } else {
-                    Text("Where your account lives. Typing @name:server fills it in.")
-                        .foregroundStyle(.secondary)
-                }
+            if case .problem(let message, _) = form.serverCheck {
+                Text(message)
+                    .foregroundStyle(.red)
+                    .font(.footnote)
+                    .padding(.horizontal, Theme.Spacing.l)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
             }
-            .font(.footnote)
-            .padding(.horizontal, Theme.Spacing.l)
-            .fixedSize(horizontal: false, vertical: true)
-            .contentTransition(.opacity)
         }
         // The check answers a moment after typing stops: its mark and words fade in.
         .animation(Theme.Motion.contentFade, value: form.serverCheck)
@@ -323,48 +505,33 @@ private struct ServerStatusGlyph: View {
 }
 
 private struct SignInButton: View {
-    let form: SignInModel
+    let isSigningIn: Bool
+    let canSubmit: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             ZStack {
-                Text("Sign In").opacity(form.isSigningIn ? 0 : 1)
-                if form.isSigningIn {
+                Text(AccountsCopy.signIn).opacity(isSigningIn ? 0 : 1)
+                if isSigningIn {
                     ProgressView()
                         .controlSize(.small)
-                        #if os(iOS)
-                        .tint(.white)
-                        #endif
                 }
             }
+            #if os(macOS)
             .frame(maxWidth: .infinity)
-            #if os(iOS)
-            .frame(height: 30)
             #endif
-            .animation(Theme.Motion.contentFade, value: form.isSigningIn)
+            .animation(Theme.Motion.contentFade, value: isSigningIn)
         }
         #if os(iOS)
         .buttonStyle(.glassProminent)
         #else
         .buttonStyle(.borderedProminent)
-        #endif
         .controlSize(.large)
-        .disabled(!form.canSubmit)
+        #endif
+        .disabled(!canSubmit)
         .keyboardShortcut(.defaultAction)
-        .accessibilityLabel(Text("Sign In"))
-    }
-}
-
-private struct NewcomerLink: View {
-    var body: some View {
-        Link(destination: URL(string: "https://matrix.org/try-matrix/")!) {
-            Text("New to Matrix? \(Text("Find a server and create an account").foregroundStyle(.tint))")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .buttonStyle(.plain)
+        .accessibilityLabel(Text(AccountsCopy.signIn))
     }
 }
 
@@ -378,12 +545,7 @@ private extension View {
     }
 }
 
-#Preview("Sign In") {
-    SignInView(endedReason: nil)
-        .environment(AppModel())
-}
-
-#Preview("Signed Out Elsewhere") {
-    SignInView(endedReason: .sessionRevoked)
+#Preview("Welcome") {
+    WelcomeView()
         .environment(AppModel())
 }

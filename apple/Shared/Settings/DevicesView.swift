@@ -5,6 +5,7 @@ import SwiftUI
 /// A page on iPhone; on the Mac the same sections sit in the Security pane.
 struct DevicesSections: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     var showsHero = true
     /// Opens Chat Backup, for verifying with the recovery key.
     var openChatBackup: () -> Void = {}
@@ -22,10 +23,10 @@ struct DevicesSections: View {
     }
 
     var body: some View {
-        let devices = model.devices
+        let devices = model.devices[accountID ?? ""]
         let current = devices?.first(where: \.isCurrent)
         let others = devices?.filter { !$0.isCurrent } ?? []
-        let verified = model.encryption?.isDeviceVerified
+        let verified = model.encryption[accountID ?? ""]?.isDeviceVerified
         if showsHero {
             let status = SettingsCopy.devicesHero(thisVerified: devices == nil ? nil : verified, others: others.count)
             SettingsHero(Text("Devices"), subtitle: status.tone.apply(to: Text(status.text)),
@@ -36,7 +37,7 @@ struct DevicesSections: View {
             if let current {
                 DeviceRow(session: current, isVerified: verified ?? current.isVerified)
             } else {
-                PlaceholderRow(failed: model.devicesFailed)
+                PlaceholderRow(failed: model.devicesFailed.contains(accountID ?? ""))
             }
             if verified == false {
                 VerifyThisDeviceButtons(canUseDevice: !others.isEmpty, openChatBackup: openChatBackup, reset: resetEncryption)
@@ -57,7 +58,7 @@ struct DevicesSections: View {
                 }
                 if others.count > 1 {
                     Button("Sign Out of Other Devices…", role: .destructive) {
-                        DeviceEditor.shared.signOutOthers = others.map(\.deviceId)
+                        DeviceEditor.shared.edit(signOutOthers: others.map(\.deviceId), in: accountID)
                     }
                 }
             } header: {
@@ -88,16 +89,17 @@ private struct VerifyThisDeviceButtons: View {
     let openChatBackup: () -> Void
     let reset: () -> Void
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
 
     var body: some View {
         if canUseDevice {
             Button {
-                model.verify(.thisDevice, fromSettings: true)
+                if let accountID { model.verify(.thisDevice, account: accountID, fromSettings: true) }
             } label: {
                 Label("Verify with Another Device…", systemImage: "laptopcomputer.and.iphone")
             }
         }
-        if model.encryption?.backup == .needsKey || model.encryption?.backup == .on {
+        if model.encryption[accountID ?? ""]?.backup == .needsKey || model.encryption[accountID ?? ""]?.backup == .on {
             Button(action: openChatBackup) {
                 Label("Verify with Recovery Key…", systemImage: "key")
             }
@@ -196,16 +198,17 @@ private struct DeviceActionsMenu: View {
 private struct DeviceActions: View {
     let session: Session
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
 
     var body: some View {
         if !session.isVerified {
             Button("Verify…") {
-                model.verify(.session(deviceID: session.deviceId, name: SettingsCopy.deviceName(session)), fromSettings: true)
+                if let accountID { model.verify(.session(deviceID: session.deviceId, name: SettingsCopy.deviceName(session)), account: accountID, fromSettings: true) }
             }
         }
-        Button("Rename…") { DeviceEditor.shared.rename = session }
+        Button("Rename…") { DeviceEditor.shared.edit(rename: session, in: accountID) }
         Divider()
-        Button("Sign Out…", role: .destructive) { DeviceEditor.shared.signOut = session }
+        Button("Sign Out…", role: .destructive) { DeviceEditor.shared.edit(signOut: session, in: accountID) }
     }
 }
 #endif
@@ -218,6 +221,23 @@ final class DeviceEditor {
     var signOut: Session?
     /// Every other device, for Sign Out of Other Devices.
     var signOutOthers: [String]?
+    /// The Matrix account the devices are signed in to.
+    private(set) var account: AccountId?
+
+    func edit(rename session: Session, in account: AccountId?) {
+        self.account = account
+        rename = session
+    }
+
+    func edit(signOut session: Session, in account: AccountId?) {
+        self.account = account
+        signOut = session
+    }
+
+    func edit(signOutOthers ids: [String], in account: AccountId?) {
+        self.account = account
+        signOutOthers = ids
+    }
 }
 
 extension View {
@@ -290,9 +310,10 @@ private struct DeviceAlerts: ViewModifier {
         let name = newName.trimmingCharacters(in: .whitespaces)
         Task {
             do {
-                try await model.client.renameSession(deviceId: session.deviceId, name: name)
+                guard let account = editor.account, let matrix = model.matrix(account) else { return }
+                try await matrix.renameSession(deviceId: session.deviceId, name: name)
                 succeeded += 1
-                model.refreshDevices()
+                if let account = editor.account { model.refreshDevices(for: account) }
             } catch {
                 self.error = Copy.error(error)
             }
@@ -308,10 +329,11 @@ private struct DeviceAlerts: ViewModifier {
         password = ""
         Task {
             do {
-                try await model.client.signOutSessions(deviceIds: ids, password: typed)
-                for id in ids { model.removeDevice(id) }
+                guard let account = editor.account, let matrix = model.matrix(account) else { return }
+                try await matrix.signOutSessions(deviceIds: ids, password: typed)
+                for id in ids { model.removeDevice(id, for: account) }
                 succeeded += 1
-                model.refreshDevices()
+                if let account = editor.account { model.refreshDevices(for: account) }
             } catch XeniaError.PasswordRequired {
                 self.error = String(localized: "Enter your password, then try again.")
             } catch {
@@ -326,10 +348,11 @@ private struct DeviceAlerts: ViewModifier {
 struct DeviceDetailPage: View {
     let deviceID: String
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        if let session = model.devices?.first(where: { $0.deviceId == deviceID }) {
+        if let session = model.devices[accountID ?? ""]?.first(where: { $0.deviceId == deviceID }) {
             Form {
                 SettingsHero(
                     Text(SettingsCopy.deviceName(session)),
@@ -355,17 +378,17 @@ struct DeviceDetailPage: View {
                 Section {
                     if !session.isVerified {
                         Button("Verify…") {
-                            model.verify(.session(deviceID: session.deviceId, name: SettingsCopy.deviceName(session)), fromSettings: true)
+                            if let accountID { model.verify(.session(deviceID: session.deviceId, name: SettingsCopy.deviceName(session)), account: accountID, fromSettings: true) }
                         }
                     }
-                    Button("Rename…") { DeviceEditor.shared.rename = session }
+                    Button("Rename…") { DeviceEditor.shared.edit(rename: session, in: accountID) }
                 } footer: {
                     if !session.isVerified {
                         Text("Compare emoji on both devices to verify.")
                     }
                 }
                 Section {
-                    Button("Sign Out of This Device…", role: .destructive) { DeviceEditor.shared.signOut = session }
+                    Button("Sign Out of This Device…", role: .destructive) { DeviceEditor.shared.edit(signOut: session, in: accountID) }
                 }
             }
             .settingsPage(LocalizedStringKey(SettingsCopy.deviceName(session)))

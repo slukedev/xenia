@@ -25,6 +25,17 @@ enum SettingsCopy {
         }
     }
 
+    /// An account's line: signed out first, then the connection, then (for Matrix) this
+    /// device's verification and chat backup.
+    static func accountStatus(_ account: AccountInfo, encryption: EncryptionStatus?) -> (text: String, tone: Tone) {
+        if account.needsSignIn { return (String(localized: "Signed out"), .warning) }
+        if account.isRestoring { return (String(localized: "Connecting…"), .secondary) }
+        guard account.capabilities.keyBackup else {
+            return hero(connection: account.connection, backup: .on)
+        }
+        return hero(connection: account.connection, backup: encryption?.backup, deviceVerified: encryption?.isDeviceVerified)
+    }
+
     /// The Chat Backup row's value.
     static func backupValue(_ backup: BackupStatus?) -> String {
         switch backup {
@@ -314,14 +325,8 @@ enum SettingsCopy {
            : String(localized: "Names are gray, like in Messages.")
     }
 
-    static func conversationsHero(layout: ListLayout, membership: Bool) -> String {
-        let lists = switch layout {
-        case .separate: String(localized: "Chats and rooms apart")
-        case .together: String(localized: "Chats and rooms together")
-        case .sections: String(localized: "Chats and rooms in sections")
-        }
-        let notes = membership ? String(localized: "joins and leaves shown") : String(localized: "joins and leaves hidden")
-        return "\(lists) · \(notes)"
+    static func conversationsHero(membership: Bool) -> String {
+        membership ? String(localized: "Joins and leaves shown") : String(localized: "Joins and leaves hidden")
     }
 
     static func cloudSignInFooter(_ on: Bool) -> String {
@@ -334,33 +339,16 @@ enum SettingsCopy {
                     : String(localized: "Sign in to iCloud to sync settings.")
     }
 
-    /// The Conversations row's value: how the lists are laid out.
-    static func listLayoutValue(_ layout: ListLayout) -> String {
-        switch layout {
-        case .separate: String(localized: "Separate")
-        case .together: String(localized: "Together")
-        case .sections: String(localized: "In Sections")
-        }
-    }
-
-    static func listLayoutFooter(_ layout: ListLayout) -> String {
-        switch layout {
-        case .separate:
-            #if os(macOS)
-            String(localized: "Switch between them above the list.")
-            #else
-            String(localized: "Each in its own tab.")
-            #endif
-        case .together:
-            String(localized: "One list, newest first.")
-        case .sections:
-            String(localized: "One list, chats first, then rooms.")
-        }
-    }
-
     static func membershipFooter(_ on: Bool) -> String {
         on ? String(localized: "Show when people join, leave or change names.")
            : String(localized: "Show only messages.")
+    }
+
+    /// What removing an account costs, said before it happens. Only a Matrix account with
+    /// encryption has a backup to speak of.
+    static func removeWarning(_ account: AccountInfo, backup: BackupStatus?) -> String {
+        guard account.capabilities.keyBackup else { return AccountsCopy.removeMessage }
+        return signOutWarning(backup)
     }
 
     /// What signing out costs, said before it happens.
