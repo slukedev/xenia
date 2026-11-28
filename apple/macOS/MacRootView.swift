@@ -526,7 +526,7 @@ private struct ConversationTitle: View {
                 } label: {
                     Image(systemName: lock.symbol)
                         .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(lock.tint)
                         .padding(.leading, 8)
                         .padding(.trailing, 3)
                         .padding(.vertical, 2.5)

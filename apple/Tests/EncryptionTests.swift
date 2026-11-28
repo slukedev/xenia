@@ -47,7 +47,7 @@ struct EncryptionTests {
         #expect(arranged.otherDevices.map(\.deviceId) == ["1", "3", "2"])
     }
 
-    @Test("The header's lock is closed when encrypted, open when known not to be, and absent while unknown")
+    @Test("The header's lock is closed when encrypted, slashed when known not to be, and absent while unknown")
     func lock() {
         #expect(EncryptionLock(.encrypted(protocol: .omemo))?.isClosed == true)
         #expect(EncryptionLock(.notEncrypted)?.isClosed == false)

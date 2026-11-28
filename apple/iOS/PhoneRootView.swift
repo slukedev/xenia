@@ -325,7 +325,7 @@ private struct ConversationHeader: View {
                     Button(action: openEncryption) {
                         Image(systemName: lock.symbol)
                             .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(lock.tint)
                             .padding(.leading, 8)
                             .padding(.trailing, 3)
                             .padding(.vertical, 3)

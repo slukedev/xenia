@@ -210,7 +210,7 @@ struct OrganizeTests {
         #expect(OrganizeChoices.nextColor(after: every) == UInt32(every.count % Theme.personColors.count))
     }
 
-    @Test("Only a conversation known not to be encrypted shows the open lock", arguments: [
+    @Test("Only a conversation known not to be encrypted shows the slashed lock", arguments: [
         (EncryptionState.notEncrypted, true), (.unavailable, true), (.unknown, false), (.encrypted(protocol: .megolm), false),
     ])
     func openLock(state: EncryptionState, shows: Bool) {

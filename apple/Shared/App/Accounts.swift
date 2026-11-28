@@ -22,7 +22,7 @@ extension EncryptionState {
         if case .encrypted = self { true } else { false }
     }
 
-    /// Only a conversation known not to be encrypted shows an open lock; one still being worked
+    /// Only a conversation known not to be encrypted shows a slashed lock; one still being worked
     /// out shows nothing rather than a guess.
     nonisolated var isKnownUnencrypted: Bool {
         switch self {
@@ -32,8 +32,8 @@ extension EncryptionState {
     }
 }
 
-/// The lock on a conversation's header: closed when it's end-to-end encrypted, open when it's
-/// known not to be, and nothing while that's still being worked out.
+/// The lock on a conversation's header: a quiet closed lock when it's end-to-end encrypted, an
+/// orange slashed lock when it's known not to be, and nothing while that's still being worked out.
 struct EncryptionLock: Equatable {
     let isClosed: Bool
 
@@ -45,7 +45,11 @@ struct EncryptionLock: Equatable {
         }
     }
 
-    var symbol: String { isClosed ? "lock.fill" : "lock.open.fill" }
+    static let encryptedSymbol = "lock.fill"
+    static let notEncryptedSymbol = "lock.slash.fill"
+
+    var symbol: String { isClosed ? Self.encryptedSymbol : Self.notEncryptedSymbol }
+    var tint: Color { isClosed ? .secondary : .orange }
     var label: String { isClosed ? AccountsCopy.encrypted : AccountsCopy.notEncrypted }
 }
 

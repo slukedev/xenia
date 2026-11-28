@@ -125,8 +125,8 @@ struct EncryptionSummary: View {
 
     private var heroTile: some View {
         SettingsIconTile(
-            systemImage: isEncrypted ? "lock.fill" : "lock.open.fill",
-            color: isEncrypted ? .green : .gray,
+            systemImage: isEncrypted ? EncryptionLock.encryptedSymbol : EncryptionLock.notEncryptedSymbol,
+            color: isEncrypted ? .green : .orange,
             baseSide: 36
         )
     }

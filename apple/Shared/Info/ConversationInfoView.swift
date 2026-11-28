@@ -142,8 +142,8 @@ struct ConversationInfoView: View {
                         }
                     }
                 } else {
-                    Label(AccountsCopy.notEncrypted, systemImage: "lock.open")
-                        .foregroundStyle(.secondary)
+                    Label(AccountsCopy.notEncrypted, systemImage: EncryptionLock.notEncryptedSymbol)
+                        .foregroundStyle(.orange)
                 }
                 if let alias = room.alias {
                     LabeledContent("Address") {
