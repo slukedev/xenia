@@ -104,6 +104,8 @@ pub struct EncryptionIdentity {
     pub fingerprint: String,
     pub trust: IdentityTrust,
     pub is_mine: bool,
+    /// In the owner's published list now (an old device is only remembered).
+    pub is_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -114,6 +116,10 @@ pub enum IdentityTrust {
     Verified,
     /// Refused: nothing is encrypted to it.
     Distrusted,
+    /// New since I verified a device of its owner: nothing is encrypted to it, and sending fails
+    /// with `XeniaError::UndecidedDevices`, until I accept it (`Undecided` or `Verified`) or
+    /// refuse it (`Distrusted`). Shown as "New device".
+    NeedsDecision,
 }
 
 /// What an engine reports about its account. Calls come from the engine's own tasks.
@@ -227,6 +233,19 @@ pub(crate) trait NetworkAccount: Send + Sync {
         Err(XeniaError::Unsupported)
     }
     async fn set_identity_trust(&self, _owner: String, _device_id: String, _trust: IdentityTrust) -> Result<()> {
+        Err(XeniaError::Unsupported)
+    }
+
+    // MARK: Links
+
+    /// Acts on a scanned or pasted link with this account: adds the contact a code names (with
+    /// its invitation, so they don't have to approve), opens a chat or joins a group. Returns
+    /// the conversation.
+    async fn open_link(&self, _link: String) -> Result<String> {
+        Err(XeniaError::Unsupported)
+    }
+    /// My contact link, for a QR code others scan.
+    async fn contact_link(&self) -> Result<String> {
         Err(XeniaError::Unsupported)
     }
 

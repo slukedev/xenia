@@ -1,0 +1,139 @@
+//! What this device keeps about an XMPP account beyond xenia-xmpp's database: pins and their
+//! order, notification modes, drafts and the push registration. XMPP has no standard place for
+//! these per conversation, so they live in the account's folder (`state.json`, written whole or
+//! not at all), where the extensions read the modes too.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{models::NotificationMode, sync::MutexExt};
+
+const FILE: &str = "state.json";
+
+/// Where this device's pushes are registered for the account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PushState {
+    /// The app server (`push.example.org`).
+    pub app_server: String,
+    /// Where it publishes for this device.
+    pub service: String,
+    pub node: String,
+    /// The device token registered, so a new one registers again.
+    pub token: String,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Saved {
+    /// Pinned conversations and their places (0 to 1), `None` for pins without one.
+    #[serde(default)]
+    pub pins: BTreeMap<String, Option<f64>>,
+    #[serde(default)]
+    pub modes: BTreeMap<String, NotificationMode>,
+    #[serde(default)]
+    pub drafts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<PushState>,
+    /// The app server looked for and not found, so launches don't ask every time: the server's
+    /// address it was looked for on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_push_on: Option<String>,
+}
+
+/// The state, in memory and on disk.
+pub(crate) struct LocalState {
+    path: PathBuf,
+    saved: Mutex<Saved>,
+    /// Held while writing, so the newest state is the one on disk.
+    writes: tokio::sync::Mutex<()>,
+}
+
+impl LocalState {
+    /// Reads the state (an empty one when there's none or it's damaged).
+    pub(crate) async fn open(folder: &Path) -> Self {
+        let path = folder.join(FILE);
+        let read = path.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            std::fs::read(&read).ok().and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        Self { path, saved: Mutex::new(saved), writes: tokio::sync::Mutex::new(()) }
+    }
+
+    pub(crate) fn get(&self) -> Saved {
+        self.saved.locked().clone()
+    }
+
+    /// Changes the state and saves it. Returns whether anything changed.
+    pub(crate) async fn change(&self, change: impl FnOnce(&mut Saved)) -> bool {
+        let _held = self.writes.lock().await;
+        let snapshot = {
+            let mut saved = self.saved.locked();
+            let before = saved.clone();
+            change(&mut saved);
+            if *saved == before {
+                return false;
+            }
+            saved.clone()
+        };
+        let path = self.path.clone();
+        let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let bytes = serde_json::to_vec(&snapshot).map_err(std::io::Error::other)?;
+            let partial = path.with_extension("json.partial");
+            std::fs::write(&partial, bytes)?;
+            std::fs::rename(&partial, &path)
+        })
+        .await;
+        if !matches!(written, Ok(Ok(()))) {
+            tracing::warn!("Couldn't save an XMPP account's settings on this device");
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn state_survives_reopening_and_damage() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = LocalState::open(dir.path()).await;
+        assert!(
+            state
+                .change(|s| {
+                    s.pins.insert("a@x.org".into(), Some(0.5));
+                })
+                .await
+        );
+        assert!(
+            !state
+                .change(|s| {
+                    s.pins.insert("a@x.org".into(), Some(0.5));
+                })
+                .await,
+            "no change, no write"
+        );
+        state
+            .change(|s| {
+                s.modes.insert("room@x.org".into(), NotificationMode::Mute);
+            })
+            .await;
+        let again = LocalState::open(dir.path()).await.get();
+        assert_eq!(again.pins.get("a@x.org"), Some(&Some(0.5)));
+        assert_eq!(again.modes.get("room@x.org"), Some(&NotificationMode::Mute));
+        std::fs::write(dir.path().join(FILE), b"{not json").expect("damage");
+        assert_eq!(LocalState::open(dir.path()).await.get(), Saved::default());
+    }
+}

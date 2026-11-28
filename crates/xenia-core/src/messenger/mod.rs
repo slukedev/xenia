@@ -24,7 +24,7 @@ use crate::{
     client::{DeviceSettings, MatrixAccount, ServerInfo},
     encryption::EncryptionStatus,
     error::{Result, XeniaError},
-    ids::{AccountId, Network},
+    ids::{AccountId, ConversationRef, Network},
     lists::ListState,
     models::{Account, ConnectionState},
     network::{AccountCapabilities, NetworkAccount},
@@ -66,13 +66,20 @@ pub enum AccountCredentials {
     Matrix { server: String, username: String, password: String },
     /// An XMPP address ("luke@example.org"); the server is discovered from it.
     Xmpp { address: String, password: String },
+    /// A new XMPP account made on `server` (in-band registration): `username` there, or a
+    /// whole address in `username` with `server` empty. `invite_token` for servers that let
+    /// people sign up only with an invitation.
+    XmppSignUp { server: String, username: String, password: String, invite_token: Option<String> },
+    /// A new XMPP account from an invitation link (a scanned QR code: an `xmpp:` sign-up or
+    /// contact link, or an https invite page). `username` is used when the link doesn't fix one.
+    XmppInviteLink { link: String, username: String, password: String },
 }
 
 impl AccountCredentials {
     pub(crate) fn network(&self) -> Network {
         match self {
             Self::Matrix { .. } => Network::Matrix,
-            Self::Xmpp { .. } => Network::Xmpp,
+            Self::Xmpp { .. } | Self::XmppSignUp { .. } | Self::XmppInviteLink { .. } => Network::Xmpp,
         }
     }
 }
@@ -82,6 +89,10 @@ impl std::fmt::Debug for AccountCredentials {
         match self {
             Self::Matrix { server, .. } => f.debug_struct("Matrix").field("server", server).finish_non_exhaustive(),
             Self::Xmpp { .. } => f.debug_struct("Xmpp").finish_non_exhaustive(),
+            Self::XmppSignUp { server, .. } => {
+                f.debug_struct("XmppSignUp").field("server", server).finish_non_exhaustive()
+            }
+            Self::XmppInviteLink { .. } => f.debug_struct("XmppInviteLink").finish_non_exhaustive(),
         }
     }
 }
@@ -100,12 +111,21 @@ pub(crate) type EngineFactory =
     Arc<dyn Fn(&AccountRecord, EngineContext) -> Option<Arc<dyn NetworkAccount>> + Send + Sync>;
 
 fn engines_of_this_build() -> EngineFactory {
-    Arc::new(|record, cx| match record.network {
+    engines_reaching(crate::networks::xmpp::session::Reach::default())
+}
+
+/// Every network's engine, XMPP accounts reaching their servers as `reach` says (tests point
+/// them at a local server).
+pub(crate) fn engines_reaching(reach: crate::networks::xmpp::session::Reach) -> EngineFactory {
+    Arc::new(move |record, cx| match record.network {
         Network::Matrix => {
             let engine = MatrixAccount::new(record.id.clone(), cx.config, cx.secrets, cx.events, cx.settings);
             Some(Arc::new(crate::networks::matrix::MatrixNetwork::new(engine)) as Arc<dyn NetworkAccount>)
         }
-        Network::Xmpp => None,
+        Network::Xmpp => {
+            let engine = crate::networks::xmpp::XmppNetwork::new(record.id.clone(), cx, reach.clone());
+            Some(Arc::new(engine) as Arc<dyn NetworkAccount>)
+        }
     })
 }
 
@@ -263,6 +283,34 @@ impl Messenger {
             me.publish_accounts();
         })
         .await
+    }
+
+    /// Makes an XMPP account from an invitation link (a scanned QR code, see
+    /// `parse_onboarding_link`) and adds it, as `add_account` with
+    /// `AccountCredentials::XmppInviteLink`. `username` is used when the link doesn't fix one.
+    pub async fn sign_up_with_link(
+        self: Arc<Self>,
+        link: String,
+        username: String,
+        password: String,
+        appearance: AccountAppearance,
+    ) -> Result<AccountInfo> {
+        self.add_account(AccountCredentials::XmppInviteLink { link, username, password }, appearance).await
+    }
+
+    /// Acts on a scanned contact code or link with an existing account: adds the person (an
+    /// invitation code pre-approves both ways), opens a chat or joins a group. Returns the
+    /// conversation to open.
+    pub async fn redeem_contact_link(&self, account_id: AccountId, link: String) -> Result<ConversationRef> {
+        let engine = self.engine(&account_id)?;
+        run(async move { Ok(ConversationRef::new(&account_id, engine.open_link(link).await?)) }).await
+    }
+
+    /// My contact link for an account, to show as a QR code: an invitation others can scan to
+    /// add me without my approval when the server makes them, else my address.
+    pub async fn contact_link(&self, account_id: AccountId) -> Result<String> {
+        let engine = self.engine(&account_id)?;
+        run(async move { engine.contact_link().await }).await
     }
 
     /// The Matrix side of an account (verification, backups, sessions, threads, the room

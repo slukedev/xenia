@@ -1,9 +1,9 @@
 //! A conversation (or one thread) as rows ready to draw, and everything you can do in it.
 
 mod controller;
-mod layout;
+pub(crate) mod layout;
 mod receipts;
-mod rows;
+pub(crate) mod rows;
 
 pub use self::controller::TimelineController;
 pub use self::receipts::{ReadReceipt, ReadReceipts};

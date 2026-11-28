@@ -90,7 +90,7 @@ impl NetworkAccount for MatrixNetwork {
             AccountCredentials::Matrix { server, username, password } => {
                 Arc::clone(&self.account).sign_in(server, username, password).await.map(|_| ())
             }
-            AccountCredentials::Xmpp { .. } => Err(XeniaError::Unsupported),
+            _ => Err(XeniaError::Unsupported),
         }
     }
 

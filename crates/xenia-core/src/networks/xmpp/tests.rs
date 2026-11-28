@@ -1,0 +1,568 @@
+//! The XMPP adapter against a real Quark server, through the Messenger as the app uses it: two
+//! XMPP accounts on one device and no Matrix, their lists together, by account and by category,
+//! OMEMO chats, timeline rows following corrections, reactions and retractions, signing up
+//! openly and with invitations, contact codes, the push app server, and the notification
+//! extension fetching messages while the app holds the account's session or doesn't.
+//!
+//! Quark's binary comes from `QUARK_BIN` (default `/home/user/quark/target/release/quark`);
+//! without it these tests pass without running.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use xenia_xmpp::testkit::{DOMAIN, Options, PASSWORD, PushGateway, TestServer, WAIT};
+
+use super::session::Reach;
+use crate::{
+    accounts::{AccountAppearance, AccountInfo, AccountLabel, AccountState, tests::Secrets},
+    content::Body,
+    encryption::EncryptionStatus,
+    error::XeniaError,
+    ids::{AccountId, ConversationRef, Network},
+    lists::ListState,
+    messenger::{AccountCredentials, Messenger, MessengerListener, engines_reaching},
+    models::{ConversationSummary, EncryptionProtocol, EncryptionState, RoomPreview},
+    network::IdentityTrust,
+    notifications::IncomingMessage,
+    platform::{ClientConfig, SecretStore},
+    push::PushRegistration,
+    text::compose_message,
+    timeline::{MessageContent, Reader, TimelineFocus, TimelineListener, TimelineMessage, TimelineRow, TimelineUpdate},
+    verification::VerificationPeer,
+};
+
+const TOKEN: &str = "5f0c2a4b6d8e1f3a5c7e9b1d3f5a7c9e5f0c2a4b6d8e1f3a5c7e9b1d3f5a7c9e";
+
+macro_rules! quark_or_skip {
+    ($options:expr) => {
+        match TestServer::start_with($options).await {
+            Some(server) => server,
+            None => return,
+        }
+    };
+}
+
+#[derive(Default)]
+struct Heard {
+    incoming: Mutex<Vec<IncomingMessage>>,
+}
+
+impl MessengerListener for Heard {
+    fn on_accounts_changed(&self, _: Vec<AccountInfo>) {}
+    fn on_list_changed(&self, _: ListState) {}
+    fn on_incoming_message(&self, message: IncomingMessage) {
+        self.incoming.lock().expect("lock").push(message);
+    }
+    fn on_encryption_changed(&self, _: AccountId, _: EncryptionStatus) {}
+    fn on_verification_request(&self, _: AccountId, _: VerificationPeer) {}
+}
+
+/// One device running the app.
+struct App {
+    _dir: tempfile::TempDir,
+    config: ClientConfig,
+    secrets: Arc<Secrets>,
+    reach: Reach,
+    heard: Arc<Heard>,
+    messenger: Arc<Messenger>,
+}
+
+fn reach(server: &TestServer) -> Reach {
+    Reach {
+        trust: Some(server.trust()),
+        server: Some(server.address()),
+        http_resolve: server.http_resolve(),
+        timeouts: Some(TestServer::timeouts()),
+        srv_resolver: None,
+    }
+}
+
+fn appearance(name: &str) -> AccountAppearance {
+    AccountAppearance { name: name.into(), color: 0, symbol: String::new() }
+}
+
+fn address(user: &str) -> String {
+    format!("{user}@{DOMAIN}")
+}
+
+impl App {
+    async fn start(server: &TestServer) -> Self {
+        let dir = tempfile::tempdir().expect("dir");
+        let config = ClientConfig {
+            data_dir: dir.path().join("data").to_string_lossy().into_owned(),
+            cache_dir: dir.path().join("cache").to_string_lossy().into_owned(),
+            device_name: "Xenia on iPhone".into(),
+            user_agent: "Xenia/test".into(),
+            default_server: "matrix.org".into(),
+        };
+        let secrets = Secrets::with(&[]);
+        let heard = Arc::new(Heard::default());
+        let reach = reach(server);
+        let messenger = Messenger::with_factory(
+            config.clone(),
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            Arc::clone(&heard) as Arc<dyn MessengerListener>,
+            engines_reaching(reach.clone()),
+        );
+        messenger.clone().start().await;
+        Self { _dir: dir, config, secrets, reach, heard, messenger }
+    }
+
+    async fn sign_in(&self, user: &str) -> AccountInfo {
+        let credentials = AccountCredentials::Xmpp { address: address(user), password: PASSWORD.into() };
+        self.messenger.clone().add_account(credentials, appearance(user)).await.expect("signs in")
+    }
+
+    /// Waits for the lists to satisfy `check`.
+    async fn list_until(&self, what: &str, check: impl Fn(&ListState) -> bool) -> ListState {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let state = self.messenger.list_state();
+            if check(&state) {
+                return state;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}: {state:#?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Waits for a conversation of an account to satisfy `check`.
+    async fn conversation_until(
+        &self,
+        account: &AccountId,
+        id: &str,
+        what: &str,
+        check: impl Fn(&ConversationSummary) -> bool,
+    ) -> ConversationSummary {
+        let state = self.list_until(what, |s| row(s, account, id).is_some_and(|r| check(&r))).await;
+        row(&state, account, id).expect("the row")
+    }
+
+    fn label(&self, account: &AccountId) -> AccountLabel {
+        self.messenger.accounts().into_iter().find(|a| a.id == *account).expect("account").label()
+    }
+}
+
+fn row(state: &ListState, account: &AccountId, id: &str) -> Option<ConversationSummary> {
+    let list = &state.accounts.iter().find(|a| a.account_id == *account)?.list;
+    list.pins.iter().chain(&list.rows).chain(&list.archived).find(|r| r.id == id).cloned()
+}
+
+fn chat(account: &AccountInfo, user: &str) -> ConversationRef {
+    ConversationRef::new(&account.id, address(user))
+}
+
+/// Rows as an open conversation sees them.
+#[derive(Default)]
+struct Rows {
+    last: Mutex<Option<TimelineUpdate>>,
+}
+
+impl TimelineListener for Rows {
+    fn on_update(&self, update: TimelineUpdate) {
+        *self.last.lock().expect("lock") = Some(update);
+    }
+    fn on_typing(&self, _: Vec<Reader>) {}
+}
+
+impl Rows {
+    async fn until(&self, what: &str, check: impl Fn(&TimelineUpdate) -> bool) -> TimelineUpdate {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            if let Some(update) = self.last.lock().expect("lock").clone()
+                && check(&update)
+            {
+                return update;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}: {:#?}", self.last.lock());
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    async fn message_until(&self, what: &str, check: impl Fn(&TimelineMessage) -> bool) -> TimelineMessage {
+        let update = self.until(what, |u| messages(u).any(&check)).await;
+        messages(&update).find(|m| check(m)).cloned().expect("the message")
+    }
+}
+
+fn messages(update: &TimelineUpdate) -> impl Iterator<Item = &TimelineMessage> {
+    update.rows.iter().filter_map(|r| match r {
+        TimelineRow::Message { message } => Some(message),
+        _ => None,
+    })
+}
+
+fn text_of(message: &TimelineMessage) -> Option<&str> {
+    match &message.content {
+        MessageContent::Text { plain, .. } => Some(plain),
+        _ => None,
+    }
+}
+
+const OMEMO: EncryptionState = EncryptionState::Encrypted { protocol: EncryptionProtocol::Omemo };
+
+/// Two accounts of one device that are each other's contacts, through the Messenger.
+async fn contacts(app: &App, alice: &AccountInfo, bob: &AccountInfo) {
+    app.messenger.start_direct_chat(alice.id.clone(), address("bob")).await.expect("starts a chat");
+    app.conversation_until(&bob.id, &address("alice"), "alice's request", |r| r.is_invite).await;
+    app.messenger.accept_invite(chat(bob, "alice")).await.expect("accepts");
+    // Alice asked first, so bob's request back is accepted on its own: no invitation stays.
+    app.conversation_until(&alice.id, &address("bob"), "bob in alice's list", |r| !r.is_invite).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_xmpp_accounts_share_one_list_and_talk_with_omemo() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let app = App::start(&server).await;
+    let alice = app.sign_in("alice").await;
+    let bob = app.sign_in("bob").await;
+    assert_eq!((alice.network, alice.state), (Network::Xmpp, AccountState::SignedIn));
+    assert!(alice.capabilities.device_trust && alice.capabilities.encryption == Some(EncryptionProtocol::Omemo));
+    let work = app.messenger.clone().add_category("Work".into(), 1, "briefcase".into()).await.expect("category");
+    app.messenger.clone().set_account_category(alice.id.clone(), Some(work.id.clone())).await.expect("filed");
+
+    contacts(&app, &alice, &bob).await;
+    // In the background: a new message deserves a notification.
+    app.messenger.set_notification_context(crate::notifications::NotificationContext {
+        is_active: false,
+        open_conversation: None,
+        rooms_notify_for_all: true,
+    });
+    app.messenger
+        .send_message(chat(&alice, "bob"), compose_message("hello *bob*".into(), Vec::new()))
+        .await
+        .expect("sends");
+    let at_bob = app
+        .conversation_until(&bob.id, &address("alice"), "the message at bob", |r| {
+            matches!(&r.preview, RoomPreview::Message { body: Body::Text { text }, .. } if text == "hello bob")
+                && r.encryption == OMEMO
+                && r.is_unread
+        })
+        .await;
+    assert!(at_bob.is_direct && at_bob.is_dm);
+    let announced = {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let found = app.heard.incoming.lock().expect("lock").iter().find(|m| m.account_id == bob.id).cloned();
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no notification");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    assert_eq!(announced.room_id, address("alice"));
+    assert_eq!(announced.body, Body::Text { text: "hello bob".into() });
+    assert_eq!(announced.sender_id.as_deref(), Some(address("alice").as_str()));
+    assert!(announced.event_id.as_deref().is_some_and(|e| e.starts_with('m')));
+
+    // Together: both accounts' chats. By account: one each. The Work category: alice's only.
+    let state = app.list_until("both rows", |s| s.together.rows.len() + s.together.pins.len() == 2).await;
+    let accounts: Vec<&AccountId> = state.together.rows.iter().map(|r| &r.account_id).collect();
+    assert!(accounts.contains(&&alice.id) && accounts.contains(&&bob.id));
+    assert_eq!(state.accounts.len(), 2);
+    assert!(state.accounts.iter().all(|a| a.is_loaded && a.list.rows.len() == 1));
+    let category = state.categories.iter().find(|c| c.category_id == work.id).expect("the category");
+    assert_eq!(category.list.rows.iter().map(|r| &r.account_id).collect::<Vec<_>>(), [&alice.id]);
+    assert_eq!(state.together.unread.chats, 1, "bob's unread chat counts once");
+
+    // Timelines follow corrections, reactions and retractions.
+    let bob_rows = Arc::new(Rows::default());
+    let bob_view = app
+        .messenger
+        .timeline(chat(&bob, "alice"), TimelineFocus::Live, Arc::clone(&bob_rows) as Arc<dyn TimelineListener>)
+        .await
+        .expect("opens");
+    let hello = bob_rows.message_until("hello", |m| text_of(m) == Some("hello bob")).await;
+    assert!(!hello.is_own);
+    let MessageContent::Text { blocks, .. } = &hello.content else { panic!("text") };
+    assert!(blocks[0].spans().iter().any(|s| s.bold && s.text == "bob"));
+    assert_eq!(bob_rows.until("encryption", |u| u.encryption == OMEMO).await.encryption, OMEMO);
+
+    let alice_rows = Arc::new(Rows::default());
+    let alice_view = app
+        .messenger
+        .timeline(chat(&alice, "bob"), TimelineFocus::Live, Arc::clone(&alice_rows) as Arc<dyn TimelineListener>)
+        .await
+        .expect("opens");
+    let mine = alice_rows.message_until("my message", |m| m.is_own && text_of(m) == Some("hello bob")).await;
+    assert!(mine.can_edit && mine.can_redact);
+    alice_view.edit(mine.id.clone(), compose_message("hello _bob_, again".into(), Vec::new())).await.expect("edits");
+    let edited = bob_rows.message_until("the correction", |m| text_of(m) == Some("hello bob, again")).await;
+    assert!(edited.is_edited);
+    assert_eq!(edited.id, hello.id, "the same row");
+
+    bob_view.toggle_reaction(hello.id.clone(), "👍".into()).await.expect("reacts");
+    let reacted = alice_rows
+        .message_until("bob's reaction", |m| m.id == mine.id && m.reactions.iter().any(|r| r.key == "👍" && !r.is_mine))
+        .await;
+    assert_eq!(reacted.reactions[0].count, 1);
+
+    bob_view.send(compose_message("see you".into(), Vec::new()), Some(hello.id.clone())).await.expect("replies");
+    let reply = alice_rows.message_until("the reply", |m| text_of(m) == Some("see you")).await;
+    let quoted = reply.reply.expect("a reply");
+    assert!(quoted.is_own);
+    assert_eq!(quoted.event_id, mine.id);
+
+    alice_view.delete(mine.id.clone()).await.expect("retracts");
+    bob_rows.message_until("the retraction", |m| m.id == hello.id && m.content == MessageContent::Deleted).await;
+
+    // Bob read it: alice's newest message shows read.
+    bob_view.mark_read().await;
+    app.conversation_until(&bob.id, &address("alice"), "read", |r| !r.is_unread).await;
+
+    // Search finds what this device has.
+    let search = app
+        .messenger
+        .search_messages(
+            "see".into(),
+            crate::search::SearchScope::Accounts { accounts: vec![bob.id.clone()], kind: None },
+            crate::search::SearchFilters::default(),
+        )
+        .await
+        .expect("searches");
+    let hits = search.next_batch().await.expect("a batch").expect("hits");
+    assert!(hits.iter().any(|h| h.text == "see you" && h.room_id == address("alice") && h.is_own), "{hits:?}");
+
+    // Device trust: both of alice's views of bob, and her own device.
+    let identities = app.messenger.encryption_identities(chat(&alice, "bob")).await.expect("devices");
+    assert!(identities.iter().any(|i| i.owner == address("bob") && !i.is_mine && i.is_active));
+    assert!(identities.iter().any(|i| i.is_mine));
+    drop((alice_view, bob_view));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_up_openly_and_with_an_invitation() {
+    let open = quark_or_skip!(Options::default());
+    let app = App::start(&open).await;
+    let sign_up = |username: &str, password: &str| AccountCredentials::XmppSignUp {
+        server: DOMAIN.into(),
+        username: username.into(),
+        password: password.into(),
+        invite_token: None,
+    };
+    let made = app.messenger.clone().add_account(sign_up("newbie", PASSWORD), appearance("")).await.expect("signs up");
+    assert_eq!((made.network, made.state), (Network::Xmpp, AccountState::SignedIn));
+    assert_eq!(made.address.as_deref(), Some(address("newbie").as_str()));
+    assert_eq!(
+        app.messenger.clone().add_account(sign_up("newbie", PASSWORD), appearance("")).await,
+        Err(XeniaError::UsernameTaken)
+    );
+    assert_eq!(
+        app.messenger.clone().add_account(sign_up("weakling", "short"), appearance("")).await,
+        Err(XeniaError::WeakPassword)
+    );
+    assert_eq!(app.messenger.accounts().len(), 1, "failures leave nothing behind");
+
+    let invite_only = quark_or_skip!(Options { sign_up: Some("invite"), ..Options::default() });
+    let app = App::start(&invite_only).await;
+    let closed = AccountCredentials::XmppSignUp {
+        server: DOMAIN.into(),
+        username: "carol".into(),
+        password: PASSWORD.into(),
+        invite_token: None,
+    };
+    assert_eq!(app.messenger.clone().add_account(closed, appearance("")).await, Err(XeniaError::RegistrationClosed));
+    let link = invite_only.account_invite().await;
+    assert!(matches!(
+        crate::networks::xmpp::onboarding::parse_onboarding_link(link.clone()),
+        Some(crate::networks::xmpp::onboarding::OnboardingLink::SignUp { is_invite: true, .. })
+    ));
+    let carol = app
+        .messenger
+        .clone()
+        .sign_up_with_link(link.clone(), "carol".into(), PASSWORD.into(), appearance("Carol"))
+        .await
+        .expect("signs up with the invite");
+    assert_eq!(carol.address.as_deref(), Some(address("carol").as_str()));
+    assert_eq!(
+        app.messenger.clone().sign_up_with_link(link, "dave".into(), PASSWORD.into(), appearance("")).await,
+        Err(XeniaError::InviteInvalid),
+        "single use"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_code_makes_both_contacts_without_asking() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let app = App::start(&server).await;
+    let alice = app.sign_in("alice").await;
+    let bob = app.sign_in("bob").await;
+    let link = app.messenger.contact_link(alice.id.clone()).await.expect("my code");
+    assert!(matches!(
+        crate::networks::xmpp::onboarding::parse_onboarding_link(link.clone()),
+        Some(crate::networks::xmpp::onboarding::OnboardingLink::Contact { is_invite: true, .. })
+    ));
+    let opened = app.messenger.redeem_contact_link(bob.id.clone(), link).await.expect("redeems");
+    assert_eq!(opened, chat(&bob, "alice"));
+    app.messenger.send_message(opened, compose_message("found you".into(), Vec::new())).await.expect("sends");
+    let at_alice = app
+        .conversation_until(
+            &alice.id,
+            &address("bob"),
+            "bob's message",
+            |r| matches!(&r.preview, RoomPreview::Message { body: Body::Text { text }, .. } if text == "found you"),
+        )
+        .await;
+    assert!(!at_alice.is_invite, "pre-approved: nobody had to accept");
+}
+
+/// The push wake-ups the gateway got.
+async fn wakeups(gateway: &PushGateway, n: usize) -> Vec<serde_json::Value> {
+    gateway.wait_for(n).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pushes_go_through_the_app_server_and_the_extension_fetches_them() {
+    let gateway = PushGateway::start().await;
+    let server = quark_or_skip!(Options { push_gateway: Some(gateway.url.clone()), ..Options::default() });
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    // Alice's phone, and bob somewhere else.
+    let phone = App::start(&server).await;
+    let alice = phone.sign_in("alice").await;
+    let elsewhere = App::start(&server).await;
+    let bob = elsewhere.sign_in("bob").await;
+    phone.messenger.start_direct_chat(alice.id.clone(), address("bob")).await.expect("chat");
+    elsewhere.conversation_until(&bob.id, &address("alice"), "the request", |r| r.is_invite).await;
+    elsewhere.messenger.accept_invite(chat(&bob, "alice")).await.expect("accepts");
+    phone.conversation_until(&alice.id, &address("bob"), "bob", |r| !r.is_invite).await;
+
+    let registration = PushRegistration {
+        push_key: TOKEN.into(),
+        app_id: "dev.xenia.matrix.ios.dev".into(),
+        gateway_url: "https://xenia-push-gateway.vercel.app/_matrix/push/v1/notify".into(),
+        app_name: "Xenia".into(),
+        device_name: "iPhone".into(),
+        lang: "en".into(),
+    };
+    phone.messenger.clone().register_push(registration).await.expect("registers");
+    assert!(phone.messenger.accounts()[0].capabilities.push, "the server has an app server");
+
+    // The phone goes to the background; bob writes.
+    phone.messenger.pause().await;
+    elsewhere
+        .messenger
+        .send_message(chat(&bob, "alice"), compose_message("wake up".into(), Vec::new()))
+        .await
+        .expect("sends");
+    let woken = wakeups(&gateway, 1).await;
+    let wake = &woken[0];
+    assert_eq!(wake["account"], alice.id.as_str(), "labeled with the account ID");
+    assert_eq!(wake["topic"], "dev.xenia.matrix");
+    assert_eq!(wake["environment"], "sandbox");
+    assert_eq!(wake["token"], TOKEN);
+    let raw = wake.to_string();
+    assert!(!raw.contains("alice@") && !raw.contains("wake up"), "no address, no text: {raw}");
+
+    // The notification extension takes the account while the app is away.
+    let label = phone.label(&alice.id);
+    let secrets: Arc<dyn SecretStore> = Arc::clone(&phone.secrets) as Arc<dyn SecretStore>;
+    let extension = super::extension::open(&phone.config, &secrets, label.clone(), &phone.reach)
+        .await
+        .expect("opens")
+        .expect("signed in");
+    let fetched = extension.fetch(true).await;
+    assert!(!fetched.gave_up);
+    let message = fetched.messages.iter().find(|m| m.message.body == Body::Text { text: "wake up".into() });
+    let message = message.unwrap_or_else(|| panic!("the message: {fetched:?}"));
+    assert_eq!(message.message.room_id, address("bob"));
+    assert_eq!(message.message.account_id, alice.id);
+    assert!(message.message.is_direct && !message.is_quiet);
+
+    // Sharing from the sheet sends with the session for a moment, encrypted.
+    extension
+        .send(&address("bob"), &[crate::share::Step::Text("from the share sheet".into())], &|_| {})
+        .await
+        .expect("shares");
+    elsewhere
+        .conversation_until(&bob.id, &address("alice"), "the share", |r| {
+            matches!(&r.preview, RoomPreview::Message { body: Body::Text { text }, .. } if text == "from the share sheet")
+        })
+        .await;
+
+    // Back in front: the app holds the account again, and the extension gives up at once.
+    phone.messenger.resume().await;
+    phone.list_until("connected again", |_| true).await;
+    let started = std::time::Instant::now();
+    let busy = extension.fetch(true).await;
+    assert!(busy.gave_up && busy.messages.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(5), "gave up quickly: {:?}", started.elapsed());
+    // The app itself has the message.
+    phone
+        .conversation_until(&alice.id, &address("bob"), "the message in the app", |r| {
+            matches!(&r.preview, RoomPreview::Message { body: Body::Text { .. }, .. })
+        })
+        .await;
+
+    // Removing the account stops its pushes.
+    phone.messenger.clone().remove_account(alice.id.clone()).await.expect("removes");
+    assert!(phone.messenger.accounts().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_device_after_verifying_needs_a_decision_before_sending() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let app = App::start(&server).await;
+    let alice = app.sign_in("alice").await;
+    let bob = app.sign_in("bob").await;
+    contacts(&app, &alice, &bob).await;
+    let to_bob = chat(&alice, "bob");
+    app.messenger.send_message(to_bob.clone(), compose_message("first".into(), Vec::new())).await.expect("sends");
+
+    // Alice compares fingerprints with bob's phone and marks it verified.
+    let phone = app
+        .messenger
+        .encryption_identities(to_bob.clone())
+        .await
+        .expect("devices")
+        .into_iter()
+        .find(|i| i.owner == address("bob"))
+        .expect("bob's device");
+    app.messenger
+        .set_identity_trust(alice.id.clone(), phone.owner.clone(), phone.device_id.clone(), IdentityTrust::Verified)
+        .await
+        .expect("verifies");
+
+    // Bob signs in on a tablet: a device alice hasn't decided about.
+    let tablet = App::start(&server).await;
+    tablet.sign_in("bob").await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let new_device = loop {
+        let identities = app.messenger.encryption_identities(to_bob.clone()).await.expect("devices");
+        if let Some(found) =
+            identities.into_iter().find(|i| i.owner == address("bob") && i.device_id != phone.device_id)
+        {
+            break found;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "alice never saw the tablet");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let refused = app.messenger.send_message(to_bob.clone(), compose_message("second".into(), Vec::new())).await;
+    let Err(XeniaError::UndecidedDevices { identities }) = refused else {
+        panic!("expected undecided devices: {refused:?}")
+    };
+    let undecided = identities.iter().find(|i| i.device_id == new_device.device_id).expect("the tablet");
+    assert_eq!(undecided.trust, IdentityTrust::NeedsDecision);
+    assert!(!undecided.fingerprint.is_empty() && !undecided.is_mine);
+
+    // Accepting it (without verifying) lets the message go.
+    app.messenger
+        .set_identity_trust(
+            alice.id.clone(),
+            undecided.owner.clone(),
+            undecided.device_id.clone(),
+            IdentityTrust::Undecided,
+        )
+        .await
+        .expect("accepts");
+    app.messenger.send_message(to_bob, compose_message("second".into(), Vec::new())).await.expect("sends now");
+}

@@ -6726,6 +6726,7 @@ dependencies = [
  "uniffi",
  "url",
  "uuid",
+ "xenia-xmpp",
 ]
 
 [[package]]

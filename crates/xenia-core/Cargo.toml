@@ -1,6 +1,6 @@
 [package]
 name = "xenia-core"
-description = "Xenia's shared engine: the Matrix client, its state and every rule the apps agree on."
+description = "Xenia's shared engine: every account on the device (Matrix and XMPP), its state and every rule the apps agree on."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "../../README.md"
-keywords = ["matrix", "messaging", "chat", "uniffi", "e2ee"]
+keywords = ["matrix", "xmpp", "messaging", "chat", "uniffi"]
 categories = ["network-programming"]
 # An app's engine, built with the apps rather than published on its own.
 publish = false
@@ -46,7 +46,11 @@ unicode-normalization = "0.1.26"
 uniffi = { workspace = true, features = ["macro-scaffolding", "tokio"] }
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
+# The XMPP network: connection, history, OMEMO and files.
+xenia-xmpp = { path = "../xenia-xmpp" }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3.27.0"
+# Real Quark servers for the XMPP adapter's tests.
+xenia-xmpp = { path = "../xenia-xmpp", features = ["testkit"] }

@@ -72,12 +72,28 @@ pub enum XeniaError {
     /// Someone already has that username on that server.
     #[error("username taken")]
     UsernameTaken,
+    /// The server doesn't allow that username (reserved, or characters it refuses).
+    #[error("invalid username")]
+    InvalidUsername,
     /// The server wants a stronger password.
     #[error("weak password")]
     WeakPassword,
     /// The invitation (a link or a scanned code) is malformed, used up or expired.
     #[error("invalid invitation")]
     InviteInvalid,
+
+    // MARK: End-to-end encryption (XMPP's OMEMO)
+    /// New devices of people in the conversation (or of mine) appeared since I last decided, so
+    /// nothing was sent: the app shows each as "New device" with its fingerprint, and once the
+    /// person accepts (`set_identity_trust` with `Verified` after comparing, or `Undecided` to
+    /// accept without verifying) or refuses (`Distrusted`) each, sending again works.
+    #[error("{} device(s) need a decision", identities.len())]
+    UndecidedDevices { identities: Vec<crate::network::EncryptionIdentity> },
+    /// The conversation is encrypted and the message couldn't be encrypted for anyone who
+    /// should read it (they publish no devices, or none can be used). Nothing was sent in the
+    /// clear instead.
+    #[error("couldn't encrypt")]
+    EncryptionFailed,
 
     // MARK: Matrix only
     /// The server doesn't offer the sync Xenia needs (simplified sliding sync).
