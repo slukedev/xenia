@@ -11,8 +11,9 @@ enum AppEnvironment {
 
     /// Where the stores live, and this device's names. The notification extension passes
     /// `forExtension`: it never creates or moves folders, since an empty folder it made would look
-    /// like moved stores to the app.
-    static func clientConfig(forExtension: Bool = false) -> ClientConfig {
+    /// like moved stores to the app. `srvResolver` finds XMPP servers through the system's DNS
+    /// (`SrvLookup`).
+    static func clientConfig(forExtension: Bool = false, srvResolver: SrvResolver? = nil) -> ClientConfig {
         let files = FileManager.default
         let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let caches = files.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -51,7 +52,8 @@ enum AppEnvironment {
             cacheDir: cache.path(percentEncoded: false),
             deviceName: deviceName,
             userAgent: "Xenia/\(version) (\(platform) \(os.majorVersion).\(os.minorVersion))",
-            defaultServer: defaultServer
+            defaultServer: defaultServer,
+            srvResolver: srvResolver
         )
     }
 

@@ -299,6 +299,12 @@ typedef void (*UniffiCallbackInterfaceSecretStoreMethod2)(uint64_t, RustBuffer, 
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_SRV_RESOLVER_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_SRV_RESOLVER_METHOD0
+typedef void (*UniffiCallbackInterfaceSrvResolverMethod0)(uint64_t, RustBuffer, UniffiForeignFutureCompleteRustBuffer _Nonnull, uint64_t, UniffiForeignFutureDroppedCallbackStruct* _Nonnull
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_THREAD_LIST_LISTENER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_THREAD_LIST_LISTENER_METHOD0
 typedef void (*UniffiCallbackInterfaceThreadListListenerMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
@@ -349,6 +355,15 @@ typedef struct UniffiVTableCallbackInterfaceSecretStore {
     UniffiCallbackInterfaceSecretStoreMethod1 _Nonnull save;
     UniffiCallbackInterfaceSecretStoreMethod2 _Nonnull delete;
 } UniffiVTableCallbackInterfaceSecretStore;
+
+#endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_SRV_RESOLVER
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_SRV_RESOLVER
+typedef struct UniffiVTableCallbackInterfaceSrvResolver {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceSrvResolverMethod0 _Nonnull resolve;
+} UniffiVTableCallbackInterfaceSrvResolver;
 
 #endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_THREAD_LIST_LISTENER
@@ -572,6 +587,11 @@ uint64_t uniffi_xenia_core_fn_method_messenger_reorder_accounts(uint64_t ptr, Ru
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_RESUME
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_RESUME
 uint64_t uniffi_xenia_core_fn_method_messenger_resume(uint64_t ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_SEND_HANDED_OFF
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_SEND_HANDED_OFF
+uint64_t uniffi_xenia_core_fn_method_messenger_send_handed_off(uint64_t ptr
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_SIGN_IN_AGAIN
@@ -952,6 +972,26 @@ int8_t uniffi_xenia_core_fn_method_secretstore_save(uint64_t ptr, RustBuffer key
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_SECRETSTORE_DELETE
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_SECRETSTORE_DELETE
 void uniffi_xenia_core_fn_method_secretstore_delete(uint64_t ptr, RustBuffer key, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_CLONE_SRVRESOLVER
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_CLONE_SRVRESOLVER
+uint64_t uniffi_xenia_core_fn_clone_srvresolver(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FREE_SRVRESOLVER
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FREE_SRVRESOLVER
+void uniffi_xenia_core_fn_free_srvresolver(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_INIT_CALLBACK_VTABLE_SRVRESOLVER
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_INIT_CALLBACK_VTABLE_SRVRESOLVER
+void uniffi_xenia_core_fn_init_callback_vtable_srvresolver(const UniffiVTableCallbackInterfaceSrvResolver* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_SRVRESOLVER_RESOLVE
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_SRVRESOLVER_RESOLVE
+uint64_t uniffi_xenia_core_fn_method_srvresolver_resolve(uint64_t ptr, RustBuffer name
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_CLONE_PUSHDECODER
@@ -2025,6 +2065,12 @@ uint16_t uniffi_xenia_core_checksum_method_messenger_resume(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_SEND_HANDED_OFF
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_SEND_HANDED_OFF
+uint16_t uniffi_xenia_core_checksum_method_messenger_send_handed_off(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_SIGN_IN_AGAIN
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_SIGN_IN_AGAIN
 uint16_t uniffi_xenia_core_checksum_method_messenger_sign_in_again(void
@@ -2442,6 +2488,12 @@ uint16_t uniffi_xenia_core_checksum_method_secretstore_save(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_SECRETSTORE_DELETE
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_SECRETSTORE_DELETE
 uint16_t uniffi_xenia_core_checksum_method_secretstore_delete(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_SRVRESOLVER_RESOLVE
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_SRVRESOLVER_RESOLVE
+uint16_t uniffi_xenia_core_checksum_method_srvresolver_resolve(void
     
 );
 #endif

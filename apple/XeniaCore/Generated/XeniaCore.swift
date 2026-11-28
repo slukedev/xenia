@@ -1571,6 +1571,14 @@ public protocol MessengerProtocol: AnyObject, Sendable {
     func resume() async 
     
     /**
+     * Sends what the share sheet or a notification handed to the app while it was running:
+     * call it when an extension says it left something in the outbox (it posts the Darwin
+     * notification `dev.xenia.outbox`). Accounts also send what's there whenever they connect
+     * or come back, so a missed call only delays it.
+     */
+    func sendHandedOff() async 
+    
+    /**
      * Signs in again to an account that was signed out (by its server, or a restore that
      * failed), keeping its ID, name, color and category.
      */
@@ -1849,7 +1857,8 @@ public protocol MessengerProtocol: AnyObject, Sendable {
     
     /**
      * Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
-     * privately where the network can (Matrix), so only my own devices know.
+     * privately where the network can (Matrix), so only my own devices know; XMPP sends
+     * neither delivery receipts nor read markers then, and marks it read on this device.
      */
     func setSendReadReceipts(enabled: Bool) 
     
@@ -2149,6 +2158,29 @@ open func resume()async   {
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_messenger_resume(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_void,
+            completeFunc: ffi_xenia_core_rust_future_complete_void,
+            freeFunc: ffi_xenia_core_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: nil
+            
+        )
+}
+    
+    /**
+     * Sends what the share sheet or a notification handed to the app while it was running:
+     * call it when an extension says it left something in the outbox (it posts the Darwin
+     * notification `dev.xenia.outbox`). Accounts also send what's there whenever they connect
+     * or come back, so a missed call only delays it.
+     */
+open func sendHandedOff()async   {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_send_handed_off(
                         self.uniffiCloneHandle()
                 )
             },
@@ -3238,7 +3270,8 @@ open func setOrganizeSettings(settings: OrganizeSettings)async throws  -> Organi
     
     /**
      * Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
-     * privately where the network can (Matrix), so only my own devices know.
+     * privately where the network can (Matrix), so only my own devices know; XMPP sends
+     * neither delivery receipts nor read markers then, and marks it read on this device.
      */
 open func setSendReadReceipts(enabled: Bool)  {try! rustCall() {
         uniffiCallStatus in
@@ -3770,7 +3803,9 @@ public protocol PendingShareProtocol: AnyObject, Sendable {
     
     /**
      * Sends what hasn't been sent yet, and returns once the server has all of it. A share too
-     * large for the extension is handed to the app instead.
+     * large for the extension is handed to the app instead, and so is one to an XMPP account
+     * the app is running (`HandedOff`): post the Darwin notification `dev.xenia.outbox` then,
+     * so a running app sends it at once (see `Messenger::send_handed_off`).
      */
     func send() async throws  -> ShareOutcome
     
@@ -3877,7 +3912,9 @@ open func progress() -> Double  {
     
     /**
      * Sends what hasn't been sent yet, and returns once the server has all of it. A share too
-     * large for the extension is handed to the app instead.
+     * large for the extension is handed to the app instead, and so is one to an XMPP account
+     * the app is running (`HandedOff`): post the Darwin notification `dev.xenia.outbox` then,
+     * so a running app sends it at once (see `Messenger::send_handed_off`).
      */
 open func send()async throws  -> ShareOutcome  {
     return
@@ -3989,7 +4026,7 @@ public protocol PushDecoderProtocol: AnyObject, Sendable {
     func loadAvatar(mxcUrl: String, sizePx: UInt32) async throws  -> Data
     
     /**
-     * A photo scaled to fit (encrypted ones come whole).
+     * A photo scaled to fit (encrypted Matrix ones come whole; XMPP ones are scaled here).
      */
     func loadThumbnail(source: String, widthPx: UInt32, heightPx: UInt32) async throws  -> Data
     
@@ -4002,6 +4039,11 @@ public protocol PushDecoderProtocol: AnyObject, Sendable {
     /**
      * Sends a reply typed into a notification. Replying isn't reading: no receipt goes out, and
      * the conversation stays unread (my own message would otherwise count as reading it).
+     *
+     * For an XMPP account the app is running (or one the server can't be reached for from
+     * here), the reply goes to the outbox and the app sends it; this returns once it's there.
+     * Post the Darwin notification `dev.xenia.outbox` afterwards so a running app sends it at
+     * once (see `Messenger::send_handed_off`).
      */
     func sendReply(roomId: String, text: String) async throws 
     
@@ -4158,7 +4200,7 @@ open func loadAvatar(mxcUrl: String, sizePx: UInt32)async throws  -> Data  {
 }
     
     /**
-     * A photo scaled to fit (encrypted ones come whole).
+     * A photo scaled to fit (encrypted Matrix ones come whole; XMPP ones are scaled here).
      */
 open func loadThumbnail(source: String, widthPx: UInt32, heightPx: UInt32)async throws  -> Data  {
     return
@@ -4199,6 +4241,11 @@ open func recentMessages(roomId: String, limit: UInt32)async throws  -> [Notific
     /**
      * Sends a reply typed into a notification. Replying isn't reading: no receipt goes out, and
      * the conversation stays unread (my own message would otherwise count as reading it).
+     *
+     * For an XMPP account the app is running (or one the server can't be reached for from
+     * here), the reply goes to the outbox and the app sends it; this returns once it's there.
+     * Post the Darwin notification `dev.xenia.outbox` afterwards so a running app sends it at
+     * once (see `Messenger::send_handed_off`).
      */
 open func sendReply(roomId: String, text: String)async throws   {
     return
@@ -4775,6 +4822,258 @@ public func FfiConverterTypeShareSession_lift(_ handle: UInt64) throws -> ShareS
 #endif
 @Sendable public func FfiConverterTypeShareSession_lower(_ value: ShareSession) -> UInt64 {
     return FfiConverterTypeShareSession.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Looks up DNS SRV records with the platform's own resolver, for finding XMPP servers
+ * (`_xmpps-client._tcp.example.org.`). On iOS there's no resolv.conf for the core's resolver
+ * to read, so the app supplies one backed by dnssd. Without one, the core asks the system's
+ * configured DNS servers itself.
+ *
+ * Called off the main thread; it should give up after a few seconds by itself (the core also
+ * stops waiting after `SRV_TIMEOUT`).
+ */
+public protocol SrvResolver: AnyObject, Sendable {
+    
+    /**
+     * The records for `name`. Empty when there are none, the lookup failed or timed out: the
+     * core then connects to the domain itself (ports 5223 and 5222).
+     */
+    func resolve(name: String) async  -> [SrvRecord]
+    
+}
+/**
+ * Looks up DNS SRV records with the platform's own resolver, for finding XMPP servers
+ * (`_xmpps-client._tcp.example.org.`). On iOS there's no resolv.conf for the core's resolver
+ * to read, so the app supplies one backed by dnssd. Without one, the core asks the system's
+ * configured DNS servers itself.
+ *
+ * Called off the main thread; it should give up after a few seconds by itself (the core also
+ * stops waiting after `SRV_TIMEOUT`).
+ */
+open class SrvResolverImpl: SrvResolver, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_xenia_core_fn_clone_srvresolver(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_xenia_core_fn_free_srvresolver(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * The records for `name`. Empty when there are none, the lookup failed or timed out: the
+     * core then connects to the domain itself (ports 5223 and 5222).
+     */
+open func resolve(name: String)async  -> [SrvRecord]  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_srvresolver_resolve(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(name)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeSrvRecord.lift,
+            errorHandler: nil
+            
+        )
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceSrvResolver {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceSrvResolver = UniffiVTableCallbackInterfaceSrvResolver(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeSrvResolver.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface SrvResolver: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeSrvResolver.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface SrvResolver: handle missing in uniffiClone")
+            }
+        },
+        resolve: { (
+            uniffiHandle: UInt64,
+            name: RustBuffer,
+            uniffiFutureCallback: @escaping UniffiForeignFutureCompleteRustBuffer,
+            uniffiCallbackData: UInt64,
+            uniffiOutDroppedCallback: UnsafeMutablePointer<UniffiForeignFutureDroppedCallbackStruct>
+        ) in
+            nonisolated(unsafe) let name = name
+
+            let makeCall: @Sendable () async throws -> [SrvRecord] = {
+                () async throws -> [SrvRecord] in
+                guard let uniffiObj = try? FfiConverterTypeSrvResolver.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return await uniffiObj.resolve(
+                     name: try FfiConverterString.lift(name)
+                )
+            }
+
+            let uniffiHandleSuccess: @Sendable ([SrvRecord]) -> () = { (returnValue) in
+                uniffiFutureCallback(
+                    uniffiCallbackData,
+                    UniffiForeignFutureResultRustBuffer(
+                        returnValue: FfiConverterSequenceTypeSrvRecord.lower(returnValue),
+                        callStatus: RustCallStatus()
+                    )
+                )
+            }
+            let uniffiHandleError: @Sendable (Int8, RustBuffer) -> () = { (statusCode, errorBuf) in
+                uniffiFutureCallback(
+                    uniffiCallbackData,
+                    UniffiForeignFutureResultRustBuffer(
+                        returnValue: RustBuffer.empty(),
+                        callStatus: RustCallStatus(code: statusCode, errorBuf: errorBuf)
+                    )
+                )
+            }
+            uniffiTraitInterfaceCallAsync(
+                makeCall: makeCall,
+                handleSuccess: uniffiHandleSuccess,
+                handleError: uniffiHandleError,
+                droppedCallback: uniffiOutDroppedCallback
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceSrvResolver> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceSrvResolver>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitSrvResolver() {
+    uniffi_xenia_core_fn_init_callback_vtable_srvresolver(UniffiCallbackInterfaceSrvResolver.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSrvResolver: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<SrvResolver>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = SrvResolver
+
+    public static func lift(_ handle: UInt64) throws -> SrvResolver {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return SrvResolverImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: SrvResolver) -> UInt64 {
+         if let rustImpl = value as? SrvResolverImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SrvResolver {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: SrvResolver, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSrvResolver_lift(_ handle: UInt64) throws -> SrvResolver {
+    return try FfiConverterTypeSrvResolver.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSrvResolver_lower(_ value: SrvResolver) -> UInt64 {
+    return FfiConverterTypeSrvResolver.lower(value)
 }
 
 
@@ -7374,7 +7673,7 @@ public func FfiConverterTypeCategoryList_lift(_ buf: RustBuffer) throws -> Categ
 /**
  * Where Xenia keeps its files, and how this device introduces itself.
  */
-public struct ClientConfig: Equatable, Hashable {
+public struct ClientConfig {
     /**
      * A folder for databases that must survive (the session's state and encryption keys).
      */
@@ -7395,6 +7694,11 @@ public struct ClientConfig: Equatable, Hashable {
      * The server the sign-in screen starts with, like "matrix.org".
      */
     public let defaultServer: String
+    /**
+     * The platform's DNS SRV lookups, for finding XMPP servers; `None` uses the core's own
+     * resolver.
+     */
+    public let srvResolver: SrvResolver?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7413,12 +7717,17 @@ public struct ClientConfig: Equatable, Hashable {
          */userAgent: String, 
         /**
          * The server the sign-in screen starts with, like "matrix.org".
-         */defaultServer: String) {
+         */defaultServer: String, 
+        /**
+         * The platform's DNS SRV lookups, for finding XMPP servers; `None` uses the core's own
+         * resolver.
+         */srvResolver: SrvResolver? = nil) {
         self.dataDir = dataDir
         self.cacheDir = cacheDir
         self.deviceName = deviceName
         self.userAgent = userAgent
         self.defaultServer = defaultServer
+        self.srvResolver = srvResolver
     }
 
     
@@ -7441,7 +7750,8 @@ public struct FfiConverterTypeClientConfig: FfiConverterRustBuffer {
                 cacheDir: FfiConverterString.read(from: &buf), 
                 deviceName: FfiConverterString.read(from: &buf), 
                 userAgent: FfiConverterString.read(from: &buf), 
-                defaultServer: FfiConverterString.read(from: &buf)
+                defaultServer: FfiConverterString.read(from: &buf), 
+                srvResolver: FfiConverterOptionTypeSrvResolver.read(from: &buf)
         )
     }
 
@@ -7451,6 +7761,7 @@ public struct FfiConverterTypeClientConfig: FfiConverterRustBuffer {
         FfiConverterString.write(value.deviceName, into: &buf)
         FfiConverterString.write(value.userAgent, into: &buf)
         FfiConverterString.write(value.defaultServer, into: &buf)
+        FfiConverterOptionTypeSrvResolver.write(value.srvResolver, into: &buf)
     }
 }
 
@@ -7839,6 +8150,12 @@ public struct ConversationSummary: Equatable, Hashable {
      * The latest message I sent is still sending, or failed.
      */
     public let lastSendState: SendState?
+    /**
+     * Renaming it changes only what I call it (an XMPP contact's name, or a group's bookmark
+     * when I don't own the group), not its name for everyone in it. The app says so beside
+     * the name field.
+     */
+    public let renamesOnlyForMe: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7900,7 +8217,12 @@ public struct ConversationSummary: Equatable, Hashable {
          */draft: String?, 
         /**
          * The latest message I sent is still sending, or failed.
-         */lastSendState: SendState?) {
+         */lastSendState: SendState?, 
+        /**
+         * Renaming it changes only what I call it (an XMPP contact's name, or a group's bookmark
+         * when I don't own the group), not its name for everyone in it. The app says so beside
+         * the name field.
+         */renamesOnlyForMe: Bool = false) {
         self.accountId = accountId
         self.id = id
         self.version = version
@@ -7935,6 +8257,7 @@ public struct ConversationSummary: Equatable, Hashable {
         self.timestampMs = timestampMs
         self.draft = draft
         self.lastSendState = lastSendState
+        self.renamesOnlyForMe = renamesOnlyForMe
     }
 
     
@@ -7986,7 +8309,8 @@ public struct FfiConverterTypeConversationSummary: FfiConverterRustBuffer {
                 preview: FfiConverterTypeRoomPreview.read(from: &buf), 
                 timestampMs: FfiConverterInt64.read(from: &buf), 
                 draft: FfiConverterOptionString.read(from: &buf), 
-                lastSendState: FfiConverterOptionTypeSendState.read(from: &buf)
+                lastSendState: FfiConverterOptionTypeSendState.read(from: &buf), 
+                renamesOnlyForMe: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -8025,6 +8349,7 @@ public struct FfiConverterTypeConversationSummary: FfiConverterRustBuffer {
         FfiConverterInt64.write(value.timestampMs, into: &buf)
         FfiConverterOptionString.write(value.draft, into: &buf)
         FfiConverterOptionTypeSendState.write(value.lastSendState, into: &buf)
+        FfiConverterBool.write(value.renamesOnlyForMe, into: &buf)
     }
 }
 
@@ -11166,6 +11491,79 @@ public func FfiConverterTypeSnapshotAccount_lift(_ buf: RustBuffer) throws -> Sn
 #endif
 @Sendable public func FfiConverterTypeSnapshotAccount_lower(_ value: SnapshotAccount) -> RustBuffer {
     return FfiConverterTypeSnapshotAccount.lower(value)
+}
+
+
+/**
+ * One DNS SRV record (RFC 2782), as the platform's resolver found it.
+ */
+public struct SrvRecord: Equatable, Hashable {
+    /**
+     * The host to connect to, with or without the trailing dot. `"."` means the service is
+     * decidedly not offered.
+     */
+    public let target: String
+    public let port: UInt16
+    public let priority: UInt16
+    public let weight: UInt16
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The host to connect to, with or without the trailing dot. `"."` means the service is
+         * decidedly not offered.
+         */target: String, port: UInt16, priority: UInt16, weight: UInt16) {
+        self.target = target
+        self.port = port
+        self.priority = priority
+        self.weight = weight
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SrvRecord: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSrvRecord: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SrvRecord {
+        return
+            try SrvRecord(
+                target: FfiConverterString.read(from: &buf), 
+                port: FfiConverterUInt16.read(from: &buf), 
+                priority: FfiConverterUInt16.read(from: &buf), 
+                weight: FfiConverterUInt16.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SrvRecord, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.target, into: &buf)
+        FfiConverterUInt16.write(value.port, into: &buf)
+        FfiConverterUInt16.write(value.priority, into: &buf)
+        FfiConverterUInt16.write(value.weight, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSrvRecord_lift(_ buf: RustBuffer) throws -> SrvRecord {
+    return try FfiConverterTypeSrvRecord.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSrvRecord_lower(_ value: SrvRecord) -> RustBuffer {
+    return FfiConverterTypeSrvRecord.lower(value)
 }
 
 
@@ -16380,6 +16778,30 @@ fileprivate struct FfiConverterOptionTypeShareSession: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeSrvResolver: FfiConverterRustBuffer {
+    typealias SwiftType = SrvResolver?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSrvResolver.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSrvResolver.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeAccountLabel: FfiConverterRustBuffer {
     typealias SwiftType = AccountLabel?
 
@@ -17584,6 +18006,31 @@ fileprivate struct FfiConverterSequenceTypeSnapshotAccount: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeSrvRecord: FfiConverterRustBuffer {
+    typealias SwiftType = [SrvRecord]
+
+    public static func write(_ value: [SrvRecord], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeSrvRecord.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SrvRecord] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [SrvRecord]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeSrvRecord.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeSuggestedCategory: FfiConverterRustBuffer {
     typealias SwiftType = [SuggestedCategory]
 
@@ -17892,6 +18339,96 @@ fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: In
     } else {
         print("uniffiFutureContinuationCallback invalid handle")
     }
+}
+private func uniffiTraitInterfaceCallAsync<T>(
+    makeCall: @escaping @Sendable () async throws -> T,
+    handleSuccess: @escaping @Sendable (T) -> (),
+    handleError: @escaping @Sendable (Int8, RustBuffer) -> (),
+    droppedCallback: UnsafeMutablePointer<UniffiForeignFutureDroppedCallbackStruct>
+) {
+    let task = Task {
+        // Note: it's important we call either `handleSuccess` or `handleError` exactly once.  Each
+        // call consumes an Arc reference, which means there should be no possibility of a double
+        // call.  The following code is structured so that will will never call both `handleSuccess`
+        // and `handleError`, even in the face of weird errors.
+        //
+        // On platforms that need extra machinery to make C-ABI calls, like JNA or ctypes, it's
+        // possible that we fail to make either call.  However, it doesn't seem like this is
+        // possible on Swift since swift can just make the C call directly.
+        var callResult: T
+        do {
+            callResult = try await makeCall()
+        } catch {
+            handleError(CALL_UNEXPECTED_ERROR, FfiConverterString.lower(String(describing: error)))
+            return
+        }
+        handleSuccess(callResult)
+    }
+    let handle = UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.insert(obj: task)
+    droppedCallback.pointee = UniffiForeignFutureDroppedCallbackStruct(
+        handle: handle,
+        free: uniffiForeignFutureDroppedCallback
+    )
+}
+
+private func uniffiTraitInterfaceCallAsyncWithError<T, E>(
+    makeCall: @escaping @Sendable () async throws -> T,
+    handleSuccess: @escaping @Sendable (T) -> (),
+    handleError: @escaping @Sendable (Int8, RustBuffer) -> (),
+    lowerError: @escaping @Sendable (E) -> RustBuffer,
+    droppedCallback: UnsafeMutablePointer<UniffiForeignFutureDroppedCallbackStruct>
+) {
+    let task = Task {
+        // See the note in uniffiTraitInterfaceCallAsync for details on `handleSuccess` and
+        // `handleError`.
+        var callResult: T
+        do {
+            callResult = try await makeCall()
+        } catch let error as E {
+            handleError(CALL_ERROR, lowerError(error))
+            return
+        } catch {
+            handleError(CALL_UNEXPECTED_ERROR, FfiConverterString.lower(String(describing: error)))
+            return
+        }
+        handleSuccess(callResult)
+    }
+    let handle = UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.insert(obj: task)
+    droppedCallback.pointee = UniffiForeignFutureDroppedCallbackStruct(
+        handle: handle,
+        free: uniffiForeignFutureDroppedCallback
+    )
+}
+
+// Borrow the callback handle map implementation to store foreign future handles
+// TODO: consolidate the handle-map code (https://github.com/mozilla/uniffi-rs/pull/1823)
+fileprivate let UNIFFI_FOREIGN_FUTURE_HANDLE_MAP = UniffiHandleMap<UniffiForeignFutureTask>()
+
+// Protocol for tasks that handle foreign futures.
+//
+// Defining a protocol allows all tasks to be stored in the same handle map.  This can't be done
+// with the task object itself, since has generic parameters.
+fileprivate protocol UniffiForeignFutureTask {
+    func cancel()
+}
+
+extension Task: UniffiForeignFutureTask {}
+
+private func uniffiForeignFutureDroppedCallback(handle: UInt64) {
+    do {
+        let task = try UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.remove(handle: handle)
+        // Set the cancellation flag on the task.  If it's still running, the code can check the
+        // cancellation flag or call `Task.checkCancellation()`.  If the task has completed, this is
+        // a no-op.
+        task.cancel()
+    } catch {
+        print("uniffiForeignFutureDroppedCallback: handle missing from handlemap")
+    }
+}
+
+// For testing
+public func uniffiForeignFutureHandleCountXeniaCore() -> Int {
+    UNIFFI_FOREIGN_FUTURE_HANDLE_MAP.count
 }
 /**
  * The accounts saved on this device, in the app's order, for the extensions: read only, and
@@ -18353,6 +18890,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_messenger_resume() != 64649) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_xenia_core_checksum_method_messenger_send_handed_off() != 26003) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_xenia_core_checksum_method_messenger_sign_in_again() != 8492) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -18527,7 +19067,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_messenger_set_organize_settings() != 43952) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_messenger_set_send_read_receipts() != 57751) {
+    if (uniffi_xenia_core_checksum_method_messenger_set_send_read_receipts() != 35832) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_messenger_set_show_membership_changes() != 7490) {
@@ -18563,6 +19103,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_secretstore_delete() != 45942) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_xenia_core_checksum_method_srvresolver_resolve() != 45126) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_xenia_core_checksum_method_pushdecoder_account() != 8997) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -18578,13 +19121,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_pushdecoder_load_avatar() != 40350) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pushdecoder_load_thumbnail() != 61154) {
+    if (uniffi_xenia_core_checksum_method_pushdecoder_load_thumbnail() != 64179) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_pushdecoder_recent_messages() != 4964) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pushdecoder_send_reply() != 35992) {
+    if (uniffi_xenia_core_checksum_method_pushdecoder_send_reply() != 58871) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_messagesearch_cancel() != 11964) {
@@ -18605,7 +19148,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_pendingshare_progress() != 41696) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_xenia_core_checksum_method_pendingshare_send() != 28115) {
+    if (uniffi_xenia_core_checksum_method_pendingshare_send() != 16366) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_sharesession_accounts() != 6249) {
@@ -18719,6 +19262,7 @@ private let initializationResult: InitializationResult = {
 
     uniffiCallbackInitMessengerListener()
     uniffiCallbackInitSecretStore()
+    uniffiCallbackInitSrvResolver()
     uniffiCallbackInitThreadListListener()
     uniffiCallbackInitTimelineListener()
     uniffiCallbackInitVerificationListener()

@@ -207,7 +207,7 @@ final class AppModel {
     private(set) var isActive = true
 
     init() {
-        let config = AppEnvironment.clientConfig()
+        let config = AppEnvironment.clientConfig(srvResolver: SrvLookup())
         let events = MessengerEvents()
         let secrets = AppEnvironment.secretStore()
         messenger = Messenger(config: config, secrets: secrets, listener: events)
