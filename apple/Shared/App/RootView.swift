@@ -18,15 +18,16 @@ struct RootView: View {
                     .transition(.opacity)
             case .welcome:
                 WelcomeView()
+                    .appLinks(model.links)
                     .transition(.opacity)
             case .ready:
                 #if os(macOS)
                 MacRootView()
-                    .matrixLinks(model.links)
+                    .appLinks(model.links)
                     .transition(.opacity)
                 #else
                 PhoneRootView()
-                    .matrixLinks(model.links)
+                    .appLinks(model.links)
                     .transition(.opacity)
                 #endif
             }

@@ -101,6 +101,8 @@ final class Navigation {
         case addPeople(ConversationRef)
         case addAccount
         case signInAgain(AccountId)
+        /// Create Account on an XMPP server, from an invitation link or code.
+        case createXMPPAccount(SignUpPrefill)
 
         var id: Self { self }
     }
@@ -284,7 +286,7 @@ extension Navigation.Sheet {
         case .newMessage(let id), .newGroup(let id), .browseRooms(let id): id
         case .addPeople(let ref): ref.accountId
         case .signInAgain(let id): id
-        case .settings, .addAccount: nil
+        case .settings, .addAccount, .createXMPPAccount: nil
         }
     }
 }
