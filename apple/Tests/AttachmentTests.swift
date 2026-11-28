@@ -47,54 +47,6 @@ struct AttachmentTests {
         #expect(first.thumbnailSource == "mxc://a-thumb")
     }
 
-    @Test("Pins are favorites in a steady order, nine at most, never invitations")
-    func pins() {
-        let names = ["Zoe", "alex", "Maya", "Book Club", "Coffee", "Dana", "Eli", "Fran", "Gus", "Hal", "Ivy"]
-        var rooms = names.map { Self.room($0, favourite: true) }
-        rooms.append(Self.room("Aaron", favourite: false))
-        rooms.append(Self.room("Abby", favourite: true, invite: true))
-
-        let pins = PinnedConversations.pins(from: rooms)
-
-        #expect(pins.map(\.name) == ["alex", "Book Club", "Coffee", "Dana", "Eli", "Fran", "Gus", "Hal", "Ivy"])
-    }
-
-    @Test("Arranged pins keep their places; ones never arranged follow, by name")
-    func arrangedPins() {
-        let rooms = [
-            Self.room("Zoe", favourite: true, order: 0.2),
-            Self.room("Maya", favourite: true),
-            Self.room("Book Club", favourite: true, order: 0.8),
-            Self.room("alex", favourite: true),
-            Self.room("Coffee", favourite: true, order: 0.5),
-        ]
-
-        #expect(PinnedConversations.pins(from: rooms).map(\.name) == ["Zoe", "Coffee", "Book Club", "alex", "Maya"])
-    }
-
-    @Test("Moving a pin saves only its new place, between its neighbors")
-    func movingOnePin() {
-        let current = ["a": 0.2, "b": 0.4, "c": 0.6, "d": 0.8]
-
-        #expect(PinOrder.changes(for: ["d", "a", "b", "c"], current: current) == ["d": 0.1])
-        #expect(PinOrder.changes(for: ["a", "c", "b", "d"], current: current).count == 1)
-        #expect(PinOrder.changes(for: ["b", "c", "d", "a"], current: current) == ["a": 0.9])
-        #expect(PinOrder.changes(for: ["a", "b", "c", "d"], current: current).isEmpty)
-    }
-
-    @Test("Pins never arranged, or packed too tight to fit between, all get even places", arguments: [
-        [String: Double](),
-        ["a": 0.5, "b": 0.5 + 1e-9, "c": 0.5 + 2e-9, "d": 0.5 + 3e-9],
-    ])
-    func spreadingPins(current: [String: Double]) {
-        // c moves between a and b, which leave it no room.
-        let ids = ["a", "c", "b", "d"]
-        let changes = PinOrder.changes(for: ids, current: current)
-        let places = ids.map { changes[$0] ?? current[$0]! }
-
-        #expect(places == [0.2, 0.4, 0.6, 0.8])
-    }
-
     @Test("Reactions are suggested from what the message says", arguments: [
         ("We shipped it!", "🎉"),
         ("Thanks so much for the help", "🙏"),
@@ -149,18 +101,6 @@ struct AttachmentTests {
             isOwn: isOwn, timestampMs: 0, content: content, isEdited: false, mentionsMe: false, sendState: .sent,
             reactions: reactions, reply: nil, thread: nil, readBy: [], canEdit: false, canReply: true, canForward: true, canRedact: false,
             isPinned: false, run: RunPosition(isFirst: true, isLast: true), showSender: false, delivery: nil, seen: nil, isHighlighted: false
-        )
-    }
-
-    private static func room(_ name: String, favourite: Bool, invite: Bool = false, order: Double? = nil) -> RoomSummary {
-        RoomSummary(
-            id: "!\(name):localhost", name: name, avatarUrl: nil, avatarSeed: name, dmUserId: nil, scope: .chats,
-            isDirect: true, isDm: true, isEncrypted: false, isFavourite: favourite, favouriteOrder: order, isLowPriority: false, isArchived: false,
-            isInvite: invite, isPublic: false, inviterName: nil, topic: nil, alias: nil,
-            memberCount: 2, unreadCount: 0, mentionCount: 0, isMarkedUnread: false, isMuted: false,
-            notificationMode: .allMessages, hasOwnNotificationMode: false, isUnread: false, unreadKind: .none,
-            pinnedEventIds: [], preview: .message(sender: nil, body: .text(text: ""), mentionsMe: false, isOwn: false),
-            timestampMs: 0, draft: nil, lastSendState: nil
         )
     }
 }

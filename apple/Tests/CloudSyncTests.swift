@@ -48,8 +48,8 @@ struct CloudSyncTests {
         let center = NotificationCenter()
         cloud.start(center: center)
 
-        preferences.unifiedList = true
-        #expect(store.values[CloudPreferences.cloudKey("unifiedList")] as? Bool == true)
+        preferences.colorCodePeople = true
+        #expect(store.values[CloudPreferences.cloudKey("colorCodePeople")] as? Bool == true)
 
         // Another device turns read receipts off.
         store.values[CloudPreferences.cloudKey("sendReadReceipts")] = false
