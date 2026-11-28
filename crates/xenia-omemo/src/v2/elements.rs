@@ -41,6 +41,10 @@ fn text_element(name: &str, bytes: &[u8]) -> Element {
     Element::builder(name, NS).append(STANDARD.encode(bytes)).build()
 }
 
+/// The most device ids read from one list; the rest are ignored. Far more than any account
+/// has, and the XMPP layer keeps fewer still.
+const MAX_LISTED_DEVICES: usize = 1024;
+
 /// An account's OMEMO 2 device list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeviceList {
@@ -56,10 +60,14 @@ impl TryFrom<Element> for DeviceList {
             return Err(OmemoError::Malformed("not an OMEMO 2 device list"));
         }
         let mut devices = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for child in element.children().filter(|child| child.is("device", NS)) {
+            if devices.len() == MAX_LISTED_DEVICES {
+                break;
+            }
             // One bad entry does not hide the others.
             if let Ok(id) = device_id(child, "id", "device id")
-                && !devices.contains(&id)
+                && seen.insert(id)
             {
                 devices.push(id);
             }
@@ -281,6 +289,14 @@ mod tests {
         assert_eq!(list.devices, vec![12345, 4223]);
         let back = Element::from(list.clone());
         assert_eq!(DeviceList::try_from(back).expect("parses"), list);
+    }
+
+    #[test]
+    fn huge_device_lists_are_read_up_to_a_bound() {
+        let entries: String = (1..=5000).chain(1..=5000).map(|id| format!("<device id='{id}'/>")).collect();
+        let list = DeviceList::try_from(parse(&format!("<devices xmlns='urn:xmpp:omemo:2'>{entries}</devices>")))
+            .expect("parses");
+        assert_eq!(list.devices, (1..=MAX_LISTED_DEVICES as u32).collect::<Vec<_>>());
     }
 
     #[test]
