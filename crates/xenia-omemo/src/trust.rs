@@ -58,7 +58,7 @@ pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
     /// The fingerprint of an identity key.
-    pub fn of(identity: &IdentityKey) -> Self {
+    pub(crate) fn of(identity: &IdentityKey) -> Self {
         let mut bytes = [0u8; 32];
         // The key bytes come without the 0x05 type prefix and are always 32 bytes long.
         bytes.copy_from_slice(identity.public_key().public_key_bytes());
