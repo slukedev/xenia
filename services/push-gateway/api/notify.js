@@ -1,8 +1,11 @@
 // POST /_matrix/push/v1/notify (vercel.json routes it here).
 import { notify } from '../lib/gateway.js';
 import { credentialsFromEnvironment, send } from '../lib/apns.js';
+import { isJSON, readBody } from '../lib/request.js';
+import { throttle } from '../lib/throttle.js';
 
 let credentials;
+const limit = throttle();
 
 export default async function handler(req, res) {
   if (req.method === 'GET') {
@@ -12,6 +15,9 @@ export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ errcode: 'M_UNRECOGNIZED', error: 'Use POST' });
   }
+  if (!isJSON(req)) {
+    return res.status(415).json({ errcode: 'M_NOT_JSON', error: 'Send application/json' });
+  }
   try {
     credentials ??= credentialsFromEnvironment();
   } catch (error) {
@@ -19,11 +25,7 @@ export default async function handler(req, res) {
     // The homeserver keeps retrying with backoff, so pushes resume once the key is added.
     return res.status(503).json({ error: 'The gateway has no APNs key yet' });
   }
-  const body = typeof req.body === 'string' ? safeParse(req.body) : req.body;
-  const result = await notify(body, (request) => send(request, credentials));
+  const { body } = readBody(req);
+  const result = await notify(body, (request) => send(request, credentials), console, limit);
   return res.status(result.status).json(result.body);
-}
-
-function safeParse(text) {
-  try { return JSON.parse(text); } catch { return undefined; }
 }

@@ -196,3 +196,111 @@ test('provider tokens verify with the key and stay the same within a window', ()
   assert.equal(providerToken(credentials, now + 20 * 60_000).iat, iat);
   assert.notEqual(providerToken(credentials, now + 30 * 60_000).iat, iat);
 });
+
+test('unread counts are kept within what a badge can be', async () => {
+  const { sent, send } = recorder();
+  await notify(push([device()], { counts: { unread: 2 ** 40 } }), send, quiet);
+  await notify(push([device()], { counts: { unread: -5 } }), send, quiet);
+  assert.deepEqual(sent.map((r) => [r.payload.aps.badge, r.payload.unread_count]), [[99_999, 99_999], [0, 0]]);
+});
+
+test('a device named twice in one push gets it once', async () => {
+  const { sent, send } = recorder();
+  const result = await notify(push([device(), device(), device('dev.xenia.matrix.ios', TOKEN.toUpperCase())]), send, quiet);
+  assert.deepEqual(result, { status: 200, body: { rejected: [] } });
+  assert.equal(sent.length, 1);
+});
+
+test('app IDs that name properties every object has are unknown apps', async () => {
+  const { sent, send } = recorder();
+  const names = ['constructor', 'toString', '__proto__', 'hasOwnProperty', 'valueOf'];
+  const result = await notify(push(names.map((name, i) => device(name, `${i}0`.repeat(32)))), send, quiet);
+  assert.equal(result.status, 200);
+  assert.equal(result.body.rejected.length, names.length);
+  assert.equal(sent.length, 0);
+});
+
+test('devices that are not objects are a bad request, not a crash', async () => {
+  const { sent, send } = recorder();
+  for (const devices of [[null], [device(), null], ['pushkey'], [[]], [42]]) {
+    assert.equal((await notify(push(devices), send, quiet)).status, 400, JSON.stringify(devices));
+  }
+  assert.equal((await notify({ notification: null }, send, quiet)).status, 400);
+  assert.equal((await notify({ notification: [] }, send, quiet)).status, 400);
+  const odd = await notify(push([{ app_id: 'dev.xenia.matrix.ios', pushkey: { $ne: 1 } }]), send, quiet);
+  assert.deepEqual(odd, { status: 200, body: { rejected: [] } }, 'only pushkeys that are strings are handed back');
+  assert.equal(sent.length, 0);
+});
+
+test('what the gateway logs about a refused pushkey is its own words', async () => {
+  const lines = [];
+  const log = { warn: (line) => lines.push(line), error: (line) => lines.push(line) };
+  await notify(push([device(`evil\n${'x'.repeat(10_000)}`)]), recorder().send, log);
+  assert.deepEqual(lines, ['Rejected a pushkey: unknown app']);
+});
+
+test('a device over its rate misses pushes but keeps its pusher', async () => {
+  const { sent, send } = recorder();
+  const { throttle } = await import('../lib/throttle.js');
+  const limit = throttle(2);
+  const results = [];
+  for (let i = 0; i < 3; i += 1) results.push(await notify(push([device()]), send, quiet, limit));
+  assert.deepEqual(results.map((r) => [r.status, r.body.rejected]), [[200, []], [200, []], [200, []]]);
+  assert.equal(sent.length, 2);
+  await notify(push([device('dev.xenia.matrix.ios', 'f6'.repeat(32))]), send, quiet, limit);
+  assert.equal(sent.length, 3, 'other devices are not held back');
+});
+
+test('a device\'s badge and wake-up go to Apple together, each expiring in time', async () => {
+  let inFlight = 0;
+  let most = 0;
+  const sent = [];
+  const send = async (request) => {
+    sent.push(request);
+    inFlight += 1;
+    most = Math.max(most, inFlight);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    inFlight -= 1;
+    return { status: 200 };
+  };
+  await notify(push([device()], { event_id: undefined, room_id: undefined, counts: { unread: 1 } }), send, quiet);
+  assert.equal(most, 2);
+  const now = Date.now() / 1000;
+  for (const request of sent) {
+    const left = Number(request.headers['apns-expiration']) - now;
+    assert.ok(left > 3500 && left <= 3600, `a badge or wake-up is stale within the hour, not ${left}s`);
+  }
+  await notify(push([device()]), send, quiet);
+  const left = Number(sent[2].headers['apns-expiration']) - now;
+  assert.ok(left > 86_000 && left <= 86_400, 'a message alert is still worth a day later');
+});
+
+test('a dead token found by the wake-up alone is still handed back', async () => {
+  const send = async (request) => (request.headers['apns-push-type'] === 'background' ? { status: 410, reason: 'Unregistered' } : { status: 200 });
+  const result = await notify(push([device()], { event_id: undefined, counts: { unread: 1 } }), send, quiet);
+  assert.deepEqual(result, { status: 200, body: { rejected: [TOKEN] } });
+});
+
+test('the endpoint takes only JSON, and a broken body is a bad request', async () => {
+  const { default: handler } = await import('../api/notify.js');
+  const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const saved = { ...process.env };
+  process.env.APNS_KEY = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  process.env.APNS_KEY_ID = 'KEY123';
+  const call = async (req) => {
+    const res = { code: 0, json(v) { this.sent = v; return this; }, status(c) { this.code = c; return this; } };
+    await handler({ method: 'POST', headers: { 'content-type': 'application/json' }, ...req }, res);
+    return res;
+  };
+  try {
+    assert.equal((await call({ headers: { 'content-type': 'text/plain' }, body: JSON.stringify(push([device()])) })).code, 415);
+    assert.equal((await call({ headers: {}, body: push([device()]) })).code, 415);
+    const broken = { method: 'POST', headers: { 'content-type': 'application/json' } };
+    Object.defineProperty(broken, 'body', { get() { throw new SyntaxError('Unexpected token'); } });
+    assert.equal((await call(broken)).code, 400);
+    assert.equal((await call({ body: '{"notification":' })).code, 400);
+    assert.equal((await call({ body: push([null]) })).code, 400);
+  } finally {
+    process.env = saved;
+  }
+});
