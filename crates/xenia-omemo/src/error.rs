@@ -88,6 +88,16 @@ pub enum OmemoError {
         device_id: u32,
     },
 
+    /// An OMEMO 0.3 message from a device that has sent OMEMO 2 before. It is refused: OMEMO
+    /// 0.3 lacks OMEMO 2's protections (the SCE envelope), and an honest client only falls
+    /// back if someone made it believe we lost OMEMO 2.
+    #[error("device {device_id} of {jid} speaks OMEMO 2 but sent OMEMO 0.3")]
+    Downgrade {
+        /// The account.
+        jid: BareJid,
+        /// The device.
+        device_id: u32,
+    },
     /// The account's devices started more sessions with us than
     /// [`crate::OmemoConfig::max_new_sessions_per_account`] allows for now; this one was
     /// refused unread.

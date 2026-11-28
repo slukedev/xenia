@@ -364,6 +364,10 @@ impl Engine {
             if device.jid == self.jid && device.device_id == self.device_id {
                 continue;
             }
+            if version == Version::V03 && self.store.omemo2_mark(device.jid.as_str(), device.device_id)?.is_some() {
+                plan.skipped.push(SkippedDevice { device, version, reason: SkipReason::SpeaksOmemo2 });
+                continue;
+            }
             match self.trust_of(&device)? {
                 Some((Trust::Distrusted, _)) => {
                     plan.skipped.push(SkippedDevice { device, version, reason: SkipReason::Distrusted })
@@ -668,6 +672,9 @@ impl Engine {
         let key =
             encrypted.header.keys.iter().find(|key| key.rid == self.device_id).ok_or(OmemoError::NotForThisDevice)?;
         let incoming = Incoming::parse(key)?;
+        if self.store.omemo2_mark(device.jid.as_str(), device.device_id)? == Some(true) {
+            return Err(OmemoError::Downgrade { jid: device.jid.clone(), device_id: device.device_id });
+        }
 
         self.store.begin()?;
         let outcome = self.decrypt_in_transaction(&device, incoming, &encrypted).await;
@@ -772,6 +779,17 @@ impl Engine {
             new_session,
             republish_bundle: prekey_consumed,
             needs_reply: new_session || heartbeat,
+        })
+    }
+
+    /// Remembers that these devices of `jid` are in its OMEMO 2 device list.
+    pub fn note_omemo2_devices(&mut self, jid: &BareJid, device_ids: &[u32]) -> Result<()> {
+        self.transaction(|engine| {
+            let now = unix_now();
+            for &device_id in device_ids {
+                engine.store.mark_omemo2(jid.as_str(), device_id, false, now)?;
+            }
+            Ok(())
         })
     }
 

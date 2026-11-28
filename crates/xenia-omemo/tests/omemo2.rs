@@ -327,3 +327,50 @@ async fn our_bundle_and_device_list_have_the_wire_form() {
     let xml = String::from(&Element::from(list));
     assert!(xml.contains(&format!("<device id='{}'/>", alice.device_id())), "{xml}");
 }
+
+// A server that edits device lists could otherwise take OMEMO 2's protections away from a
+// device: drop it from the OMEMO 2 list and everyone falls back to OMEMO 0.3 for it.
+#[tokio::test]
+async fn a_device_listed_for_omemo_2_never_gets_0_3_again() {
+    let directory = Directory::default();
+    let alice = device("alice@example.org", &directory).await;
+    let bob = device("bob@example.net", &directory).await;
+    let only_0_3 = Recipients { v03: vec![(bob.own_jid().clone(), vec![bob.device_id()])], v2: Vec::new() };
+    assert!(alice.encrypt_message(&only_0_3, b"x", b"x", &directory).await.is_ok(), "an OMEMO 0.3 device");
+
+    alice.note_omemo2_devices(bob.own_jid(), &[bob.device_id()]).await.expect("notes");
+    assert_eq!(alice.omemo2_devices(bob.own_jid()).await.expect("lists"), vec![bob.device_id()]);
+    match alice.encrypt_message(&only_0_3, b"x", b"x", &directory).await {
+        Err(OmemoError::NoUsableDevices { skipped, .. }) => {
+            assert_eq!(skipped.len(), 1);
+            assert_eq!(skipped[0].reason, SkipReason::SpeaksOmemo2);
+        }
+        other => panic!("{other:?}"),
+    }
+    let both = Recipients {
+        v03: vec![(bob.own_jid().clone(), vec![bob.device_id()])],
+        v2: vec![(bob.own_jid().clone(), vec![bob.device_id()])],
+    };
+    let outcome = alice.encrypt_message(&both, b"x", b"x", &directory).await.expect("encrypts");
+    assert!(outcome.v03.is_none() && outcome.v2.is_some());
+}
+
+#[tokio::test]
+async fn a_device_that_spoke_omemo_2_is_not_heard_in_0_3() {
+    let directory = Directory::default();
+    let alice = device("alice@example.org", &directory).await;
+    let bob = device("bob@example.net", &directory).await;
+    // Before it speaks OMEMO 2, a device's OMEMO 0.3 is fine (and archived messages from
+    // before an upgrade still read).
+    let before = send(&alice, &[&bob], &[], "before", &directory).await;
+    assert_eq!(read(&bob, &alice, &before).await, "before");
+    assert_eq!(read_v2(&bob, &alice, &send_v2(&alice, &[&bob], &[], "2", &directory).await).await, "2");
+    let after = send(&alice, &[&bob], &[], "downgraded", &directory).await;
+    assert!(matches!(bob.decrypt(alice.own_jid(), &after).await, Err(OmemoError::Downgrade { .. })));
+    // Bob answers it in OMEMO 2 only, whatever lists say.
+    let only_0_3 = Recipients { v03: vec![(alice.own_jid().clone(), vec![alice.device_id()])], v2: Vec::new() };
+    assert!(matches!(
+        bob.encrypt_message(&only_0_3, b"x", b"x", &directory).await,
+        Err(OmemoError::NoUsableDevices { .. })
+    ));
+}

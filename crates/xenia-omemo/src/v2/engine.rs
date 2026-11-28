@@ -221,6 +221,7 @@ impl Engine {
         if new_session {
             self.admit_new_session(&device.jid)?;
         }
+        self.store.mark_omemo2(jid, device.device_id, true, unix_now())?;
         let (trust, fingerprint) =
             self.trust_of(device)?.ok_or(OmemoError::CorruptStore("identity missing after decryption"))?;
         if new_session {

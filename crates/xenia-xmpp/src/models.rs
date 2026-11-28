@@ -587,8 +587,8 @@ pub enum EncryptionState {
     /// Messages are encrypted. Sending fails with [`XmppError::Encryption`] rather than going
     /// out in the clear when that isn't possible.
     On {
-        /// OMEMO 2 when every device of the conversation has it, else OMEMO 0.3 (devices with
-        /// OMEMO 2 only still get it).
+        /// OMEMO 2 when every device of the conversation gets it; OMEMO 0.3 when any device
+        /// falls back to it (the others still get OMEMO 2).
         version: crate::omemo::OmemoVersion,
     },
     /// Messages go out in the clear (the person turned encryption off, or the contact has no

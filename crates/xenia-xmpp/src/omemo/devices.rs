@@ -170,6 +170,11 @@ async fn remember(inner: &Inner, jid: &BareJid, version: Version, devices: &[u32
         }
     }
     let kept = cap_devices(devices, &preferred);
+    if version == Version::V2
+        && let Err(error) = inner.omemo.note_omemo2_devices(jid, &kept).await
+    {
+        tracing::info!(%error, "couldn't note OMEMO 2 devices");
+    }
     let (key, stored) = (jid.to_string(), kept.clone());
     let now = now_ms();
     let changed = inner.store.call(move |c| store::set_device_list(c, &key, version, &stored, now)).await?;

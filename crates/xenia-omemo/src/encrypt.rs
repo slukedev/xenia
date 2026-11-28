@@ -68,6 +68,10 @@ pub enum SkipReason {
     IdentityChanged,
     /// The stored session could not encrypt; it will be rebuilt on the next message.
     BrokenSession,
+    /// The device was to get OMEMO 0.3 but speaks OMEMO 2: it is, or was, in its account's
+    /// OMEMO 2 device list, or sent OMEMO 2. It never gets OMEMO 0.3 again, or a server that
+    /// edits device lists could take OMEMO 2's protections away.
+    SpeaksOmemo2,
 }
 
 /// A device that will not be able to read a message, and why.

@@ -132,6 +132,10 @@ async fn xenia_and_gajim_talk_omemo_2_over_a_real_server() {
         EncryptionState::On { version: OmemoVersion::V2 }
     );
 
+    // Before it speaks OMEMO 2 here, Gajim's OMEMO 0.3 reads, on the same device and identity.
+    gajim.send(&alice.jid(), "0.3", "the old way").await;
+    wait_encrypted(&mut alice, &gajim.jid, "the old way").await;
+
     alice.account.send_message(&gajim.jid, "hello gajim", SendOptions::default()).await.expect("sends");
     assert_eq!(gajim.receive().await, ("2".to_owned(), "hello gajim".to_owned()));
     gajim.send(&alice.jid(), "2", "hello xenia").await;
@@ -146,7 +150,9 @@ async fn xenia_and_gajim_talk_omemo_2_over_a_real_server() {
         wait_encrypted(&mut alice, &gajim.jid, &text).await;
     }
 
-    // Gajim's OMEMO 0.3 still reads here, on the same device and identity.
-    gajim.send(&alice.jid(), "0.3", "the old way").await;
-    wait_encrypted(&mut alice, &gajim.jid, "the old way").await;
+    // Once it spoke OMEMO 2, its OMEMO 0.3 is a downgrade, refused: shown as unreadable.
+    gajim.send(&alice.jid(), "0.3", "downgraded").await;
+    let refused =
+        alice.wait_for_message("the refused downgrade", &gajim.jid, |m| m.encryption.is_some_and(|e| e.failed)).await;
+    assert!(refused.body.is_none());
 }

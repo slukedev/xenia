@@ -250,29 +250,26 @@ async fn send_key_transport(inner: &Inner, to: &BareJid, outcome: Outcome) {
     }
 }
 
-/// Which version each device gets. OMEMO 2 for everyone when every device (theirs and our
-/// other ones) has it. Otherwise OMEMO 0.3 for every device that has that, and OMEMO 2 only for
-/// devices that have nothing else, so no device is left without a key it can read.
+/// Which version each device gets: OMEMO 2 for every device in an OMEMO 2 list, OMEMO 0.3 only
+/// for devices in no other list, all in one `<message>`. One device without OMEMO 2 doesn't
+/// bring the others down to 0.3, and the engine never gives a device known to speak OMEMO 2
+/// (listed, or heard, any time before) the older version, whatever the lists say now.
 pub(crate) fn choose_versions(accounts: &[(BareJid, Devices)]) -> Recipients {
-    let everyone_has_v2 = accounts.iter().all(|(_, devices)| devices.all().iter().all(|id| devices.v2.contains(id)));
     let mut recipients = Recipients::default();
     for (jid, devices) in accounts {
-        if everyone_has_v2 {
+        let only_v03: Vec<u32> = devices.v03.iter().copied().filter(|id| !devices.v2.contains(id)).collect();
+        if !devices.v2.is_empty() {
             recipients.v2.push((jid.clone(), devices.v2.clone()));
-            continue;
         }
-        let only_v2: Vec<u32> = devices.v2.iter().copied().filter(|id| !devices.v03.contains(id)).collect();
-        if !devices.v03.is_empty() {
-            recipients.v03.push((jid.clone(), devices.v03.clone()));
-        }
-        if !only_v2.is_empty() {
-            recipients.v2.push((jid.clone(), only_v2));
+        if !only_v03.is_empty() {
+            recipients.v03.push((jid.clone(), only_v03));
         }
     }
     recipients
 }
 
-/// The version a conversation uses, from its accounts' devices (ours included).
+/// The version a conversation uses, from its accounts' devices (ours included): OMEMO 2 when
+/// every device gets it, OMEMO 0.3 when any falls back to it.
 pub(crate) fn conversation_version(accounts: &[(BareJid, Devices)]) -> Version {
     let recipients = choose_versions(accounts);
     if recipients.v03.is_empty() && !recipients.v2.is_empty() { Version::V2 } else { Version::V03 }
@@ -413,13 +410,14 @@ mod tests {
         assert_eq!(conversation_version(&accounts), Version::V2);
     }
 
+    // Any member of a group, or a server editing one device list, used to bring every device
+    // of the conversation down to OMEMO 0.3.
     #[test]
-    fn one_device_without_omemo_2_brings_everyone_who_can_back_to_0_3() {
-        // Bob's 2 only speaks 0.3; my 3 only speaks OMEMO 2, so it keeps it.
-        let accounts = vec![(jid("bob@x"), devices(&[1, 2], &[1])), (jid("me@x"), devices(&[], &[3]))];
+    fn a_device_without_omemo_2_gets_0_3_and_everyone_else_keeps_omemo_2() {
+        let accounts = vec![(jid("bob@x"), devices(&[1, 2], &[1])), (jid("me@x"), devices(&[3], &[3]))];
         let plan = choose_versions(&accounts);
-        assert_eq!(plan.v03, vec![(jid("bob@x"), vec![1, 2])]);
-        assert_eq!(plan.v2, vec![(jid("me@x"), vec![3])]);
-        assert_eq!(conversation_version(&accounts), Version::V03);
+        assert_eq!(plan.v2, vec![(jid("bob@x"), vec![1]), (jid("me@x"), vec![3])]);
+        assert_eq!(plan.v03, vec![(jid("bob@x"), vec![2])]);
+        assert_eq!(conversation_version(&accounts), Version::V03, "shown as falling back");
     }
 }

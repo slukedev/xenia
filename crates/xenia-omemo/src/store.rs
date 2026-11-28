@@ -13,7 +13,7 @@ use crate::Version;
 use crate::error::{OmemoError, Result};
 use crate::trust::Trust;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// One-time prekey ids are 24-bit in libsignal's Java and C implementations.
 const MAX_PREKEY_ID: u32 = 0x00FF_FFFF;
@@ -76,6 +76,24 @@ CREATE TABLE sessions_v2 (
     PRIMARY KEY (jid, device_id)
 ) WITHOUT ROWID;
 ";
+
+/// The devices known to speak OMEMO 2: listed in their account's OMEMO 2 device list
+/// (`spoke` 0), or seen sending OMEMO 2 (`spoke` 1). Such a device never gets OMEMO 0.3 from
+/// us again, and once it spoke OMEMO 2 its OMEMO 0.3 messages are refused: either would let a
+/// server that edits device lists take OMEMO 2's protections away.
+const MIGRATION_3: &str = "
+CREATE TABLE omemo2_devices (
+    jid TEXT NOT NULL,
+    device_id INTEGER NOT NULL,
+    spoke INTEGER NOT NULL,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (jid, device_id)
+) WITHOUT ROWID;
+";
+
+/// How many devices of one account are remembered to speak OMEMO 2. Old devices that only
+/// were listed are forgotten first.
+const MAX_OMEMO2_DEVICES_PER_ACCOUNT: i64 = 256;
 
 /// Where the account's OMEMO database lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,21 +185,19 @@ impl Store {
     fn migrate(&self) -> Result<()> {
         let version: i64 = self.conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0 => {
-                self.conn.execute_batch(&format!(
-                    "BEGIN IMMEDIATE; {SCHEMA} {MIGRATION_2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                ))?;
-                Ok(())
-            }
-            1 => {
-                self.conn.execute_batch(&format!(
-                    "BEGIN IMMEDIATE; {MIGRATION_2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                ))?;
-                Ok(())
-            }
+            0 => self.upgrade(&[SCHEMA, MIGRATION_2, MIGRATION_3]),
+            1 => self.upgrade(&[MIGRATION_2, MIGRATION_3]),
+            2 => self.upgrade(&[MIGRATION_3]),
             SCHEMA_VERSION => Ok(()),
             newer => Err(OmemoError::UnsupportedSchema(newer)),
         }
+    }
+
+    fn upgrade(&self, migrations: &[&str]) -> Result<()> {
+        let migrations = migrations.concat();
+        self.conn
+            .execute_batch(&format!("BEGIN IMMEDIATE; {migrations} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
+        Ok(())
     }
 
     pub fn begin(&self) -> Result<()> {
@@ -571,6 +587,52 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Remembers that a device speaks OMEMO 2: it is listed for it (`spoke` false) or sent
+    /// OMEMO 2 (`spoke` true). Never forgets that it spoke, short of the per-account bound.
+    pub fn mark_omemo2(&self, jid: &str, device_id: u32, spoke: bool, now: i64) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE omemo2_devices SET spoke = MAX(spoke, ?3) WHERE jid = ?1 AND device_id = ?2",
+            params![jid, device_id, spoke],
+        )?;
+        if changed > 0 {
+            return Ok(());
+        }
+        let count: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM omemo2_devices WHERE jid = ?1", [jid], |row| row.get(0))?;
+        if count >= MAX_OMEMO2_DEVICES_PER_ACCOUNT {
+            self.conn.execute(
+                "DELETE FROM omemo2_devices WHERE jid = ?1 AND device_id =
+                    (SELECT device_id FROM omemo2_devices WHERE jid = ?1 ORDER BY spoke, since, device_id LIMIT 1)",
+                [jid],
+            )?;
+        }
+        self.conn.execute(
+            "INSERT INTO omemo2_devices (jid, device_id, spoke, since) VALUES (?1, ?2, ?3, ?4)",
+            params![jid, device_id, spoke, now],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a device is known to speak OMEMO 2, and whether it was seen doing so.
+    pub fn omemo2_mark(&self, jid: &str, device_id: u32) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT spoke FROM omemo2_devices WHERE jid = ?1 AND device_id = ?2",
+                params![jid, device_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// The devices of an account known to speak OMEMO 2.
+    pub fn omemo2_devices(&self, jid: &str) -> Result<Vec<u32>> {
+        let mut statement =
+            self.conn.prepare("SELECT device_id FROM omemo2_devices WHERE jid = ?1 ORDER BY device_id")?;
+        let rows = statement.query_map([jid], |row| row.get::<_, i64>(0))?;
+        rows.map(|row| device_from_db(row?)).collect()
+    }
+
     /// Records that the user verified a device of `jid`: from now on, new devices of
     /// that account are not trusted blindly, even if the verified one is distrusted
     /// later.
@@ -697,6 +759,35 @@ mod tests {
         let identity = store.identity("b@x", 3).expect("reads").expect("kept");
         assert_eq!((identity.trust, identity.ed25519_key), (Trust::Verified, None));
         assert_eq!(store.session_v2("b@x", 3).expect("reads"), None);
+    }
+
+    #[test]
+    fn omemo_2_marks_only_grow_and_stay_bounded() {
+        let store = store_with_account();
+        assert_eq!(store.omemo2_mark("b@x", 1).expect("reads"), None);
+        store.mark_omemo2("b@x", 1, false, 1).expect("marks");
+        assert_eq!(store.omemo2_mark("b@x", 1).expect("reads"), Some(false));
+        store.mark_omemo2("b@x", 1, true, 2).expect("marks");
+        store.mark_omemo2("b@x", 1, false, 3).expect("marks");
+        assert_eq!(store.omemo2_mark("b@x", 1).expect("reads"), Some(true), "having spoken OMEMO 2 sticks");
+        for device in 2..=300 {
+            store.mark_omemo2("b@x", device, false, 10).expect("marks");
+        }
+        let marked = store.omemo2_devices("b@x").expect("lists");
+        assert_eq!(marked.len(), MAX_OMEMO2_DEVICES_PER_ACCOUNT as usize);
+        assert!(marked.contains(&1), "a device that spoke OMEMO 2 is the last one forgotten");
+    }
+
+    #[test]
+    fn a_version_2_store_gains_the_omemo_2_marks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("omemo.sqlite3");
+        {
+            let conn = Connection::open(&path).expect("opens");
+            conn.execute_batch(&format!("{SCHEMA} {MIGRATION_2} PRAGMA user_version = 2;")).expect("creates version 2");
+        }
+        let store = Store::open(&StoreLocation::Path(path)).expect("migrates");
+        assert_eq!(store.omemo2_devices("b@x").expect("reads"), Vec::<u32>::new());
     }
 
     #[test]

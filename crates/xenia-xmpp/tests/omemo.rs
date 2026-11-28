@@ -18,6 +18,17 @@ async fn pair(server: &TestServer) -> (Client, Client) {
     (alice, bob)
 }
 
+/// A pair whose devices only speak OMEMO 0.3.
+async fn pair_on_0_3(server: &TestServer) -> (Client, Client) {
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let only_0_3 = |config: &mut xenia_xmpp::AccountConfig| config.omemo2 = false;
+    let mut alice = server.connect_with("alice", &server.dir.path().join("alice-0.3"), only_0_3).await;
+    let mut bob = server.connect_with("bob", &server.dir.path().join("bob-0.3"), only_0_3).await;
+    common::befriend(&mut alice, &mut bob).await;
+    (alice, bob)
+}
+
 fn room(name: &str) -> BareJid {
     BareJid::new(&format!("{name}@rooms.{}", common::DOMAIN)).expect("room")
 }
@@ -209,7 +220,7 @@ fn undecryptable_signal_message() -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broken_session_is_repaired_with_a_key_transport_nobody_sees() {
     let server = quark_or_skip!();
-    let (mut alice, mut bob) = pair(&server).await;
+    let (mut alice, mut bob) = pair_on_0_3(&server).await;
     alice.account.send_message(&bob.jid(), "hi", SendOptions::default()).await.expect("sends");
     wait_encrypted(&mut bob, &alice.jid(), "hi").await;
     bob.account.send_message(&alice.jid(), "hey", SendOptions::default()).await.expect("sends");
@@ -476,7 +487,7 @@ async fn both_versions_are_published_under_one_device_id() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_device_without_omemo_2_brings_the_chat_back_to_0_3_and_everyone_reads_it() {
+async fn a_device_without_omemo_2_gets_0_3_and_everyone_reads_it() {
     let server = quark_or_skip!();
     let (mut alice, mut bob) = pair(&server).await;
     let old_dir = tempfile::tempdir().expect("tempdir");

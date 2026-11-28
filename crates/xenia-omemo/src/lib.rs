@@ -406,6 +406,22 @@ impl Omemo {
         Ok(rebuilt.map(|outcome| single(outcome, |outcome| outcome.v03)))
     }
 
+    /// Remembers that these devices of `jid` are in its OMEMO 2 device list (call it with every
+    /// list read). From then on they never get OMEMO 0.3 ([`SkipReason::SpeaksOmemo2`]), even
+    /// if they leave the list: only the server would see a difference. A device that sent
+    /// OMEMO 2 is remembered by the engine itself, and its OMEMO 0.3 messages are refused
+    /// ([`OmemoError::Downgrade`]).
+    pub async fn note_omemo2_devices(&self, jid: &BareJid, device_ids: &[u32]) -> Result<()> {
+        let (jid, device_ids) = (jid.clone(), device_ids.to_vec());
+        self.call(move |engine| Box::pin(async move { engine.note_omemo2_devices(&jid, &device_ids) })).await
+    }
+
+    /// The devices of `jid` known to speak OMEMO 2 (see [`Omemo::note_omemo2_devices`]).
+    pub async fn omemo2_devices(&self, jid: &BareJid) -> Result<Vec<u32>> {
+        let jid = jid.clone();
+        self.call(move |engine| Box::pin(async move { engine.store.omemo2_devices(jid.as_str()) })).await
+    }
+
     /// The devices known for an account (ours: our other devices), with their
     /// fingerprints and trust.
     pub async fn devices(&self, jid: &BareJid) -> Result<Vec<DeviceInfo>> {

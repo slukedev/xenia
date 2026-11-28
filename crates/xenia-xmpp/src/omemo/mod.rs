@@ -10,11 +10,11 @@
 //! - **Following.** We advertise `+notify` for both device list nodes, so contacts' lists are
 //!   pushed to us; they're cached in the account database and fetched on demand when missing.
 //!   Bundles are fetched from PEP when a session is needed.
-//! - **Versions.** A message goes out in OMEMO 2 when every device it's for (the recipients'
-//!   and my other ones) is in an OMEMO 2 list. Otherwise devices in an OMEMO 0.3 list get 0.3,
-//!   and devices only in an OMEMO 2 list get OMEMO 2 in the same `<message>`, so none is left
-//!   unable to read it. OMEMO 2 encrypts an SCE envelope (XEP-0420) whose `from` and `to`
-//!   affixes are checked on receipt.
+//! - **Versions.** Chosen per device: every device in an OMEMO 2 list gets OMEMO 2, devices only
+//!   in an OMEMO 0.3 list get 0.3, in the same `<message>`. A device once listed for OMEMO 2,
+//!   or heard speaking it, never gets 0.3 again, and once heard its 0.3 messages are refused: a
+//!   server that edits device lists can't take OMEMO 2 away. OMEMO 2 encrypts an SCE envelope
+//!   (XEP-0420) whose `from` and `to` affixes are checked on receipt.
 //! - **Policy.** A one-to-one chat is encrypted by default once the contact has published
 //!   devices (and stays encrypted after the first encrypted message, unless the person turns it
 //!   off); members-only rooms that show real addresses encrypt for every member's and
@@ -147,13 +147,19 @@ pub(crate) async fn state(inner: &Arc<Inner>, jid: &Jid, kind: ConversationKind)
 }
 
 /// The version a conversation's messages go out in, from the device lists as last seen: OMEMO
-/// 2 when every device has it. Accounts whose lists were never read count as OMEMO 0.3.
+/// 2 when every device gets it, OMEMO 0.3 when any falls back to it. Devices known to speak
+/// OMEMO 2 that are only in an OMEMO 0.3 list now get nothing, so they don't count. Accounts
+/// whose lists were never read count as OMEMO 0.3.
 async fn cached_version(inner: &Arc<Inner>, accounts: &[BareJid]) -> Result<OmemoVersion> {
     let own = inner.omemo.device_id();
     let mut lists = Vec::with_capacity(accounts.len() + 1);
     for jid in accounts.iter().chain(std::iter::once(inner.me())) {
         match devices::cached_device_list(inner, jid).await? {
-            Some(devices) => lists.push((jid.clone(), devices.without(own))),
+            Some(mut devices) => {
+                let speak_v2 = inner.omemo.omemo2_devices(jid).await.map_err(engine_error)?;
+                devices.v03.retain(|id| devices.v2.contains(id) || !speak_v2.contains(id));
+                lists.push((jid.clone(), devices.without(own)));
+            }
             None if jid == inner.me() => {}
             None => return Ok(OmemoVersion::V03),
         }
@@ -260,7 +266,7 @@ impl XmppAccount {
         let fetcher = devices::PepBundles { inner: self.inner.clone() };
         let published = devices::device_list(&self.inner, jid, false).await.unwrap_or_default();
         let accounts = vec![(jid.clone(), vec![device_id])];
-        let recipients = if published.v2.contains(&device_id) && !published.v03.contains(&device_id) {
+        let recipients = if published.v2.contains(&device_id) {
             xenia_omemo::Recipients { v03: Vec::new(), v2: accounts }
         } else {
             xenia_omemo::Recipients { v03: accounts, v2: Vec::new() }
