@@ -193,14 +193,27 @@ pub struct ShareSession {
 
 struct ShareAccount {
     label: AccountLabel,
-    client: Client,
-    me: String,
+    backend: ShareBackend,
+}
+
+/// How an account sends: a Matrix client from the stores, or an XMPP account that connects
+/// for as long as a share takes.
+enum ShareBackend {
+    Matrix { client: Client, me: String },
+    Xmpp(Arc<crate::networks::xmpp::extension::XmppExtension>),
 }
 
 impl Drop for ShareSession {
     fn drop(&mut self) {
         // The stores close on the runtime (see `PushDecoder`).
-        let clients: Vec<Client> = self.accounts.iter().map(|a| a.client.clone()).collect();
+        let clients: Vec<Client> = self
+            .accounts
+            .iter()
+            .filter_map(|a| match &a.backend {
+                ShareBackend::Matrix { client, .. } => Some(client.clone()),
+                ShareBackend::Xmpp(_) => None,
+            })
+            .collect();
         crate::runtime::spawn(async move { drop(clients) });
     }
 }
@@ -219,7 +232,18 @@ pub async fn open_share_session(
         let mut accounts = Vec::new();
         let mut first_failure = None;
         for label in saved_accounts(Arc::clone(&secrets)) {
-            if label.network != Network::Matrix {
+            if label.network == Network::Xmpp {
+                let reach = crate::networks::xmpp::session::Reach::default();
+                match crate::networks::xmpp::extension::open(&config, &secrets, label.clone(), &reach).await {
+                    Ok(Some(xmpp)) => {
+                        accounts.push(ShareAccount { label, backend: ShareBackend::Xmpp(Arc::new(xmpp)) })
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!("An account couldn't be opened for sharing: {error}");
+                        first_failure.get_or_insert(error);
+                    }
+                }
                 continue;
             }
             let Some(stored) = saved_session(secrets.as_ref(), &label.id) else { continue };
@@ -239,7 +263,7 @@ pub async fn open_share_session(
             }
             .await;
             match opened {
-                Ok((client, me)) => accounts.push(ShareAccount { label, client, me }),
+                Ok((client, me)) => accounts.push(ShareAccount { label, backend: ShareBackend::Matrix { client, me } }),
                 Err(error) => {
                     warn!("An account couldn't be opened for sharing: {error}");
                     first_failure.get_or_insert(error);
@@ -276,11 +300,16 @@ impl ShareSession {
         run(async move {
             let mut targets = Vec::new();
             for account in &this.accounts {
-                for room in account.client.joined_rooms() {
-                    if room.is_space() || room.is_tombstoned() {
-                        continue;
+                match &account.backend {
+                    ShareBackend::Matrix { client, .. } => {
+                        for room in client.joined_rooms() {
+                            if room.is_space() || room.is_tombstoned() {
+                                continue;
+                            }
+                            targets.push(target(&account.label.id, &room).await);
+                        }
                     }
-                    targets.push(target(&account.label.id, &room).await);
+                    ShareBackend::Xmpp(xmpp) => targets.extend(xmpp.share_targets().await),
                 }
             }
             order_targets(&mut targets);
@@ -291,8 +320,16 @@ impl ShareSession {
 
     /// A square avatar, `size_px` on a side, from one account's server.
     pub async fn load_avatar(self: Arc<Self>, account_id: AccountId, mxc_url: String, size_px: u32) -> Result<Vec<u8>> {
-        let client = self.account(&account_id)?.client.clone();
-        run(async move { crate::media::avatar_bytes(&client, mxc_url, size_px).await }).await
+        match &self.account(&account_id)?.backend {
+            ShareBackend::Matrix { client, .. } => {
+                let client = client.clone();
+                run(async move { crate::media::avatar_bytes(&client, mxc_url, size_px).await }).await
+            }
+            ShareBackend::Xmpp(xmpp) => {
+                let xmpp = Arc::clone(xmpp);
+                run(async move { xmpp.load(&mxc_url).await }).await
+            }
+        }
     }
 
     /// Gets a share ready to send to a conversation: the comment typed above it, then the items.
@@ -303,19 +340,28 @@ impl ShareSession {
         comment: String,
     ) -> Result<Arc<PendingShare>> {
         let account = self.account(&conversation.account_id)?;
-        let room_id = RoomId::parse(&conversation.id)?;
         let steps = with_sizes_on_disk(plan(items, &comment));
         if steps.is_empty() {
             return Err(XeniaError::generic("nothing to share"));
         }
         let total = steps.iter().map(weight).sum();
+        let (destination, sends_here) = match &account.backend {
+            ShareBackend::Matrix { client, me } => (
+                Destination::Matrix {
+                    client: client.clone(),
+                    me: me.clone(),
+                    room_id: RoomId::parse(&conversation.id)?,
+                },
+                sends_in_extension(&steps),
+            ),
+            // Uploads stream from the file, so any size goes from here.
+            ShareBackend::Xmpp(xmpp) => (Destination::Xmpp { account: Arc::clone(xmpp), id: conversation.id }, true),
+        };
         Ok(Arc::new(PendingShare {
             account_id: account.label.id.clone(),
-            client: account.client.clone(),
-            me: account.me.clone(),
+            destination,
             outbox: self.outbox.clone(),
-            room_id,
-            sends_here: sends_in_extension(&steps),
+            sends_here,
             steps,
             total,
             state: Mutex::new(ShareState::default()),
@@ -357,10 +403,8 @@ struct ShareState {
 #[derive(uniffi::Object)]
 pub struct PendingShare {
     account_id: AccountId,
-    client: Client,
-    me: String,
+    destination: Destination,
     outbox: PathBuf,
-    room_id: OwnedRoomId,
     steps: Vec<Step>,
     total: u64,
     /// Every file is small enough to upload from the extension.
@@ -370,10 +414,18 @@ pub struct PendingShare {
     sending: tokio::sync::Mutex<()>,
 }
 
+/// Where a share goes.
+enum Destination {
+    Matrix { client: Client, me: String, room_id: OwnedRoomId },
+    Xmpp { account: Arc<crate::networks::xmpp::extension::XmppExtension>, id: String },
+}
+
 impl Drop for PendingShare {
     fn drop(&mut self) {
-        let client = self.client.clone();
-        crate::runtime::spawn(async move { drop(client) });
+        if let Destination::Matrix { client, .. } = &self.destination {
+            let client = client.clone();
+            crate::runtime::spawn(async move { drop(client) });
+        }
     }
 }
 
@@ -410,7 +462,20 @@ impl PendingShare {
                 this.write_to_outbox().await?;
                 return Ok(ShareOutcome::HandedOff);
             }
-            let room = this.client.get_room(&this.room_id).ok_or(XeniaError::NotFound)?;
+            let (client, room_id) = match &this.destination {
+                Destination::Matrix { client, room_id, .. } => (client, room_id),
+                Destination::Xmpp { account, id } => {
+                    let start = this.state.locked().next.min(this.steps.len());
+                    let progress = |sent: usize| {
+                        let mut state = this.state.locked();
+                        state.next = start + sent;
+                        state.done = this.steps[..state.next].iter().map(weight).sum();
+                    };
+                    account.send(id, &this.steps[start..], &progress).await?;
+                    return Ok(ShareOutcome::Sent);
+                }
+            };
+            let room = client.get_room(room_id).ok_or(XeniaError::NotFound)?;
             if room.state() != RoomState::Joined {
                 return Err(XeniaError::NotFound);
             }
@@ -450,8 +515,12 @@ impl PendingShare {
             }
             self.steps[state.next.min(self.steps.len())..].to_vec()
         };
+        let Destination::Matrix { me, room_id, .. } = &self.destination else {
+            // XMPP shares always send from the extension.
+            return Err(XeniaError::Unsupported);
+        };
         if !remaining.is_empty() {
-            write_entry(&self.outbox, &self.account_id, &self.me, self.room_id.as_str(), &remaining).await?;
+            write_entry(&self.outbox, &self.account_id, me, room_id.as_str(), &remaining).await?;
         }
         self.state.locked().handed_off = true;
         Ok(())
