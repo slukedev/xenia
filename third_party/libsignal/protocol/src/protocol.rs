@@ -97,7 +97,9 @@ impl SignalMessage {
             },
         };
         let mut serialized = Vec::with_capacity(1 + message.encoded_len() + Self::MAC_LENGTH);
-        serialized.push(((message_version & 0xF) << 4) | CIPHERTEXT_MESSAGE_CURRENT_VERSION);
+        // Xenia: OMEMO 0.3 peers (Gajim's oldmemo) only accept 0x33, so the low nibble
+        // repeats the message version instead of naming the newest one this code knows.
+        serialized.push(((message_version & 0xF) << 4) | (message_version & 0xF));
         message
             .encode(&mut serialized)
             .expect("can always append to a buffer");
@@ -302,7 +304,9 @@ impl PreKeySignalMessage {
             message: Some(Vec::from(message.as_ref())),
         };
         let mut serialized = Vec::with_capacity(1 + proto_message.encoded_len());
-        serialized.push(((message_version & 0xF) << 4) | CIPHERTEXT_MESSAGE_CURRENT_VERSION);
+        // Xenia: OMEMO 0.3 peers (Gajim's oldmemo) only accept 0x33, so the low nibble
+        // repeats the message version instead of naming the newest one this code knows.
+        serialized.push(((message_version & 0xF) << 4) | (message_version & 0xF));
         proto_message
             .encode(&mut serialized)
             .expect("can always append to a Vec");

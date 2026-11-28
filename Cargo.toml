@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/xenia-core", "crates/uniffi-bindgen"]
+# Vendored upstream code is built as a path dependency but not linted or tested as ours.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "1.0.0"

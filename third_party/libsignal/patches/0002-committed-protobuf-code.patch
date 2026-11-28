@@ -1,0 +1,107 @@
+diff --git a/protocol/build.rs b/protocol/build.rs
+deleted file mode 100644
+index 6b9e2c1..0000000
+--- a/protocol/build.rs
++++ /dev/null
+@@ -1,22 +0,0 @@
+-//
+-// Copyright 2020 Signal Messenger, LLC.
+-// SPDX-License-Identifier: AGPL-3.0-only
+-//
+-
+-fn main() {
+-    let protos = [
+-        "src/proto/fingerprint.proto",
+-        "src/proto/sealed_sender.proto",
+-        "src/proto/service.proto",
+-        "src/proto/storage.proto",
+-        "src/proto/wire.proto",
+-    ];
+-    let mut prost_build = prost_build::Config::new();
+-    prost_build.protoc_arg("--experimental_allow_proto3_optional");
+-    prost_build
+-        .compile_protos(&protos, &["src"])
+-        .expect("Protobufs in src are valid");
+-    for proto in &protos {
+-        println!("cargo:rerun-if-changed={proto}");
+-    }
+-}
+diff --git a/protocol/src/proto/fingerprint.rs b/protocol/src/proto/fingerprint.rs
+index 9a97b21..c0ee9de 100644
+--- a/protocol/src/proto/fingerprint.rs
++++ b/protocol/src/proto/fingerprint.rs
+@@ -5,4 +5,4 @@
+ 
+ #![allow(clippy::derive_partial_eq_without_eq)]
+ 
+-include!(concat!(env!("OUT_DIR"), "/signal.proto.fingerprint.rs"));
++include!("generated/signal.proto.fingerprint.rs");
+diff --git a/protocol/src/proto/sealed_sender.rs b/protocol/src/proto/sealed_sender.rs
+index 2d8ddad..8397a53 100644
+--- a/protocol/src/proto/sealed_sender.rs
++++ b/protocol/src/proto/sealed_sender.rs
+@@ -5,4 +5,4 @@
+ 
+ #![allow(clippy::derive_partial_eq_without_eq)]
+ 
+-include!(concat!(env!("OUT_DIR"), "/signal.proto.sealed_sender.rs"));
++include!("generated/signal.proto.sealed_sender.rs");
+diff --git a/protocol/src/proto/service.rs b/protocol/src/proto/service.rs
+index 1ea58dc..d8eb338 100644
+--- a/protocol/src/proto/service.rs
++++ b/protocol/src/proto/service.rs
+@@ -5,4 +5,4 @@
+ 
+ #![allow(clippy::derive_partial_eq_without_eq)]
+ 
+-include!(concat!(env!("OUT_DIR"), "/signalservice.rs"));
++include!("generated/signalservice.rs");
+diff --git a/protocol/src/proto/storage.rs b/protocol/src/proto/storage.rs
+index 4e070e8..c1c9400 100644
+--- a/protocol/src/proto/storage.rs
++++ b/protocol/src/proto/storage.rs
+@@ -5,4 +5,4 @@
+ 
+ #![allow(clippy::derive_partial_eq_without_eq)]
+ 
+-include!(concat!(env!("OUT_DIR"), "/signal.proto.storage.rs"));
++include!("generated/signal.proto.storage.rs");
+diff --git a/protocol/src/proto/wire.rs b/protocol/src/proto/wire.rs
+index bd11887..aa56807 100644
+--- a/protocol/src/proto/wire.rs
++++ b/protocol/src/proto/wire.rs
+@@ -5,4 +5,4 @@
+ 
+ #![allow(clippy::derive_partial_eq_without_eq)]
+ 
+-include!(concat!(env!("OUT_DIR"), "/signal.proto.wire.rs"));
++include!("generated/signal.proto.wire.rs");
+diff --git a/spqr/build.rs b/spqr/build.rs
+deleted file mode 100644
+index b7797fe..0000000
+--- a/spqr/build.rs
++++ /dev/null
+@@ -1,13 +0,0 @@
+-// Copyright 2025 Signal Messenger, LLC
+-// SPDX-License-Identifier: AGPL-3.0-only
+-
+-fn main() {
+-    let protos = ["src/proto/pq_ratchet.proto"];
+-    let mut prost_build = prost_build::Config::new();
+-    prost_build
+-        .compile_protos(&protos, &["src"])
+-        .expect("Protobufs in src are valid");
+-    for proto in &protos {
+-        println!("cargo:rerun-if-changed={proto}");
+-    }
+-}
+diff --git a/spqr/src/proto/pq_ratchet.rs b/spqr/src/proto/pq_ratchet.rs
+index fe5b914..81d82a5 100644
+--- a/spqr/src/proto/pq_ratchet.rs
++++ b/spqr/src/proto/pq_ratchet.rs
+@@ -3,4 +3,4 @@
+ 
+ #![allow(clippy::derive_partial_eq_without_eq)]
+ 
+-include!(concat!(env!("OUT_DIR"), "/signal.proto.pq_ratchet.rs"));
++include!("generated/signal.proto.pq_ratchet.rs");

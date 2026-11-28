@@ -3,4 +3,4 @@
 
 #![allow(clippy::derive_partial_eq_without_eq)]
 
-include!(concat!(env!("OUT_DIR"), "/signal.proto.pq_ratchet.rs"));
+include!("generated/signal.proto.pq_ratchet.rs");
