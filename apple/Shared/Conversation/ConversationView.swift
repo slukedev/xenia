@@ -75,6 +75,10 @@ struct ConversationView: View {
                 SelectTextSheet(message: message)
             }
             #endif
+            .sheet(item: $conversation.newDevices, onDismiss: conversation.closedNewDevices) { request in
+                NewDevicesSheet(request: request, ref: ref, decided: conversation.decidedNewDevices)
+                    .environment(\.accountID, ref.accountId)
+            }
             .sheet(isPresented: $conversation.isCreatingPoll) {
                 NewPollSheet()
                     .environment(conversation)

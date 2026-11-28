@@ -395,7 +395,7 @@ private struct MacConversationDetail: View {
         let navigation = model.navigation
         let can = model.account(ref.accountId)?.capabilities
         ToolbarItem(placement: .principal) {
-            ConversationTitle(room: room, encryption: model.encryptionState(ref)) { toggleDetails() }
+            ConversationTitle(ref: ref, room: room, encryption: model.encryptionState(ref)) { toggleDetails() }
                 .popover(isPresented: showingDetails, arrowEdge: .bottom) {
                     ConversationInfoView(ref: ref) {
                         navigation.detailsConversation = nil
@@ -474,35 +474,35 @@ private struct MacConversationDetail: View {
 }
 
 /// The person or room in the middle of the toolbar, as in Messages: their photo, and their name
-/// on a small glass pill tucked under it, which reads over messages scrolling beneath. An open
-/// lock on the pill says the conversation isn't end-to-end encrypted.
+/// on a small glass pill tucked under it, which reads over messages scrolling beneath. The photo
+/// and name open Details; the lock on the pill, closed or open, opens the encryption popover.
 private struct ConversationTitle: View {
+    let ref: ConversationRef
     let room: ConversationSummary?
     let encryption: EncryptionState?
     let action: () -> Void
 
     @Environment(AppModel.self) private var model
     @State private var hovering = false
+    @State private var showingEncryption = false
 
     var body: some View {
-        Button(action: action) {
-            // The photo fills the bar; the pill hangs below it, over the conversation. Both are in
-            // the button's frame, so the whole pill is clickable too.
-            ZStack(alignment: .bottom) {
+        // The photo fills the bar; the pill hangs below it, over the conversation.
+        ZStack(alignment: .bottom) {
+            Button(action: action) {
                 avatar
                     .padding(.top, 2)
                     .padding(.bottom, 15)
-                namePill
-                    .fixedSize()
+                    .contentShape(.rect)
             }
-            .contentShape(.rect)
+            .buttonStyle(.plain)
+            .accessibilityHidden(true)
+            namePill
+                .fixedSize()
         }
         // The toolbar centers the taller frame; this keeps the photo in line with the window buttons.
         .offset(y: 7)
-        .buttonStyle(.plain)
         .onHover { over in withAnimation(Theme.Motion.hover) { hovering = over } }
-        .help("Show Details (⌘I)")
-        .accessibilityLabel(Text("\(room?.name ?? ""), Details"))
     }
 
     @ViewBuilder
@@ -517,24 +517,51 @@ private struct ConversationTitle: View {
 
     /// The chevron points down: the details open below, in a popover.
     private var namePill: some View {
-        HStack(spacing: 3) {
-            if encryption?.isKnownUnencrypted == true {
-                Image(systemName: "lock.open.fill")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel(Text(AccountsCopy.notEncrypted))
+        let lock = EncryptionLock(encryption)
+        return HStack(spacing: 0) {
+            if let lock {
+                Button {
+                    model.navigation.detailsConversation = nil
+                    showingEncryption.toggle()
+                } label: {
+                    Image(systemName: lock.symbol)
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 8)
+                        .padding(.trailing, 3)
+                        .padding(.vertical, 2.5)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .help(lock.label)
+                .accessibilityLabel(Text(lock.label))
+                .accessibilityHint(Text(EncryptionCopy.title))
+                .popover(isPresented: $showingEncryption, arrowEdge: .bottom) {
+                    EncryptionSummary(ref: ref) {
+                        model.navigation.sheet = .encryptionDevices(ref)
+                    }
+                }
             }
-            Text(room?.name ?? "")
-                .font(.system(size: 11, weight: .semibold))
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 7, weight: .bold))
-                .foregroundStyle(.secondary)
-                .opacity(hovering ? 1 : 0.6)
+            Button(action: action) {
+                HStack(spacing: 3) {
+                    Text(room?.name ?? "")
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .opacity(hovering ? 1 : 0.6)
+                }
+                .padding(.leading, lock == nil ? 8 : 0)
+                .padding(.trailing, 8)
+                .padding(.vertical, 2.5)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .help("Show Details (⌘I)")
+            .accessibilityLabel(Text("\(room?.name ?? ""), Details"))
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 2.5)
         .frame(maxWidth: 280)
         .glassEffect(.regular, in: .capsule)
     }

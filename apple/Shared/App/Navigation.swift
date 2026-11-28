@@ -103,6 +103,8 @@ final class Navigation {
         case signInAgain(AccountId)
         /// Create Account on an XMPP server, from an invitation link or code.
         case createXMPPAccount(SignUpPrefill)
+        /// A conversation's encryption devices (Mac, from the lock's popover).
+        case encryptionDevices(ConversationRef)
 
         var id: Self { self }
     }
@@ -284,7 +286,7 @@ extension Navigation.Sheet {
     var accountID: AccountId? {
         switch self {
         case .newMessage(let id), .newGroup(let id), .browseRooms(let id): id
-        case .addPeople(let ref): ref.accountId
+        case .addPeople(let ref), .encryptionDevices(let ref): ref.accountId
         case .signInAgain(let id): id
         case .settings, .addAccount, .createXMPPAccount: nil
         }
