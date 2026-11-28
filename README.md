@@ -114,15 +114,17 @@ Windows and Linux can follow on the same core (see [docs/PLATFORMS.md](docs/PLAT
   [Matrix Rust SDK](https://github.com/matrix-org/matrix-rust-sdk). Verify by comparing emoji
   with another of your devices or another person. Settings > Devices lists every session and
   verifies, renames or signs out each one.
-- **XMPP:** OMEMO 0.3, the version Conversations, Monal, Dino and Gajim speak. A one-to-one chat
-  is encrypted by default once the contact has published devices, and members-only groups that
-  show real addresses encrypt for every member. A message that can't be encrypted in an encrypted
-  conversation isn't sent in the clear. It's built on Signal's libsignal v0.74.1, vendored with small
-  patches, and tested against Gajim's OMEMO implementation. Files in encrypted chats are
+- **XMPP:** OMEMO 2 and OMEMO 0.3. A conversation uses OMEMO 2 when every device in it has it,
+  and OMEMO 0.3 otherwise (what Conversations, Monal and Dino speak), still giving OMEMO 2 to
+  devices that have nothing else. A one-to-one chat is encrypted by default once the contact has
+  published devices, and members-only groups that show real addresses encrypt for every member.
+  A message that can't be encrypted in an encrypted conversation isn't sent in the clear. OMEMO
+  0.3 is built on Signal's libsignal v0.74.1, vendored with small patches; OMEMO 2 on RustCrypto's
+  primitives. Both are tested against Gajim's OMEMO implementation. Files in encrypted chats are
   encrypted with AES-256-GCM as they upload and shared as `aesgcm://` links.
 - **Encrypted or not.** A lock on the name at the top, closed or open, says whether a
   conversation is end-to-end encrypted, and opens its encryption: which protocol protects it
-  (Megolm or OMEMO), with several accounts which account it's sent from, and on XMPP every
+  (Megolm, OMEMO 2 or OMEMO 0.3), with several accounts which account it's sent from, and on XMPP every
   device of the people in it and of yours, with its fingerprint. Accept, verify or refuse each
   device there. A new device holds up a send until you decide on it, and an XMPP chat's
   encryption can be turned off and on.
@@ -302,7 +304,9 @@ cargo test --workspace                                               # the core'
                                                                      # engine and OMEMO
 QUARK_BIN=../quark/target/release/quark cargo test --workspace       # also the tests against real Quark servers
 XENIA_OMEMO_INTEROP_PYTHON=/tmp/omemo-venv/bin/python \
-  cargo test -p xenia-omemo --test interop                           # OMEMO against Gajim's (needs oldmemo[xml])
+  cargo test -p xenia-omemo --test interop                           # OMEMO against Gajim's (needs oldmemo[xml], twomemo[xml])
+XENIA_OMEMO_INTEROP_PYTHON=/tmp/omemo-venv/bin/python QUARK_BIN=... \
+  cargo test -p xenia-xmpp --test gajim                              # the same over Quark, with slixmpp-omemo
 xcodebuild test -project apple/Xenia.xcodeproj -scheme "Xenia macOS" # Swift Testing: copy, time formats, sign-in,
                                                                      # lists, polls (or "Xenia iOS" in the simulator)
 cargo run -p xenia-core --example smoke -- photo.jpg                 # headless: signs in to the local Synapse, sends
@@ -313,7 +317,7 @@ cargo run -p xenia-core --example smoke -- photo.jpg                 # headless:
 The Quark tests start a server of their own per test on free loopback ports, so they don't need
 the one from Getting started. Without a Quark binary they print a note and pass without running.
 [crates/xenia-omemo](crates/xenia-omemo/README.md) shows how to set up the Python for the Gajim
-test.
+tests (`slixmpp-omemo` too for the one over Quark).
 
 ## Project layout
 
@@ -321,7 +325,7 @@ test.
 | --- | --- |
 | `crates/xenia-core/` | The engine. `messenger/` (every account and every action), `accounts/` (the registry, and the move from one session to accounts), `network.rs` (what a network implements), `networks/` (`matrix.rs`, and `xmpp/`, the adapter over xenia-xmpp), `client.rs` (the Matrix account: session, sync, actions), `lists.rs` and `organize.rs` (the lists across accounts, Together and By Account), `rooms/`, `timeline/` (rows and their layout), `text/` (rich text, mentions, search snippets), `content.rs`, `notifications.rs`, `push.rs`, `share.rs`, `search.rs`, `threads.rs`, `mentions.rs`, `media.rs`, `encryption.rs`. |
 | `crates/xenia-xmpp/` | The XMPP engine: one account's connection, contacts, chats, group chats, files, push registration and local history, on tokio-xmpp. |
-| `crates/xenia-omemo/` | OMEMO 0.3 for the XMPP engine, over the vendored libsignal. |
+| `crates/xenia-omemo/` | OMEMO 2 and OMEMO 0.3 for the XMPP engine; 0.3 over the vendored libsignal. |
 | `crates/uniffi-bindgen/` | Generates the Swift (and later Kotlin) bindings. |
 | `third_party/libsignal/` | Signal's libsignal v0.74.1, vendored with the patches OMEMO 0.3 needs (see its README). |
 | `third_party/xmpp-parsers/` | xmpp-parsers 0.23.0, vendored with one stream management fix until a release has it. |
@@ -347,13 +351,12 @@ test.
   gateway, as Quark's does once the gateway has its relay secret (see
   [the gateway's README](services/push-gateway/README.md#xmpp)). An account on a server without
   one gets no pushes, so Xenia notifies for it only while it runs.
-- OMEMO: only version 0.3, not OMEMO 2 (`urn:xmpp:omemo:2`).
 - Forwarding stays within the message's account: a message can't be forwarded to a conversation
   in another account.
 - XMPP group names: only a group's owners can rename it for everyone (XEP-0045). Anyone else's
   rename changes only the name they see, and Details says so.
 - Vendored libsignal: its post-quantum code (Kyber and SPQR) pulls in `libcrux-sha3`, which
-  has open security advisories. OMEMO 0.3 never reaches those code paths.
+  has open security advisories. OMEMO never reaches those code paths.
 - Silencing pushes: without Apple's notification filtering entitlement, a pushed message the
   device's settings keep quiet still lands in Notification Center, silently. See
   [docs/notification-filtering-request.md](docs/notification-filtering-request.md).

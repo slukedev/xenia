@@ -60,7 +60,7 @@ let page = account.messages(&bob, None, 50).await?;
   offline waits (`dirty`) and goes after the next connect, before the server's items replace
   the rest. Our other devices hear changes as they happen (`+notify`). `mark_read` clears
   marked-unread.
-- **End-to-end encryption.** OMEMO 0.3 (see below).
+- **End-to-end encryption.** OMEMO 2 and OMEMO 0.3 (see below).
 - **Files.** HTTP upload (XEP-0363) with file metadata (XEP-0446 in XEP-0447) and an
   out-of-band link (XEP-0066); in encrypted conversations the file is encrypted with
   AES-256-GCM while it streams up and shared as `aesgcm://` (XEP-0454). Received metadata
@@ -106,14 +106,21 @@ only what was encrypted (a file link beside the ciphertext is ignored).
 
 ## OMEMO
 
-OMEMO 0.3 (`eu.siacs.conversations.axolotl`), what Conversations, Monal, Dino and Gajim speak.
+OMEMO 2 (`urn:xmpp:omemo:2`) and OMEMO 0.3 (`eu.siacs.conversations.axolotl`, what
+Conversations, Monal and Dino speak; Gajim speaks both).
 
-- After every new session this device joins the account's device list (merged with whatever
-  is there; a node another client configured otherwise is made public again) and its bundle is
-  published, both `access_model=open`. The bundle is published again when a one-time prekey is
-  used up and after the daily housekeeping.
-- We advertise `eu.siacs.conversations.axolotl.devicelist+notify`, so contacts' device lists are
-  pushed to us; they're cached in the database and fetched when missing.
+- After every new session this device joins both device lists under the same id (merged with
+  whatever is there; a node another client configured otherwise is made public again) and both
+  bundles are published, all `access_model=open`. OMEMO 2's bundles are items of one node,
+  `urn:xmpp:omemo:2:bundles`, each named by its device id, with `max_items=max`. A bundle is
+  published again when one of its one-time prekeys is used up and after the daily housekeeping.
+- We advertise `+notify` for both device list nodes, so contacts' lists are pushed to us;
+  they're cached in the database and fetched when missing.
+- A message uses OMEMO 2 when every device it's for (the recipients' and my other ones) has it.
+  Otherwise devices with OMEMO 0.3 get 0.3 and devices with only OMEMO 2 get OMEMO 2, in the
+  same message. `EncryptionState::On { version }` says which a conversation uses. OMEMO 2
+  encrypts an SCE envelope (XEP-0420) whose `from` and `to` are checked on receipt.
+  `AccountConfig::omemo2 = false` makes a device speak OMEMO 0.3 only, for tests.
 - A one-to-one chat is encrypted by default when the contact has published devices, and stays
   encrypted after its first encrypted message. `set_encryption()` keeps the person's choice.
   Members-only rooms that show real addresses encrypt for every member and occupant. Public and
@@ -127,8 +134,11 @@ OMEMO 0.3 (`eu.siacs.conversations.axolotl`), what Conversations, Monal, Dino an
   one device of the account; after that new devices are undecided. Messages from undecided or
   rejected devices still show, flagged (`MessageEncryption::from_untrusted_device`).
 - Live messages, carbons and archive results decrypt alike. Each message decrypts once: a
-  replay (the archive copy of a live message) keeps the text stored the first time. A broken
-  session is rebuilt and the sender told with a key-transport message, which shows nothing.
+  replay (the archive copy of a live message) keeps the text stored the first time. A new
+  session, and the first message of a long one-sided chain, get an empty message back. A broken
+  OMEMO 0.3 session, or an OMEMO 2 message with no session, is rebuilt and the sender told with a
+  key-transport message, which shows nothing. Other OMEMO 2 decryption errors wait for
+  `reset_omemo_session`, as OMEMO 2 requires.
   What can't be decrypted is kept as a message with `encryption.failed`.
 
 ## Logs
@@ -158,7 +168,7 @@ builds whatever `XENIA_LOG` says. Debug builds keep them for development.
 | 0153 vCard-Based Avatars | read | 0368 SRV records for XMPP over TLS | with fallback ports |
 | 0163 Personal Eventing | | 0379 Pre-Authenticated Roster Subscription | |
 | 0172 User Nickname | | 0380 Explicit Message Encryption | sent |
-| 0184 Message Delivery Receipts | | 0384 OMEMO Encryption | version 0.3 |
+| 0184 Message Delivery Receipts | | 0384 OMEMO Encryption | 0.3 and 0.9 (OMEMO 2) |
 | 0191 Blocking Command | | 0390 Entity Capabilities 2.0 | advertised |
 | 0292 vCard4 over XMPP | names | 0401 Easy User Onboarding | |
 | 0402 PEP Native Bookmarks | with passwords | 0410 MUC Self-Ping | |
@@ -167,7 +177,7 @@ builds whatever `XENIA_LOG` says. Debug builds keep them for development.
 | 0444 Message Reactions | | 0446 File Metadata Element | |
 | 0447 Stateless File Sharing | url-data sources | 0454 OMEMO Media Sharing | `aesgcm://` |
 | 0461 Message Replies | | 0431 Full Text Search in MAM | own archive |
-| 0490 Message Displayed Synchronization | receipts off too | | |
+| 0490 Message Displayed Synchronization | receipts off too | 0420 Stanza Content Encryption | for OMEMO 2 |
 
 ## Tests
 
@@ -182,8 +192,11 @@ database, mark and read position parsing, read positions in the database, archiv
 queries and which results count). The integration tests in
 `tests/` start a real Quark server per test on free loopback ports, with a certificate from a
 throwaway CA that the accounts trust through the injectable verifier, so TLS is checked for
-real. `tests/omemo.rs` covers encryption end to end (second devices and carbons, archives,
-trust, broken sessions, files, private rooms); `tests/engine.rs` private messages, room
+real. `tests/omemo.rs` covers encryption end to end (OMEMO 2 between Xenia accounts, a device
+with only OMEMO 0.3 bringing a chat back to 0.3, second devices and carbons, archives, trust,
+broken and lost sessions and resets, files, private rooms); `tests/gajim.rs` OMEMO 2 and 0.3 with
+Gajim's stack (slixmpp-omemo) as the other account, when `XENIA_OMEMO_INTEROP_PYTHON` names a
+Python that has it; `tests/engine.rs` private messages, room
 passwords, the outbox, SRV discovery, peer features, conversation marks across devices and
 removing the avatar; `tests/chat.rs` also receipts turned off, read positions across devices
 (live, after reconnecting, and read offline) and searching the archive by words;

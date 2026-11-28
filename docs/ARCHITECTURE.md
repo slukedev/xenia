@@ -68,7 +68,8 @@ network, and is the only door the app needs.
   details are on `TimelineController`, behind their flags.
 - **Encryption.** `EncryptionState` (`Encrypted { protocol }`, `NotEncrypted`, `Unavailable`,
   `Unknown`) is on every `ConversationSummary` and `TimelineUpdate`, the same for every network:
-  Matrix maps its room encryption (Megolm), XMPP its OMEMO state (`On` is `Encrypted { Omemo }`,
+  Matrix maps its room encryption (Megolm), XMPP its OMEMO state (`On` is `Encrypted { Omemo2 }` or
+  `Encrypted { Omemo }` by the version in use,
   `Off` is `NotEncrypted`, `Unavailable` stays `Unavailable`). Per-conversation switches and
   device trust (`set_conversation_encryption`, `encryption_identities`, `set_identity_trust`) are
   there for networks that have them. A send that new devices hold up fails with
@@ -163,6 +164,51 @@ network, and is the only door the app needs.
   can't send because the app holds the session (a share, or a reply typed into a notification,
   which also goes there when the server can't be reached from the extension) goes to the share
   outbox for the app (see "Sharing").
+
+### OMEMO
+
+`xenia-omemo` speaks OMEMO 2 (XEP-0384 v0.8 and later, `urn:xmpp:omemo:2`) and OMEMO 0.3
+(`eu.siacs.conversations.axolotl`) from one store, one engine thread and one trust store.
+
+- **One device in both versions.** The device id and the identity key are shared, as Gajim
+  (python-omemo) does: the device appears under the same id in both device lists and has one
+  fingerprint, the Curve25519 form of its identity key, which is what XEP-0384 recommends
+  showing and what Gajim shows for both versions. Each version has its own signed prekey,
+  one-time prekeys and sessions, so a prekey can never serve two key exchanges.
+- **Trust is shared only for the same key.** A device's OMEMO 2 identity (Ed25519) must
+  convert to the Curve25519 key it used for OMEMO 0.3 to share its trust entry; any other key
+  under the same device id counts as a changed identity and the device is left out.
+- **Choosing a version** (xenia-xmpp's `omemo/messages.rs`). OMEMO 2 when every device the
+  message is for, the recipients' and my other ones, is in an OMEMO 2 device list. Otherwise
+  every device in an OMEMO 0.3 list gets 0.3 and devices only in an OMEMO 2 list get OMEMO 2,
+  both elements in the same `<message>`. XEP-0384 gives no rule for mixed device sets; this one
+  never leaves a device without a key it can read. `EncryptionState::On { version }` reports the
+  conversation's version from the cached lists; the app shows "OMEMO 2" or "OMEMO 0.3".
+- **OMEMO 2's payload** is an SCE envelope (XEP-0420) with the body, random padding and `to`
+  and `from` affixes, checked on receipt against the sender's account and the account or room
+  the message was addressed to. Other payloads (replies, fallbacks) stay outside, as with 0.3.
+- **Sessions.** Both versions answer a new session, and the first message on a receiving
+  chain with counter 53 or more, with an empty message. A broken OMEMO 0.3 session, or an
+  OMEMO 2 message with no session at all, is rebuilt and the sender told. OMEMO 2 forbids
+  rebuilding on other decryption errors (XEP-0384 §8), so `reset_omemo_session` does that when
+  the person asks. A late copy of an OMEMO 2 message on a chain the session moved past reads
+  as a duplicate, so archive replays keep what was stored.
+
+Why OMEMO 2 isn't libsignal: libsignal's session code hardcodes Signal's KDF labels
+("WhisperText", "WhisperRatchet", "WhisperMessageKeys"), its 8-byte MAC over a different
+layout, 33-byte key encodings in the associated data and the signed prekey signature, and its
+own protobufs. OMEMO 2 changes every one of these, so speaking it through libsignal would mean
+rewriting its ratchet, not patching it. Rust has no maintained, reviewed OMEMO 2 or
+configurable Double Ratchet crate (`double-ratchet` is unmaintained since 2019 and fixes its own
+header format; vodozemac is Olm's ratchet). So `src/v2` implements X3DH and the Double Ratchet
+with OMEMO 2's parameters as protocol glue over RustCrypto's X25519, Ed25519, HKDF, HMAC-SHA-256
+and AES-256-CBC, following python-twomemo and python-doubleratchet (Gajim's) step for step,
+including their limits (1000 skipped keys per message and per session). libsignal still
+supplies the identity key pair and its XEdDSA signatures: with its stored sign bit cleared an
+XEdDSA signature is a plain Ed25519 signature under the identity's Ed25519 form, and every one
+is checked before use. The vendored libsignal needed no new patch. Tests pin byte-exact output
+against vectors made with python-twomemo (`crates/xenia-omemo/tests/vectors`), and the interop
+test runs full sessions against python-omemo with both backends.
 
 ### Organizing
 
