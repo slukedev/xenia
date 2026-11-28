@@ -84,39 +84,99 @@ fn parse_ids(payload: Element, version: Version) -> Option<Vec<u32>> {
     }
 }
 
-/// Reads the device ids from a fetched or pushed device list node. Ids are bounded to what the
-/// store keeps; junk items are skipped.
-pub(crate) fn parse_device_list(items: Vec<(Option<String>, Element)>, version: Version) -> Option<Vec<u32>> {
+/// The most device ids read from one list node. Far more than any account has; a list longer
+/// than this is only ever read, never published back, so nothing past it is lost.
+const MAX_READ_DEVICES: usize = 1024;
+
+/// A device list as published: valid, distinct ids in published order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Listed {
+    pub ids: Vec<u32>,
+    /// Every entry was read (the list has at most [`MAX_READ_DEVICES`]).
+    pub complete: bool,
+}
+
+/// Reads the device ids from a fetched or pushed device list node; `None` when no item holds a
+/// list of this version. Junk items and entries are skipped.
+pub(crate) fn parse_device_list(items: Vec<(Option<String>, Element)>, version: Version) -> Option<Listed> {
     // Conversations and everyone after it publish one item, "current"; take that first.
     let mut items = items;
     items.sort_by_key(|(id, _)| id.as_deref() != Some("current"));
     items.into_iter().find_map(|(_, payload)| {
-        let mut ids: Vec<u32> = parse_ids(payload, version)?.into_iter().filter(|id| *id != 0).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        ids.truncate(store::MAX_DEVICES_PER_ACCOUNT);
-        Some(ids)
+        let parsed = parse_ids(payload, version)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut ids = Vec::new();
+        let mut complete = true;
+        for id in parsed.into_iter().filter(|id| *id != 0) {
+            if ids.len() == MAX_READ_DEVICES {
+                complete = false;
+                break;
+            }
+            if seen.insert(id) {
+                ids.push(id);
+            }
+        }
+        Some(Listed { ids, complete })
     })
 }
 
-async fn fetch_list(inner: &Inner, jid: Option<&BareJid>, version: Version) -> Result<Option<Vec<u32>>> {
+/// The ids kept of a list, at most what the store keeps per account: the `preferred` ones
+/// (ours, and devices already known) first, then the others in published order. Capping by
+/// value instead would let anyone who can add entries push known devices out.
+pub(crate) fn cap_devices(ids: &[u32], preferred: &std::collections::HashSet<u32>) -> Vec<u32> {
+    let (mut kept, others): (Vec<u32>, Vec<u32>) = ids.iter().partition(|id| preferred.contains(id));
+    kept.extend(others);
+    kept.truncate(store::MAX_DEVICES_PER_ACCOUNT);
+    kept
+}
+
+/// Whether our own published list needs our device added: only when it was read in full, so
+/// a list too long to read is never replaced by the part of it we saw.
+pub(crate) fn needs_us(listed: &Listed, own: u32) -> bool {
+    listed.complete && !listed.ids.contains(&own)
+}
+
+async fn fetch_list(inner: &Inner, jid: Option<&BareJid>, version: Version) -> Result<Option<Listed>> {
     match pep::items(inner, jid, node(version), None, None).await {
-        Ok(items) => Ok(Some(parse_device_list(items, version).unwrap_or_default())),
+        Ok(items) => Ok(Some(parse_device_list(items, version).unwrap_or(Listed { ids: Vec::new(), complete: true }))),
         // No node, no such account, or no PEP there: no devices published.
         Err(XmppError::NotFound | XmppError::Unsupported { .. }) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-/// Stores a device list and tells the app when it changed.
-async fn remember(inner: &Inner, jid: &BareJid, version: Version, devices: Vec<u32>) -> Result<()> {
-    let key = jid.to_string();
+/// Stores a device list, capped (see [`cap_devices`]), and tells the app when it changed.
+/// Returns the ids stored.
+async fn remember(inner: &Inner, jid: &BareJid, version: Version, devices: &[u32]) -> Result<Vec<u32>> {
+    let mut preferred = std::collections::HashSet::new();
+    if devices.len() > store::MAX_DEVICES_PER_ACCOUNT {
+        let key = jid.to_string();
+        let cached: Vec<u32> = inner
+            .store
+            .call(move |c| {
+                Ok(store::device_list(c, &key, Version::V03)?
+                    .into_iter()
+                    .chain(store::device_list(c, &key, Version::V2)?)
+                    .flatten()
+                    .collect())
+            })
+            .await?;
+        preferred.extend(cached);
+        if let Ok(known) = inner.omemo.devices(jid).await {
+            preferred.extend(known.iter().map(|device| device.device_id));
+        }
+        if jid == inner.me() {
+            preferred.insert(inner.omemo.device_id());
+        }
+    }
+    let kept = cap_devices(devices, &preferred);
+    let (key, stored) = (jid.to_string(), kept.clone());
     let now = now_ms();
-    let changed = inner.store.call(move |c| store::set_device_list(c, &key, version, &devices, now)).await?;
+    let changed = inner.store.call(move |c| store::set_device_list(c, &key, version, &stored, now)).await?;
     if changed {
         inner.emit(XmppEvent::DevicesChanged { jid: jid.clone() });
     }
-    Ok(())
+    Ok(kept)
 }
 
 async fn version_list(inner: &Inner, jid: &BareJid, version: Version, refresh: bool) -> Result<Vec<u32>> {
@@ -126,8 +186,7 @@ async fn version_list(inner: &Inner, jid: &BareJid, version: Version, refresh: b
     }
     let own = jid == inner.me();
     let fetched = fetch_list(inner, (!own).then_some(jid), version).await?.unwrap_or_default();
-    remember(inner, jid, version, fetched.clone()).await?;
-    Ok(fetched)
+    remember(inner, jid, version, &fetched.ids).await
 }
 
 /// An account's devices in each version this device speaks: from the cache, else (or with
@@ -183,7 +242,14 @@ pub(crate) async fn publish_bundle(inner: &Inner, version: Version) -> Result<()
 
 async fn publish_list(inner: &Inner, version: Version) -> Result<()> {
     let current = fetch_list(inner, None, version).await?;
-    let devices = current.clone().unwrap_or_default();
+    let listed = current.clone().unwrap_or(Listed { ids: Vec::new(), complete: true });
+    if !needs_us(&listed, inner.omemo.device_id()) {
+        if !listed.complete {
+            tracing::warn!(?version, "our OMEMO device list is too long to republish");
+        }
+        return remember(inner, inner.me(), version, &listed.ids).await.map(|_| ());
+    }
+    let devices = listed.ids;
     let update: Option<Element> = match version {
         Version::V03 => {
             let list = DeviceList { devices: devices.iter().map(|&id| Device { id }).collect() };
@@ -201,7 +267,7 @@ async fn publish_list(inner: &Inner, version: Version) -> Result<()> {
         }
         None => devices,
     };
-    remember(inner, inner.me(), version, published).await
+    remember(inner, inner.me(), version, &published).await.map(|_| ())
 }
 
 /// After every new session, for each version: our device in our device list (merged with
@@ -245,10 +311,10 @@ pub(crate) async fn on_device_list_event(
     if !versions(inner).contains(&version) {
         return;
     }
-    let Some(devices) = parse_device_list(items, version) else { return };
+    let Some(listed) = parse_device_list(items, version) else { return };
     let own = from == inner.me();
-    let missing_ourselves = own && !devices.contains(&inner.omemo.device_id());
-    if let Err(error) = remember(inner, from, version, devices).await {
+    let missing_ourselves = own && needs_us(&listed, inner.omemo.device_id());
+    if let Err(error) = remember(inner, from, version, &listed.ids).await {
         tracing::debug!(%error, "couldn't store a device list");
     }
     if missing_ourselves {
@@ -346,7 +412,7 @@ mod tests {
                 ),
             ),
         ];
-        assert_eq!(parse_device_list(items, Version::V03), Some(vec![5]));
+        assert_eq!(parse_device_list(items, Version::V03), Some(Listed { ids: vec![5], complete: true }));
         let junk = vec![(None, list("<list xmlns='urn:other'/>"))];
         assert_eq!(parse_device_list(junk, Version::V03), None);
     }
@@ -357,14 +423,37 @@ mod tests {
             Some("current".to_owned()),
             list("<devices xmlns='urn:xmpp:omemo:2'><device id='12345'/><device id='4223' label='Gajim'/></devices>"),
         )];
-        assert_eq!(parse_device_list(items.clone(), Version::V2), Some(vec![4223, 12345]));
+        assert_eq!(parse_device_list(items.clone(), Version::V2).map(|l| l.ids), Some(vec![12345, 4223]));
         assert_eq!(parse_device_list(items, Version::V03), None);
     }
 
+    fn v03_list(ids: impl Iterator<Item = u32>) -> Vec<(Option<String>, Element)> {
+        let devices: String = ids.map(|i| format!("<device id='{i}'/>")).collect();
+        vec![(None, list(&format!("<list xmlns='eu.siacs.conversations.axolotl'>{devices}</list>")))]
+    }
+
     #[test]
-    fn huge_device_lists_are_cut() {
-        let devices: String = (1..=500).map(|i| format!("<device id='{i}'/>")).collect();
-        let items = vec![(None, list(&format!("<list xmlns='eu.siacs.conversations.axolotl'>{devices}</list>")))];
-        assert_eq!(parse_device_list(items, Version::V03).map(|d| d.len()), Some(store::MAX_DEVICES_PER_ACCOUNT));
+    fn long_device_lists_are_read_whole_and_huge_ones_marked_incomplete() {
+        let long = parse_device_list(v03_list(1..=500), Version::V03).expect("a list");
+        assert_eq!((long.ids.len(), long.complete), (500, true));
+        let huge = parse_device_list(v03_list(1..=5000), Version::V03).expect("a list");
+        assert_eq!((huge.ids.len(), huge.complete), (MAX_READ_DEVICES, false));
+    }
+
+    // Keeping the numerically smallest ids dropped our own device from a long list of our own,
+    // and republishing that cut list deleted other clients' entries.
+    #[test]
+    fn our_device_and_known_ones_survive_the_cap_and_a_long_list_is_never_cut_back() {
+        let own = 0x7000_0000;
+        let mut ids: Vec<u32> = (1..=100).collect();
+        ids.push(own);
+        let listed = Listed { ids: ids.clone(), complete: true };
+        assert!(!needs_us(&listed, own), "we're in the list, past the cap");
+        let preferred = [own, 99].into_iter().collect();
+        let kept = cap_devices(&ids, &preferred);
+        assert_eq!(kept.len(), store::MAX_DEVICES_PER_ACCOUNT);
+        assert_eq!(&kept[..3], &[99, own, 1]);
+        assert!(needs_us(&Listed { ids: vec![1, 2], complete: true }, own));
+        assert!(!needs_us(&Listed { ids: vec![1, 2], complete: false }, own), "a list not read whole stays as it is");
     }
 }
