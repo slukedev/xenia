@@ -285,11 +285,18 @@ impl Lists {
                     Some(previous) if previous.same_content(row) => previous.version,
                     _ => crate::lists::next_version(),
                 };
+                // A chat that wasn't listed a moment ago (a new contact's first message, once
+                // their request row is gone) is new since nothing.
+                let unseen = previous.is_none().then(|| ConversationSummary {
+                    timestamp_ms: 0,
+                    mention_count: 0,
+                    ..row.clone()
+                });
                 // Unread counts here settle with the message, so one read on another device
                 // before it arrived (caught up from the archive) is never announced.
                 if published
                     && row.unread_count > 0
-                    && let Some(message) = incoming_message(row, previous, &context, &[])
+                    && let Some(message) = incoming_message(row, previous.or(unseen.as_ref()), &context, &[])
                 {
                     announcements.push((message, row.id.clone()));
                 }
