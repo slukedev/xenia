@@ -1,7 +1,10 @@
 //! The OMEMO state machine. Runs on the engine thread only: libsignal's stores are
 //! not `Send`, and one thread owning the database serializes every ratchet update.
+//!
+//! OMEMO 0.3 goes through libsignal; OMEMO 2's sessions are in [`crate::v2`]. Both share
+//! the account's identity key, device id and trust store.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant, SystemTime};
 
 use libsignal_protocol::{
@@ -16,55 +19,84 @@ use xmpp_parsers::jid::BareJid;
 use xmpp_parsers::legacy_omemo::{Bundle, Encrypted, Header, IV, Key, Payload};
 use zeroize::Zeroizing;
 
+use crate::Version;
 use crate::bundle;
 use crate::config::OmemoConfig;
 use crate::decrypt::{Decrypted, check_limits};
-use crate::encrypt::{DeviceAddress, EncryptOutcome, SkipReason, SkippedDevice};
+use crate::encrypt::{DeviceAddress, Outcome, Recipients, SkipReason, SkippedDevice};
 use crate::error::{OmemoError, Result};
 use crate::payload;
 use crate::signal_store::{Identities, NoKyberPreKeys, PreKeys, Sessions, SignedPreKeys, into_store_error};
 use crate::store::{AccountRow, Store, StoreLocation, unix_now};
 use crate::trust::{Fingerprint, Trust};
+use crate::v2;
+use crate::v2::keys::OwnIdentity;
 
 /// OMEMO device ids are random 31-bit numbers, never 0.
 const MAX_DEVICE_ID: u32 = 0x7FFF_FFFF;
 /// libsignal's registration ids are 14-bit; OMEMO never sends them.
 const MAX_REGISTRATION_ID: u32 = 16380;
+/// The first message on a receiving chain with this counter or higher gets an empty
+/// message back, so the sender's ratchet moves on (XEP-0384 v0.9 §6.3). OMEMO 0.3 sessions
+/// get the same.
+pub(crate) const HEARTBEAT_COUNTER: u32 = 53;
 
 /// The devices an outgoing message is for, sorted out before bundles are fetched.
 #[derive(Debug)]
 pub(crate) struct Plan {
-    ready: Vec<DeviceAddress>,
-    pub need_bundle: Vec<DeviceAddress>,
+    ready: Vec<(DeviceAddress, Version)>,
+    pub need_bundle: Vec<(DeviceAddress, Version)>,
     skipped: Vec<SkippedDevice>,
     /// Recipients other than ourselves; each must end up with at least one device.
     contacts: Vec<BareJid>,
 }
 
-pub(crate) type Fetched = (DeviceAddress, std::result::Result<Option<Bundle>, String>);
+/// A bundle in either version's form.
+#[derive(Debug, Clone)]
+pub(crate) enum AnyBundle {
+    V03(Bundle),
+    V2(v2::Bundle),
+}
+
+pub(crate) type Fetched = (DeviceAddress, Version, std::result::Result<Option<AnyBundle>, String>);
 
 /// A device as listed to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
     /// The OMEMO device id.
     pub device_id: u32,
-    /// What the user compares.
+    /// What the user compares. One identity key is one fingerprint, whichever OMEMO version
+    /// the device uses.
     pub fingerprint: Fingerprint,
     /// The user's decision so far.
     pub trust: Trust,
     /// Whether a session exists, i.e. messages have been exchanged.
     pub has_session: bool,
+    /// The versions a session exists in.
+    pub session_versions: Vec<Version>,
+}
+
+/// An outgoing message's payloads: the OMEMO 0.3 body and the OMEMO 2 SCE envelope.
+pub(crate) type Plaintexts = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+
+/// The payload of an outgoing message, sealed once per version it goes out in.
+struct Sealed {
+    v03: Option<payload::Sealed>,
+    v2: Option<v2::Sealed>,
 }
 
 pub(crate) struct Engine {
-    store: Store,
-    jid: BareJid,
-    device_id: u32,
+    pub(crate) store: Store,
+    pub(crate) jid: BareJid,
+    pub(crate) device_id: u32,
     registration_id: u32,
-    key_pair: IdentityKeyPair,
-    config: OmemoConfig,
-    rng: UnwrapErr<OsRng>,
-    last_rebuild: HashMap<DeviceAddress, Instant>,
+    pub(crate) key_pair: IdentityKeyPair,
+    pub(crate) own: OwnIdentity,
+    pub(crate) config: OmemoConfig,
+    pub(crate) rng: UnwrapErr<OsRng>,
+    last_rebuild: HashMap<(DeviceAddress, Version), Instant>,
+    /// The ratchet key each device's last heartbeat answered, so one is sent per chain.
+    heartbeats: HashMap<(DeviceAddress, Version), Vec<u8>>,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
@@ -76,7 +108,7 @@ fn address(device: &DeviceAddress) -> ProtocolAddress {
     ProtocolAddress::new(device.jid.to_string(), device.device_id.into())
 }
 
-fn protocol_error(error: SignalProtocolError) -> OmemoError {
+pub(crate) fn protocol_error(error: SignalProtocolError) -> OmemoError {
     match into_store_error(error) {
         Ok(store_error) => store_error,
         Err(error) => OmemoError::Protocol(error.to_string()),
@@ -105,15 +137,18 @@ impl Engine {
         };
         let key_pair = IdentityKeyPair::try_from(account.identity_key_pair.as_slice())
             .map_err(|_| OmemoError::CorruptStore("identity key pair"))?;
+        let own = OwnIdentity::new(&key_pair)?;
         let mut engine = Self {
             store,
             jid: jid.clone(),
             device_id: account.device_id,
             registration_id: account.registration_id,
             key_pair,
+            own,
             config,
             rng,
             last_rebuild: HashMap::new(),
+            heartbeats: HashMap::new(),
             shutdown: None,
         };
         engine.maintain()?;
@@ -144,13 +179,13 @@ impl Engine {
     }
 
     /// Runs `work` in one transaction: every change commits together or not at all.
-    fn transaction<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    pub(crate) fn transaction<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.store.begin()?;
         let outcome = work(self);
         self.finish(outcome)
     }
 
-    fn finish<T>(&self, outcome: Result<T>) -> Result<T> {
+    pub(crate) fn finish<T>(&self, outcome: Result<T>) -> Result<T> {
         match outcome {
             Ok(value) => {
                 self.store.commit()?;
@@ -169,64 +204,87 @@ impl Engine {
         Fingerprint::of(self.key_pair.identity_key())
     }
 
-    pub fn own_bundle(&self) -> Result<Bundle> {
-        let signed = self.store.current_signed_prekey()?.ok_or(OmemoError::CorruptStore("no signed prekey"))?;
-        let signed =
-            SignedPreKeyRecord::deserialize(&signed.record).map_err(|_| OmemoError::CorruptStore("signed prekey"))?;
-        let prekeys = self
-            .store
-            .unused_prekeys()?
-            .iter()
-            .map(|bytes| PreKeyRecord::deserialize(bytes).map_err(|_| OmemoError::CorruptStore("prekey")))
-            .collect::<Result<Vec<_>>>()?;
-        bundle::own_bundle(self.key_pair.identity_key(), &signed, &prekeys)
+    pub(crate) fn current_signed_prekey(&self, version: Version) -> Result<SignedPreKeyRecord> {
+        let signed = self.store.current_signed_prekey(version)?.ok_or(OmemoError::CorruptStore("no signed prekey"))?;
+        SignedPreKeyRecord::deserialize(&signed.record).map_err(|_| OmemoError::CorruptStore("signed prekey"))
     }
 
-    /// Rotates the signed prekey when due, drops expired keys and refills the
-    /// one-time prekeys. Returns whether the published bundle has to be replaced.
-    pub fn maintain(&mut self) -> Result<bool> {
+    pub(crate) fn unused_prekeys(&self, version: Version) -> Result<Vec<PreKeyRecord>> {
+        self.store
+            .unused_prekeys(version)?
+            .iter()
+            .map(|bytes| PreKeyRecord::deserialize(bytes).map_err(|_| OmemoError::CorruptStore("prekey")))
+            .collect()
+    }
+
+    pub fn own_bundle(&self) -> Result<Bundle> {
+        let signed = self.current_signed_prekey(Version::V03)?;
+        bundle::own_bundle(self.key_pair.identity_key(), &signed, &self.unused_prekeys(Version::V03)?)
+    }
+
+    /// Rotates the signed prekeys when due, drops expired keys and refills the one-time
+    /// prekeys, for both versions. Returns which published bundles have to be replaced.
+    pub fn maintain(&mut self) -> Result<Vec<Version>> {
         self.transaction(|engine| {
             let now = unix_now();
-            let mut changed = false;
-            let rotation_due = match engine.store.current_signed_prekey()? {
-                None => true,
-                Some(current) => {
-                    now.saturating_sub(current.created_at) >= seconds(engine.config.signed_prekey_rotation)
+            let mut changed = Vec::new();
+            for version in [Version::V03, Version::V2] {
+                let rotation_due = match engine.store.current_signed_prekey(version)? {
+                    None => true,
+                    Some(current) => {
+                        now.saturating_sub(current.created_at) >= seconds(engine.config.signed_prekey_rotation)
+                    }
+                };
+                let mut bundle_changed = false;
+                if rotation_due {
+                    engine.generate_signed_prekey(now, version)?;
+                    bundle_changed = true;
                 }
-            };
-            if rotation_due {
-                engine.generate_signed_prekey(now)?;
-                changed = true;
+                bundle_changed |= engine.refill_prekeys(version)?;
+                if bundle_changed {
+                    changed.push(version);
+                }
             }
             engine.store.delete_signed_prekeys_superseded_before(
                 now.saturating_sub(seconds(engine.config.signed_prekey_grace)),
             )?;
             engine.store.delete_prekeys_used_before(now.saturating_sub(seconds(engine.config.used_prekey_grace)))?;
-            changed |= engine.refill_prekeys()?;
             Ok(changed)
         })
     }
 
     pub fn rotate_signed_prekey(&mut self) -> Result<()> {
-        self.transaction(|engine| engine.generate_signed_prekey(unix_now()))
+        self.transaction(|engine| {
+            engine.generate_signed_prekey(unix_now(), Version::V03)?;
+            engine.generate_signed_prekey(unix_now(), Version::V2)
+        })
     }
 
-    fn generate_signed_prekey(&mut self, now: i64) -> Result<()> {
+    fn generate_signed_prekey(&mut self, now: i64, version: Version) -> Result<()> {
         let id = self.store.allocate_signed_prekey_id()?;
         let key_pair = KeyPair::generate(&mut self.rng);
-        let signature = self
-            .key_pair
-            .private_key()
-            .calculate_signature(&key_pair.public_key.serialize(), &mut self.rng)
-            .map_err(|error| OmemoError::Protocol(error.to_string()))?;
+        let signature = match version {
+            // OMEMO 0.3 signs the serialized key (type byte and key) with XEdDSA.
+            Version::V03 => self
+                .key_pair
+                .private_key()
+                .calculate_signature(&key_pair.public_key.serialize(), &mut self.rng)
+                .map_err(|error| OmemoError::Protocol(error.to_string()))?
+                .to_vec(),
+            // OMEMO 2 signs the bare 32 key bytes with Ed25519.
+            Version::V2 => {
+                v2::keys::sign(&self.key_pair, &self.own, key_pair.public_key.public_key_bytes(), &mut self.rng)?
+                    .to_vec()
+            }
+        };
         let millis = u64::try_from(now).unwrap_or(0).saturating_mul(1000);
         let record = SignedPreKeyRecord::new(id.into(), Timestamp::from_epoch_millis(millis), &key_pair, &signature);
         let bytes = record.serialize().map_err(protocol_error)?;
-        self.store.insert_current_signed_prekey(id, &bytes, now)
+        self.store.insert_current_signed_prekey(id, &bytes, now, version)
     }
 
-    fn refill_prekeys(&mut self) -> Result<bool> {
-        let unused = self.store.unused_prekey_count()?;
+    pub(crate) fn refill_prekeys(&mut self, version: Version) -> Result<bool> {
+        let unused = self.store.unused_prekey_count(version)?;
         if unused >= self.config.prekey_refill_threshold && unused > 0 {
             return Ok(false);
         }
@@ -237,24 +295,28 @@ impl Engine {
         for id in self.store.allocate_prekey_ids(missing)? {
             let record = PreKeyRecord::new(id.into(), &KeyPair::generate(&mut self.rng));
             let bytes = record.serialize().map_err(protocol_error)?;
-            self.store.insert_prekey(id, &bytes)?;
+            self.store.insert_prekey(id, &bytes, version)?;
         }
-        tracing::debug!(added = missing, "refilled OMEMO prekeys");
+        tracing::debug!(added = missing, ?version, "refilled OMEMO prekeys");
         Ok(true)
     }
 
     // Sending
 
-    pub fn plan(&self, recipients: Vec<(BareJid, Vec<u32>)>, own_devices: Vec<u32>) -> Result<Plan> {
-        let mut targets = BTreeSet::new();
+    pub fn plan(&self, recipients: Recipients) -> Result<Plan> {
+        let mut targets: BTreeMap<DeviceAddress, Version> = BTreeMap::new();
         let mut contacts = BTreeSet::new();
-        for (jid, devices) in recipients {
-            if jid != self.jid {
-                contacts.insert(jid.clone());
+        // A device listed for both versions gets OMEMO 2.
+        for (version, accounts) in [(Version::V03, recipients.v03), (Version::V2, recipients.v2)] {
+            for (jid, devices) in accounts {
+                if jid != self.jid {
+                    contacts.insert(jid.clone());
+                }
+                for device_id in devices {
+                    targets.insert(DeviceAddress { jid: jid.clone(), device_id }, version);
+                }
             }
-            targets.extend(devices.into_iter().map(|device_id| DeviceAddress { jid: jid.clone(), device_id }));
         }
-        targets.extend(own_devices.into_iter().map(|device_id| DeviceAddress { jid: self.jid.clone(), device_id }));
 
         let mut plan = Plan {
             ready: Vec::new(),
@@ -263,25 +325,25 @@ impl Engine {
             contacts: contacts.into_iter().collect(),
         };
         let now = SystemTime::now();
-        for device in targets {
+        for (device, version) in targets {
             if device.jid == self.jid && device.device_id == self.device_id {
                 continue;
             }
             match self.trust_of(&device)? {
                 Some((Trust::Distrusted, _)) => {
-                    plan.skipped.push(SkippedDevice { device, reason: SkipReason::Distrusted })
+                    plan.skipped.push(SkippedDevice { device, version, reason: SkipReason::Distrusted })
                 }
                 Some((Trust::Undecided, fingerprint)) => {
-                    plan.skipped.push(SkippedDevice { device, reason: SkipReason::Undecided { fingerprint } })
+                    plan.skipped.push(SkippedDevice { device, version, reason: SkipReason::Undecided { fingerprint } })
                 }
-                _ if self.has_usable_session(&device, now)? => plan.ready.push(device),
-                _ => plan.need_bundle.push(device),
+                _ if self.has_usable_session(&device, version, now)? => plan.ready.push((device, version)),
+                _ => plan.need_bundle.push((device, version)),
             }
         }
         Ok(plan)
     }
 
-    fn trust_of(&self, device: &DeviceAddress) -> Result<Option<(Trust, Fingerprint)>> {
+    pub(crate) fn trust_of(&self, device: &DeviceAddress) -> Result<Option<(Trust, Fingerprint)>> {
         self.store
             .identity(device.jid.as_str(), device.device_id)?
             .map(|row| {
@@ -292,7 +354,10 @@ impl Engine {
             .transpose()
     }
 
-    fn has_usable_session(&self, device: &DeviceAddress, now: SystemTime) -> Result<bool> {
+    fn has_usable_session(&self, device: &DeviceAddress, version: Version, now: SystemTime) -> Result<bool> {
+        if version == Version::V2 {
+            return Ok(self.store.session_v2(device.jid.as_str(), device.device_id)?.is_some());
+        }
         let Some(bytes) = self.store.session(device.jid.as_str(), device.device_id)? else {
             return Ok(false);
         };
@@ -301,17 +366,19 @@ impl Engine {
         Ok(record.has_usable_sender_chain(now).unwrap_or(false))
     }
 
+    /// Encrypts for a plan. `plaintexts` holds the OMEMO 0.3 and OMEMO 2 payloads (a body,
+    /// and an SCE envelope); `None` makes key-transport and empty messages.
     pub async fn encrypt(
         &mut self,
         plan: Plan,
         fetched: Vec<Fetched>,
-        plaintext: Option<Zeroizing<Vec<u8>>>,
-    ) -> Result<EncryptOutcome> {
-        if plaintext.as_ref().is_some_and(|text| text.len() > self.config.max_payload_bytes) {
+        plaintexts: Option<Plaintexts>,
+    ) -> Result<Outcome> {
+        if plaintexts.as_ref().is_some_and(|(v03, v2)| v03.len().max(v2.len()) > self.config.max_payload_bytes) {
             return Err(OmemoError::TooLarge("payload"));
         }
         self.store.begin()?;
-        let outcome = self.encrypt_in_transaction(plan, fetched, plaintext).await;
+        let outcome = self.encrypt_in_transaction(plan, fetched, plaintexts).await;
         match outcome {
             // Keep the sessions and identities learned on the way, so new devices show
             // up in `devices()` for the user to decide on.
@@ -327,77 +394,117 @@ impl Engine {
         &mut self,
         plan: Plan,
         fetched: Vec<Fetched>,
-        plaintext: Option<Zeroizing<Vec<u8>>>,
-    ) -> Result<EncryptOutcome> {
+        plaintexts: Option<Plaintexts>,
+    ) -> Result<Outcome> {
         let now = SystemTime::now();
         let Plan { mut ready, skipped: mut skipped_devices, contacts, .. } = plan;
 
-        for (device, bundle) in fetched {
+        for (device, version, bundle) in fetched {
             let reason = match bundle {
                 Err(message) => Some(SkipReason::FetchFailed(message)),
                 Ok(None) => Some(SkipReason::BundleUnavailable),
-                Ok(Some(bundle)) => match self.build_session(&device, &bundle, now).await? {
-                    Err(reason) => Some(reason),
-                    Ok(()) => match self.trust_of(&device)? {
-                        Some((trust, _)) if trust.is_trusted() => None,
-                        Some((Trust::Undecided, fingerprint)) => Some(SkipReason::Undecided { fingerprint }),
-                        _ => Some(SkipReason::Distrusted),
-                    },
-                },
+                Ok(Some(bundle)) => {
+                    let built = match (&bundle, version) {
+                        (AnyBundle::V03(bundle), Version::V03) => self.build_session(&device, bundle, now).await?,
+                        (AnyBundle::V2(bundle), Version::V2) => self.build_session_v2(&device, bundle)?,
+                        _ => Err(SkipReason::InvalidBundle("bundle of the other OMEMO version".to_owned())),
+                    };
+                    match built {
+                        Err(reason) => Some(reason),
+                        Ok(()) => match self.trust_of(&device)? {
+                            Some((trust, _)) if trust.is_trusted() => None,
+                            Some((Trust::Undecided, fingerprint)) => Some(SkipReason::Undecided { fingerprint }),
+                            _ => Some(SkipReason::Distrusted),
+                        },
+                    }
+                }
             };
             match reason {
-                None => ready.push(device),
-                Some(reason) => skipped_devices.push(SkippedDevice { device, reason }),
+                None => ready.push((device, version)),
+                Some(reason) => skipped_devices.push(SkippedDevice { device, version, reason }),
             }
         }
 
-        ensure_every_contact_has_a_device(&contacts, &ready, &skipped_devices)?;
+        let usable: Vec<DeviceAddress> = ready.iter().map(|(device, _)| device.clone()).collect();
+        ensure_every_contact_has_a_device(&contacts, &usable, &skipped_devices)?;
 
-        let sealed = payload::seal(plaintext.as_deref().map(Vec::as_slice), &mut self.rng)?;
-        let mut keys = Vec::with_capacity(ready.len());
+        let wants = |version| ready.iter().any(|(_, v)| *v == version);
+        let sealed = Sealed {
+            v03: if wants(Version::V03) {
+                Some(payload::seal(plaintexts.as_ref().map(|(v03, _)| v03.as_slice()), &mut self.rng)?)
+            } else {
+                None
+            },
+            v2: if wants(Version::V2) {
+                Some(v2::seal(plaintexts.as_ref().map(|(_, v2)| v2.as_slice()), &mut self.rng))
+            } else {
+                None
+            },
+        };
+
+        let mut v03_keys = Vec::new();
+        let mut v2_keys: Vec<v2::Keys> = Vec::new();
         let mut recipients = Vec::with_capacity(ready.len());
-        for device in ready {
-            let encrypted = message_encrypt(
-                &sealed.key_and_tag,
-                &address(&device),
-                &mut Sessions(&self.store),
-                &mut Identities { store: &self.store, key_pair: &self.key_pair, registration_id: self.registration_id },
-                now,
-                &mut self.rng,
-            )
-            .await;
-            match encrypted {
-                Ok(message) => {
-                    keys.push(Key {
-                        rid: device.device_id,
-                        prekey: message.message_type() == CiphertextMessageType::PreKey,
-                        data: message.serialize().to_vec(),
-                    });
-                    recipients.push(device);
+        for (device, version) in ready {
+            let encrypted = match (version, &sealed) {
+                (Version::V03, Sealed { v03: Some(sealed), .. }) => {
+                    self.encrypt_key_v03(&device, &sealed.key_and_tag, now).await.map(|key| v03_keys.push(key))
                 }
+                (Version::V2, Sealed { v2: Some((key_material, _)), .. }) => {
+                    self.encrypt_key_v2(&device, key_material).map(|key| v2::push_key(&mut v2_keys, &device.jid, key))
+                }
+                _ => Err(OmemoError::Protocol("no payload sealed for the device's version".to_owned())),
+            };
+            match encrypted {
+                Ok(()) => recipients.push((device, version)),
+                Err(error @ (OmemoError::Storage(_) | OmemoError::CorruptStore(_))) => return Err(error),
                 Err(error) => {
-                    let error = protocol_error(error);
-                    if matches!(error, OmemoError::Storage(_)) {
-                        return Err(error);
-                    }
                     tracing::warn!(device = device.device_id, %error, "OMEMO session cannot encrypt");
-                    self.store.delete_session(device.jid.as_str(), device.device_id)?;
-                    skipped_devices.push(SkippedDevice { device, reason: SkipReason::BrokenSession });
+                    match version {
+                        Version::V03 => self.store.delete_session(device.jid.as_str(), device.device_id)?,
+                        Version::V2 => self.store.delete_session_v2(device.jid.as_str(), device.device_id)?,
+                    }
+                    skipped_devices.push(SkippedDevice { device, version, reason: SkipReason::BrokenSession });
                 }
             }
         }
-        ensure_every_contact_has_a_device(&contacts, &recipients, &skipped_devices)?;
+        let usable: Vec<DeviceAddress> = recipients.iter().map(|(device, _)| device.clone()).collect();
+        ensure_every_contact_has_a_device(&contacts, &usable, &skipped_devices)?;
         if recipients.is_empty() {
             return Err(OmemoError::NoRecipients);
         }
 
-        Ok(EncryptOutcome {
-            encrypted: Encrypted {
-                header: Header { sid: self.device_id, keys, iv: IV { data: sealed.iv.to_vec() } },
+        let Sealed { v03, v2 } = sealed;
+        Ok(Outcome {
+            v03: v03.filter(|_| !v03_keys.is_empty()).map(|sealed| Encrypted {
+                header: Header { sid: self.device_id, keys: v03_keys, iv: IV { data: sealed.iv.to_vec() } },
                 payload: sealed.ciphertext.map(|data| Payload { data }),
-            },
+            }),
+            v2: v2.filter(|_| !v2_keys.is_empty()).map(|(_, payload)| v2::Encrypted {
+                sid: self.device_id,
+                keys: v2_keys,
+                payload,
+            }),
             recipients,
             skipped: skipped_devices,
+        })
+    }
+
+    async fn encrypt_key_v03(&mut self, device: &DeviceAddress, key_and_tag: &[u8], now: SystemTime) -> Result<Key> {
+        let message = message_encrypt(
+            key_and_tag,
+            &address(device),
+            &mut Sessions(&self.store),
+            &mut Identities { store: &self.store, key_pair: &self.key_pair, registration_id: self.registration_id },
+            now,
+            &mut self.rng,
+        )
+        .await
+        .map_err(protocol_error)?;
+        Ok(Key {
+            rid: device.device_id,
+            prekey: message.message_type() == CiphertextMessageType::PreKey,
+            data: message.serialize().to_vec(),
         })
     }
 
@@ -448,16 +555,40 @@ impl Engine {
 
     /// Forgets the session so the next message builds a fresh one, unless this device
     /// was rebuilt within the cooldown. Returns whether the rebuild should go ahead.
-    pub fn prepare_rebuild(&mut self, device: &DeviceAddress) -> Result<bool> {
+    pub fn prepare_rebuild(&mut self, device: &DeviceAddress, version: Version) -> Result<bool> {
         let now = Instant::now();
-        if let Some(last) = self.last_rebuild.get(device)
+        let key = (device.clone(), version);
+        if let Some(last) = self.last_rebuild.get(&key)
             && now.duration_since(*last) < self.config.rebuild_cooldown
         {
             return Ok(false);
         }
-        self.store.delete_session(device.jid.as_str(), device.device_id)?;
-        self.last_rebuild.insert(device.clone(), now);
+        match version {
+            Version::V03 => self.store.delete_session(device.jid.as_str(), device.device_id)?,
+            Version::V2 => self.store.delete_session_v2(device.jid.as_str(), device.device_id)?,
+        }
+        self.last_rebuild.insert(key, now);
         Ok(true)
+    }
+
+    /// Whether the message just decrypted should be answered with an empty message: the
+    /// first one on a chain whose counter reached [`HEARTBEAT_COUNTER`].
+    pub(crate) fn heartbeat_due(
+        &mut self,
+        device: &DeviceAddress,
+        version: Version,
+        counter: u32,
+        ratchet: &[u8],
+    ) -> bool {
+        if counter < HEARTBEAT_COUNTER {
+            return false;
+        }
+        let key = (device.clone(), version);
+        if self.heartbeats.get(&key).is_some_and(|answered| answered.as_slice() == ratchet) {
+            return false;
+        }
+        self.heartbeats.insert(key, ratchet.to_vec());
+        true
     }
 
     // Receiving
@@ -489,6 +620,11 @@ impl Engine {
     ) -> Result<Decrypted> {
         let remote = address(device);
         let new_session = matches!(incoming, Incoming::PreKey(_));
+        let (counter, ratchet) = match &incoming {
+            Incoming::PreKey(message) => (message.message().counter(), message.message().sender_ratchet_key()),
+            Incoming::Signal(message) => (message.counter(), message.sender_ratchet_key()),
+        };
+        let ratchet = ratchet.serialize().to_vec();
         let (key_material, prekey_consumed) = match incoming {
             Incoming::PreKey(message) => {
                 if let Some(stored) = self.store.identity(device.jid.as_str(), device.device_id)?
@@ -532,7 +668,7 @@ impl Engine {
                 .map_err(|error| decrypt_error(error, device))?;
                 // The sender has left the prekey stage, so it will not repeat the
                 // prekey message: the prekey it used can go.
-                self.store.delete_prekeys_used_by(device.jid.as_str(), device.device_id)?;
+                self.store.delete_prekeys_used_by(device.jid.as_str(), device.device_id, Version::V03)?;
                 (Zeroizing::new(key_material), false)
             }
         };
@@ -546,15 +682,18 @@ impl Engine {
         let (trust, fingerprint) =
             self.trust_of(device)?.ok_or(OmemoError::CorruptStore("identity missing after decryption"))?;
         if prekey_consumed {
-            self.refill_prekeys()?;
+            self.refill_prekeys(Version::V03)?;
         }
+        let heartbeat = self.heartbeat_due(device, Version::V03, counter, &ratchet);
         Ok(Decrypted {
             plaintext,
+            version: Version::V03,
             sender_device: device.device_id,
             fingerprint,
             trust,
             new_session,
             republish_bundle: prekey_consumed,
+            needs_reply: new_session || heartbeat,
         })
     }
 
@@ -568,11 +707,19 @@ impl Engine {
             .map(|row| {
                 let identity =
                     IdentityKey::decode(&row.identity_key).map_err(|_| OmemoError::CorruptStore("identity key"))?;
+                let mut session_versions = Vec::new();
+                if self.store.session(jid.as_str(), row.device_id)?.is_some() {
+                    session_versions.push(Version::V03);
+                }
+                if self.store.session_v2(jid.as_str(), row.device_id)?.is_some() {
+                    session_versions.push(Version::V2);
+                }
                 Ok(DeviceInfo {
                     device_id: row.device_id,
                     fingerprint: Fingerprint::of(&identity),
                     trust: row.trust,
-                    has_session: self.store.session(jid.as_str(), row.device_id)?.is_some(),
+                    has_session: !session_versions.is_empty(),
+                    session_versions,
                 })
             })
             .collect()
@@ -604,7 +751,7 @@ impl Engine {
     }
 }
 
-fn ensure_every_contact_has_a_device(
+pub(crate) fn ensure_every_contact_has_a_device(
     contacts: &[BareJid],
     usable: &[DeviceAddress],
     skipped: &[SkippedDevice],
@@ -680,10 +827,12 @@ mod tests {
     }
 
     #[test]
-    fn a_new_store_is_ready_to_publish() {
+    fn a_new_store_is_ready_to_publish_both_versions() {
         let engine = engine(OmemoConfig::default());
         let bundle = engine.own_bundle().expect("bundle");
         assert_eq!(bundle.prekeys.map(|list| list.keys.len()), Some(100));
+        let bundle = engine.own_bundle_v2().expect("bundle");
+        assert_eq!(bundle.prekeys.len(), 100);
         assert!((1..=MAX_DEVICE_ID).contains(&engine.device_id()));
     }
 
@@ -695,17 +844,19 @@ mod tests {
             ..OmemoConfig::default()
         });
         let before = engine.own_bundle().expect("bundle").signed_pre_key_public;
-        assert!(engine.maintain().expect("maintains"));
-        let after = engine.own_bundle().expect("bundle").signed_pre_key_public;
-        assert_ne!(before, after);
-        assert_eq!(engine.store().signed_prekey_count().expect("counts"), 1);
+        let before_v2 = engine.own_bundle_v2().expect("bundle").spk;
+        assert_eq!(engine.maintain().expect("maintains"), vec![Version::V03, Version::V2]);
+        assert_ne!(before, engine.own_bundle().expect("bundle").signed_pre_key_public);
+        assert_ne!(before_v2, engine.own_bundle_v2().expect("bundle").spk);
+        assert_eq!(engine.store().signed_prekey_count().expect("counts"), 2);
     }
 
     #[test]
     fn maintenance_is_a_no_op_when_nothing_is_due() {
         let mut engine = engine(OmemoConfig::default());
-        assert!(!engine.maintain().expect("maintains"));
-        assert_eq!(engine.store().prekey_count().expect("counts"), 100);
+        assert!(engine.maintain().expect("maintains").is_empty());
+        assert_eq!(engine.store().prekey_count(Version::V03).expect("counts"), 100);
+        assert_eq!(engine.store().prekey_count(Version::V2).expect("counts"), 100);
     }
 
     #[test]

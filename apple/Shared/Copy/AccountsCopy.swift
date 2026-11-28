@@ -185,6 +185,7 @@ enum AccountsCopy {
         switch value {
         case .megolm: String(localized: "Megolm", comment: "Matrix's encryption protocol")
         case .omemo: String(localized: "OMEMO", comment: "XMPP's encryption protocol")
+        case .omemo2: String(localized: "OMEMO 2", comment: "The current version of XMPP's encryption protocol")
         }
     }
 

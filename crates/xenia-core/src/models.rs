@@ -107,8 +107,10 @@ pub enum EncryptionState {
 pub enum EncryptionProtocol {
     /// Matrix's Olm and Megolm.
     Megolm,
-    /// XMPP's OMEMO.
+    /// XMPP's OMEMO 0.3 (`eu.siacs.conversations.axolotl`).
     Omemo,
+    /// XMPP's OMEMO 2 (`urn:xmpp:omemo:2`), used when every device in the conversation has it.
+    Omemo2,
 }
 
 impl EncryptionState {

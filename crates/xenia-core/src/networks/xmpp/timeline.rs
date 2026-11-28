@@ -529,8 +529,7 @@ impl Shared {
         caption: Option<&str>,
         reply_to: Option<MessageId>,
     ) -> Result<()> {
-        let encrypted =
-            self.account.encryption_state(to).await.map_err(convert::error)? == xenia_xmpp::EncryptionState::On;
+        let encrypted = self.account.encryption_state(to).await.map_err(convert::error)?.is_on();
         let attachment = if encrypted {
             self.account.upload_file_encrypted(path, name, mime).await
         } else {

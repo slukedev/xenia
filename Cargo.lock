@@ -6844,17 +6844,27 @@ dependencies = [
 name = "xenia-omemo"
 version = "1.0.0"
 dependencies = [
+ "aes 0.9.4",
  "aes-gcm",
  "async-trait",
+ "base64 0.22.1",
+ "cbc 0.2.1",
+ "curve25519-dalek 5.0.0",
+ "ed25519-dalek",
  "futures-util",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
  "libsignal-protocol",
+ "prost 0.13.5",
  "rand 0.9.5",
  "rusqlite",
  "serde_json",
+ "sha2 0.11.2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "x25519-dalek 3.0.0",
  "xmpp-parsers",
  "zeroize",
 ]

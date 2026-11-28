@@ -335,9 +335,9 @@ pub(crate) async fn handle_event(inner: &Arc<Inner>, message: &Message) {
         crate::marks::NODE_MARKS if own => {
             crate::marks::on_event(inner, published, retracted.into_iter().map(|id| id.0).collect()).await;
         }
-        crate::omemo::DEVICE_LIST_NODE => {
+        node if let Some(version) = crate::omemo::list_version(node) => {
             let items = published.into_iter().filter_map(|i| Some((i.id.map(|id| id.0), i.payload?))).collect();
-            crate::omemo::on_device_list_event(inner, &from, items).await;
+            crate::omemo::on_device_list_event(inner, &from, version, items).await;
         }
         _ => {}
     }

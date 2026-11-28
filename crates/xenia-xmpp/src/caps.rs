@@ -15,7 +15,7 @@ use crate::{
     account::Inner,
     error::Result,
     models::PeerFeatures,
-    omemo::DEVICE_LIST_NOTIFY,
+    omemo::{DEVICE_LIST_NOTIFY, DEVICE_LIST_NOTIFY_V2},
     payloads::{NS_REPLY, NS_RETRACT},
     store,
     util::payload,
@@ -100,7 +100,7 @@ pub(crate) fn summarize(feature_sets: &[Vec<String>]) -> PeerFeatures {
         reactions: any(ns::REACTIONS),
         retractions: any(NS_RETRACT),
         replies: any(NS_REPLY),
-        omemo: any(DEVICE_LIST_NOTIFY),
+        omemo: any(DEVICE_LIST_NOTIFY) || any(DEVICE_LIST_NOTIFY_V2),
     }
 }
 

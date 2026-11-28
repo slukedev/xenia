@@ -2,7 +2,9 @@
 
 The Signal protocol implementation behind `crates/xenia-omemo`, copied from Signal's
 repositories with three small patches. It is vendored because the patch below is needed
-for OMEMO 0.3 and there is no fork to depend on.
+for OMEMO 0.3 and there is no fork to depend on. OMEMO 2 uses only its identity key pair and
+XEdDSA signatures (its own ratchet is in `crates/xenia-omemo/src/v2`, see
+`docs/ARCHITECTURE.md`) and needed no patch.
 
 | Directory   | Crate                | Upstream                                                                 |
 | ----------- | -------------------- | ------------------------------------------------------------------------ |

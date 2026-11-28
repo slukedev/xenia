@@ -53,12 +53,26 @@ pub enum OmemoError {
     #[error("the message was already decrypted")]
     Duplicate,
 
-    /// The session with this device cannot decrypt the message.
+    /// The session with this device cannot decrypt the message (OMEMO 0.3), or there is no
+    /// session to decrypt it with (OMEMO 2).
     ///
-    /// Call [`crate::Omemo::rebuild_session`] and send the key-transport element it
-    /// returns, so the sender starts over with a fresh session.
+    /// Call [`crate::Omemo::rebuild`] and send the key-transport element it returns, so the
+    /// sender starts over with a fresh session.
     #[error("the session with device {device_id} of {jid} is broken")]
     BrokenSession {
+        /// The sender's account.
+        jid: BareJid,
+        /// The sender's device.
+        device_id: u32,
+    },
+
+    /// An OMEMO 2 key element did not decrypt with the session or key exchange it names:
+    /// it was altered, or the two sessions went out of step.
+    ///
+    /// OMEMO 2 forbids answering a decryption error with a new session on its own
+    /// (XEP-0384 §8); offer the user [`crate::Omemo::rebuild`] instead.
+    #[error("device {device_id} of {jid} sent a key that does not decrypt")]
+    Undecryptable {
         /// The sender's account.
         jid: BareJid,
         /// The sender's device.

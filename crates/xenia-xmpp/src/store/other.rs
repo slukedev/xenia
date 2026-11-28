@@ -4,6 +4,8 @@
 use jid::{BareJid, Jid};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use xenia_omemo::Version as OmemoVersion;
+
 use crate::models::{Bookmark, ConversationMark, RoomInvitation, Subscription, SubscriptionRequest};
 
 /// The most devices remembered for one account's OMEMO device list.
@@ -275,25 +277,43 @@ pub(crate) fn avatar_get(c: &Connection, jid: &str) -> rusqlite::Result<Option<(
     c.query_row("SELECT hash, mime FROM avatars WHERE jid = ?1", [jid], |r| Ok((r.get(0)?, r.get(1)?))).optional()
 }
 
-/// An account's published OMEMO device list, as last seen. `None` when it was never read.
-pub(crate) fn device_list(c: &Connection, jid: &str) -> rusqlite::Result<Option<Vec<u32>>> {
+fn device_list_table(version: OmemoVersion) -> &'static str {
+    match version {
+        OmemoVersion::V03 => "omemo_device_lists",
+        OmemoVersion::V2 => "omemo2_device_lists",
+    }
+}
+
+/// An account's published OMEMO device list for a version, as last seen. `None` when it was
+/// never read.
+pub(crate) fn device_list(c: &Connection, jid: &str, version: OmemoVersion) -> rusqlite::Result<Option<Vec<u32>>> {
+    let table = device_list_table(version);
     let text: Option<String> =
-        c.query_row("SELECT devices FROM omemo_device_lists WHERE jid = ?1", [jid], |r| r.get(0)).optional()?;
+        c.query_row(&format!("SELECT devices FROM {table} WHERE jid = ?1"), [jid], |r| r.get(0)).optional()?;
     Ok(text.map(|t| t.split(',').filter_map(|d| d.parse().ok()).collect()))
 }
 
-/// Remembers an account's device list. Returns whether it changed.
-pub(crate) fn set_device_list(c: &Connection, jid: &str, devices: &[u32], now_ms: i64) -> rusqlite::Result<bool> {
+/// Remembers an account's device list for a version. Returns whether it changed.
+pub(crate) fn set_device_list(
+    c: &Connection,
+    jid: &str,
+    version: OmemoVersion,
+    devices: &[u32],
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    let table = device_list_table(version);
     let mut devices: Vec<u32> = devices.to_vec();
     devices.sort_unstable();
     devices.dedup();
     devices.truncate(MAX_DEVICES_PER_ACCOUNT);
     let text = devices.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
     let before: Option<String> =
-        c.query_row("SELECT devices FROM omemo_device_lists WHERE jid = ?1", [jid], |r| r.get(0)).optional()?;
+        c.query_row(&format!("SELECT devices FROM {table} WHERE jid = ?1"), [jid], |r| r.get(0)).optional()?;
     c.execute(
-        "INSERT INTO omemo_device_lists (jid, devices, updated_ms) VALUES (?1, ?2, ?3)
-         ON CONFLICT(jid) DO UPDATE SET devices = excluded.devices, updated_ms = excluded.updated_ms",
+        &format!(
+            "INSERT INTO {table} (jid, devices, updated_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(jid) DO UPDATE SET devices = excluded.devices, updated_ms = excluded.updated_ms"
+        ),
         params![jid, text, now_ms],
     )?;
     Ok(before.as_deref() != Some(text.as_str()))
@@ -589,16 +609,20 @@ mod tests {
 
     #[test]
     fn device_lists_report_changes_and_stay_bounded() {
+        use OmemoVersion::{V2, V03};
         let c = db();
-        assert_eq!(device_list(&c, "a@x").expect("ok"), None);
-        assert!(set_device_list(&c, "a@x", &[3, 1, 3], 1).expect("ok"));
-        assert!(!set_device_list(&c, "a@x", &[1, 3], 2).expect("ok"));
-        assert_eq!(device_list(&c, "a@x").expect("ok"), Some(vec![1, 3]));
+        assert_eq!(device_list(&c, "a@x", V03).expect("ok"), None);
+        assert!(set_device_list(&c, "a@x", V03, &[3, 1, 3], 1).expect("ok"));
+        assert!(!set_device_list(&c, "a@x", V03, &[1, 3], 2).expect("ok"));
+        assert_eq!(device_list(&c, "a@x", V03).expect("ok"), Some(vec![1, 3]));
+        assert_eq!(device_list(&c, "a@x", V2).expect("ok"), None, "each version has its own list");
+        assert!(set_device_list(&c, "a@x", V2, &[3], 2).expect("ok"));
+        assert_eq!(device_list(&c, "a@x", V2).expect("ok"), Some(vec![3]));
         let many: Vec<u32> = (0..500).collect();
-        set_device_list(&c, "a@x", &many, 3).expect("ok");
-        assert_eq!(device_list(&c, "a@x").expect("ok").map(|d| d.len()), Some(MAX_DEVICES_PER_ACCOUNT));
-        assert!(set_device_list(&c, "b@x", &[], 4).expect("ok"));
-        assert_eq!(device_list(&c, "b@x").expect("ok"), Some(Vec::new()), "an empty list is known, not unknown");
+        set_device_list(&c, "a@x", V03, &many, 3).expect("ok");
+        assert_eq!(device_list(&c, "a@x", V03).expect("ok").map(|d| d.len()), Some(MAX_DEVICES_PER_ACCOUNT));
+        assert!(set_device_list(&c, "b@x", V03, &[], 4).expect("ok"));
+        assert_eq!(device_list(&c, "b@x", V03).expect("ok"), Some(Vec::new()), "an empty list is known, not unknown");
     }
 
     #[test]

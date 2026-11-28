@@ -43,6 +43,20 @@ enum EncryptionCopy {
         }
     }
 
+    // MARK: Protocol
+
+    /// What a conversation's messages are encrypted with, under the lock. OMEMO is named with
+    /// its version, since a conversation can use either.
+    static func protocolName(_ value: EncryptionProtocol) -> String {
+        switch value {
+        case .omemo: String(localized: "OMEMO 0.3", comment: "The older version of XMPP's encryption protocol")
+        case .omemo2, .megolm: AccountsCopy.protocolName(value)
+        }
+    }
+
+    /// Why a conversation uses the older OMEMO.
+    static let olderProtocolNote = String(localized: "A device here doesn’t support OMEMO 2.")
+
     // MARK: The device a message came from
 
     /// What the mark beside a message says, for VoiceOver and the pointer; `nil` when the

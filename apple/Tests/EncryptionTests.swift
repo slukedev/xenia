@@ -47,9 +47,17 @@ struct EncryptionTests {
         #expect(arranged.otherDevices.map(\.deviceId) == ["1", "3", "2"])
     }
 
+    @Test("OMEMO is named with its version under the lock")
+    func protocolNames() {
+        #expect(EncryptionCopy.protocolName(.omemo2) == "OMEMO 2")
+        #expect(EncryptionCopy.protocolName(.omemo) == "OMEMO 0.3")
+        #expect(EncryptionCopy.protocolName(.megolm) == "Megolm")
+    }
+
     @Test("The header's lock is closed when encrypted, slashed when known not to be, and absent while unknown")
     func lock() {
         #expect(EncryptionLock(.encrypted(protocol: .omemo))?.isClosed == true)
+        #expect(EncryptionLock(.encrypted(protocol: .omemo2))?.isClosed == true)
         #expect(EncryptionLock(.notEncrypted)?.isClosed == false)
         #expect(EncryptionLock(.unavailable)?.isClosed == false)
         #expect(EncryptionLock(.unknown) == nil)

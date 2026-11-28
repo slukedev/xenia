@@ -17,8 +17,8 @@
 //!   markers, typing, corrections, retractions, reactions, replies and files (HTTP upload,
 //!   encrypted in encrypted conversations) map one to one (`timeline.rs`). Text is XEP-0393
 //!   styling (`text::parse_styling`).
-//! - Encryption: OMEMO 0.3, on by default in chats. `EncryptionState` is the engine's
-//!   (`On`, `Off`, `Unavailable`); device lists and trust are `encryption_identities` and
+//! - Encryption: OMEMO 2 where every device has it, else OMEMO 0.3, on by default in chats.
+//!   `EncryptionState` is the engine's (`On` with its version, `Off`, `Unavailable`); device lists and trust are `encryption_identities` and
 //!   `set_identity_trust`; a send that new devices hold up fails with
 //!   `XeniaError::UndecidedDevices`.
 //! - Push: registered with the server's push app server (`push.<domain>`, XEP-0050 commands)
