@@ -1518,6 +1518,12 @@ public protocol MessengerProtocol: AnyObject, Sendable {
     func checkMatrixServer(address: String) async throws  -> ServerInfo
     
     /**
+     * My contact link for an account, to show as a QR code: an invitation others can scan to
+     * add me without my approval when the server makes them, else my address.
+     */
+    func contactLink(accountId: AccountId) async throws  -> String
+    
+    /**
      * The server the Matrix sign-in screen starts with.
      */
     func defaultServer()  -> String
@@ -1541,6 +1547,13 @@ public protocol MessengerProtocol: AnyObject, Sendable {
     func pause() async 
     
     /**
+     * Acts on a scanned contact code or link with an existing account: adds the person (an
+     * invitation code pre-approves both ways), opens a chat or joins a group. Returns the
+     * conversation to open.
+     */
+    func redeemContactLink(accountId: AccountId, link: String) async throws  -> ConversationRef
+    
+    /**
      * Signs an account out on its server and removes it from this device: its session, stores,
      * saved files and place in the lists. Other accounts aren't touched.
      */
@@ -1562,6 +1575,13 @@ public protocol MessengerProtocol: AnyObject, Sendable {
      * failed), keeping its ID, name, color and category.
      */
     func signInAgain(accountId: AccountId, credentials: AccountCredentials) async throws  -> AccountInfo
+    
+    /**
+     * Makes an XMPP account from an invitation link (a scanned QR code, see
+     * `parse_onboarding_link`) and adds it, as `add_account` with
+     * `AccountCredentials::XmppInviteLink`. `username` is used when the link doesn't fix one.
+     */
+    func signUpWithLink(link: String, username: String, password: String, appearance: AccountAppearance) async throws  -> AccountInfo
     
     /**
      * Opens the accounts saved on this device, moving the session from before accounts into
@@ -1972,6 +1992,26 @@ open func checkMatrixServer(address: String)async throws  -> ServerInfo  {
 }
     
     /**
+     * My contact link for an account, to show as a QR code: an invitation others can scan to
+     * add me without my approval when the server makes them, else my address.
+     */
+open func contactLink(accountId: AccountId)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_contact_link(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
      * The server the Matrix sign-in screen starts with.
      */
 open func defaultServer() -> String  {
@@ -2036,6 +2076,27 @@ open func pause()async   {
             liftFunc: { $0 },
             errorHandler: nil
             
+        )
+}
+    
+    /**
+     * Acts on a scanned contact code or link with an existing account: adds the person (an
+     * invitation code pre-approves both ways), opens a chat or joins a group. Returns the
+     * conversation to open.
+     */
+open func redeemContactLink(accountId: AccountId, link: String)async throws  -> ConversationRef  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_redeem_contact_link(
+                        self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterString.lower(link)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeConversationRef_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
         )
 }
     
@@ -2110,6 +2171,27 @@ open func signInAgain(accountId: AccountId, credentials: AccountCredentials)asyn
             rustFutureFunc: {
                 uniffi_xenia_core_fn_method_messenger_sign_in_again(
                         self.uniffiCloneHandle(),FfiConverterTypeAccountId_lower(accountId),FfiConverterTypeAccountCredentials_lower(credentials)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeAccountInfo_lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * Makes an XMPP account from an invitation link (a scanned QR code, see
+     * `parse_onboarding_link`) and adds it, as `add_account` with
+     * `AccountCredentials::XmppInviteLink`. `username` is used when the link doesn't fix one.
+     */
+open func signUpWithLink(link: String, username: String, password: String, appearance: AccountAppearance)async throws  -> AccountInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_messenger_sign_up_with_link(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(link),FfiConverterString.lower(username),FfiConverterString.lower(password),FfiConverterTypeAccountAppearance_lower(appearance)
                 )
             },
             pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
@@ -3867,6 +3949,10 @@ public func FfiConverterTypePendingShare_lift(_ handle: UInt64) throws -> Pendin
  * Opens one account's session in a notification extension, without syncing, and describes its
  * pushed events. One per account per extension process; keep them by `account().id` and reuse
  * them across pushes.
+ *
+ * A Matrix account's decoder describes each pushed event (`describe`); an XMPP account's
+ * pushes name no message, so its decoder connects for a moment and fetches what's new
+ * (`fetch_new_messages`).
  */
 public protocol PushDecoderProtocol: AnyObject, Sendable {
     
@@ -3881,6 +3967,14 @@ public protocol PushDecoderProtocol: AnyObject, Sendable {
      * reaction or edit). A message the room's mode keeps quiet comes back marked `is_quiet`.
      */
     func describe(roomId: String, eventId: String, roomsNotifyForAll: Bool) async throws  -> PushedMessage?
+    
+    /**
+     * For an XMPP account: connects for a moment, catches up on what arrived since the last
+     * time, and words it as notifications. Gives up (`gave_up`) at once when the app is running
+     * the account's session, or when the server can't be reached in a few seconds. Matrix
+     * accounts describe their pushes with `describe` instead.
+     */
+    func fetchNewMessages(roomsNotifyForAll: Bool) async throws  -> FetchedMessages
     
     /**
      * Conversations flagged unread by hand, other than `except_room_id`, that have no unread
@@ -3916,6 +4010,10 @@ public protocol PushDecoderProtocol: AnyObject, Sendable {
  * Opens one account's session in a notification extension, without syncing, and describes its
  * pushed events. One per account per extension process; keep them by `account().id` and reuse
  * them across pushes.
+ *
+ * A Matrix account's decoder describes each pushed event (`describe`); an XMPP account's
+ * pushes name no message, so its decoder connects for a moment and fetches what's new
+ * (`fetch_new_messages`).
  */
 open class PushDecoder: PushDecoderProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -3999,6 +4097,28 @@ open func describe(roomId: String, eventId: String, roomsNotifyForAll: Bool)asyn
             completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
             freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
             liftFunc: FfiConverterOptionTypePushedMessage.lift,
+            errorHandler: FfiConverterTypeXeniaError_lift
+        )
+}
+    
+    /**
+     * For an XMPP account: connects for a moment, catches up on what arrived since the last
+     * time, and words it as notifications. Gives up (`gave_up`) at once when the app is running
+     * the account's session, or when the server can't be reached in a few seconds. Matrix
+     * accounts describe their pushes with `describe` instead.
+     */
+open func fetchNewMessages(roomsNotifyForAll: Bool)async throws  -> FetchedMessages  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_xenia_core_fn_method_pushdecoder_fetch_new_messages(
+                        self.uniffiCloneHandle(),FfiConverterBool.lower(roomsNotifyForAll)
+                )
+            },
+            pollFunc: ffi_xenia_core_rust_future_poll_rust_buffer,
+            completeFunc: ffi_xenia_core_rust_future_complete_rust_buffer,
+            freeFunc: ffi_xenia_core_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFetchedMessages_lift,
             errorHandler: FfiConverterTypeXeniaError_lift
         )
 }
@@ -8152,6 +8272,10 @@ public struct EncryptionIdentity: Equatable, Hashable {
     public let fingerprint: String
     public let trust: IdentityTrust
     public let isMine: Bool
+    /**
+     * In the owner's published list now (an old device is only remembered).
+     */
+    public let isActive: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -8161,12 +8285,16 @@ public struct EncryptionIdentity: Equatable, Hashable {
          */owner: String, deviceId: String, 
         /**
          * Grouped for reading aloud, like "1A2B 3C4D ...".
-         */fingerprint: String, trust: IdentityTrust, isMine: Bool) {
+         */fingerprint: String, trust: IdentityTrust, isMine: Bool, 
+        /**
+         * In the owner's published list now (an old device is only remembered).
+         */isActive: Bool) {
         self.owner = owner
         self.deviceId = deviceId
         self.fingerprint = fingerprint
         self.trust = trust
         self.isMine = isMine
+        self.isActive = isActive
     }
 
     
@@ -8189,7 +8317,8 @@ public struct FfiConverterTypeEncryptionIdentity: FfiConverterRustBuffer {
                 deviceId: FfiConverterString.read(from: &buf), 
                 fingerprint: FfiConverterString.read(from: &buf), 
                 trust: FfiConverterTypeIdentityTrust.read(from: &buf), 
-                isMine: FfiConverterBool.read(from: &buf)
+                isMine: FfiConverterBool.read(from: &buf), 
+                isActive: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -8199,6 +8328,7 @@ public struct FfiConverterTypeEncryptionIdentity: FfiConverterRustBuffer {
         FfiConverterString.write(value.fingerprint, into: &buf)
         FfiConverterTypeIdentityTrust.write(value.trust, into: &buf)
         FfiConverterBool.write(value.isMine, into: &buf)
+        FfiConverterBool.write(value.isActive, into: &buf)
     }
 }
 
@@ -8275,6 +8405,77 @@ public func FfiConverterTypeEncryptionStatus_lift(_ buf: RustBuffer) throws -> E
 #endif
 @Sendable public func FfiConverterTypeEncryptionStatus_lower(_ value: EncryptionStatus) -> RustBuffer {
     return FfiConverterTypeEncryptionStatus.lower(value)
+}
+
+
+/**
+ * What a push wake-up fetched.
+ */
+public struct FetchedMessages: Equatable, Hashable {
+    /**
+     * What arrived, oldest first, worded as the app's notifications are.
+     */
+    public let messages: [PushedMessage]
+    /**
+     * The account couldn't be fetched just now (the app holds it, or the server didn't answer
+     * in time): show the push's own generic words.
+     */
+    public let gaveUp: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * What arrived, oldest first, worded as the app's notifications are.
+         */messages: [PushedMessage], 
+        /**
+         * The account couldn't be fetched just now (the app holds it, or the server didn't answer
+         * in time): show the push's own generic words.
+         */gaveUp: Bool) {
+        self.messages = messages
+        self.gaveUp = gaveUp
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FetchedMessages: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFetchedMessages: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FetchedMessages {
+        return
+            try FetchedMessages(
+                messages: FfiConverterSequenceTypePushedMessage.read(from: &buf), 
+                gaveUp: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FetchedMessages, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypePushedMessage.write(value.messages, into: &buf)
+        FfiConverterBool.write(value.gaveUp, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFetchedMessages_lift(_ buf: RustBuffer) throws -> FetchedMessages {
+    return try FfiConverterTypeFetchedMessages.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeFetchedMessages_lower(_ value: FetchedMessages) -> RustBuffer {
+    return FfiConverterTypeFetchedMessages.lower(value)
 }
 
 
@@ -11968,6 +12169,19 @@ public enum AccountCredentials: Equatable, Hashable {
      */
     case xmpp(address: String, password: String
     )
+    /**
+     * A new XMPP account made on `server` (in-band registration): `username` there, or a
+     * whole address in `username` with `server` empty. `invite_token` for servers that let
+     * people sign up only with an invitation.
+     */
+    case xmppSignUp(server: String, username: String, password: String, inviteToken: String?
+    )
+    /**
+     * A new XMPP account from an invitation link (a scanned QR code: an `xmpp:` sign-up or
+     * contact link, or an https invite page). `username` is used when the link doesn't fix one.
+     */
+    case xmppInviteLink(link: String, username: String, password: String
+    )
 
 
 
@@ -11995,6 +12209,12 @@ public struct FfiConverterTypeAccountCredentials: FfiConverterRustBuffer {
         case 2: return .xmpp(address: try FfiConverterString.read(from: &buf), password: try FfiConverterString.read(from: &buf)
         )
         
+        case 3: return .xmppSignUp(server: try FfiConverterString.read(from: &buf), username: try FfiConverterString.read(from: &buf), password: try FfiConverterString.read(from: &buf), inviteToken: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        case 4: return .xmppInviteLink(link: try FfiConverterString.read(from: &buf), username: try FfiConverterString.read(from: &buf), password: try FfiConverterString.read(from: &buf)
+        )
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -12013,6 +12233,21 @@ public struct FfiConverterTypeAccountCredentials: FfiConverterRustBuffer {
         case let .xmpp(address,password):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(address, into: &buf)
+            FfiConverterString.write(password, into: &buf)
+            
+        
+        case let .xmppSignUp(server,username,password,inviteToken):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(server, into: &buf)
+            FfiConverterString.write(username, into: &buf)
+            FfiConverterString.write(password, into: &buf)
+            FfiConverterOptionString.write(inviteToken, into: &buf)
+            
+        
+        case let .xmppInviteLink(link,username,password):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(link, into: &buf)
+            FfiConverterString.write(username, into: &buf)
             FfiConverterString.write(password, into: &buf)
             
         }
@@ -12776,6 +13011,12 @@ public enum IdentityTrust: Equatable, Hashable {
      * Refused: nothing is encrypted to it.
      */
     case distrusted
+    /**
+     * New since I verified a device of its owner: nothing is encrypted to it, and sending fails
+     * with `XeniaError::UndecidedDevices`, until I accept it (`Undecided` or `Verified`) or
+     * refuse it (`Distrusted`). Shown as "New device".
+     */
+    case needsDecision
 
 
 
@@ -12803,6 +13044,8 @@ public struct FfiConverterTypeIdentityTrust: FfiConverterRustBuffer {
         
         case 3: return .distrusted
         
+        case 4: return .needsDecision
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -12821,6 +13064,10 @@ public struct FfiConverterTypeIdentityTrust: FfiConverterRustBuffer {
         
         case .distrusted:
             writeInt(&buf, Int32(3))
+        
+        
+        case .needsDecision:
+            writeInt(&buf, Int32(4))
         
         }
     }
@@ -13808,6 +14055,151 @@ public func FfiConverterTypeNotificationMode_lift(_ buf: RustBuffer) throws -> N
 #endif
 @Sendable public func FfiConverterTypeNotificationMode_lower(_ value: NotificationMode) -> RustBuffer {
     return FfiConverterTypeNotificationMode.lower(value)
+}
+
+
+
+/**
+ * What a scanned or pasted link is, for the app to offer the right next step. The app passes
+ * the link itself on (`Messenger::sign_up_with_link`, `Messenger::redeem_contact_link`,
+ * `Messenger::join`); invitation tokens never cross.
+ */
+
+public enum OnboardingLink: Equatable, Hashable {
+    
+    /**
+     * An invitation to make an account on `server`, with the username fixed when the invite
+     * says one.
+     */
+    case signUp(server: String, username: String?, isInvite: Bool
+    )
+    /**
+     * Someone's contact code: add them (pre-approved when `is_invite`). `can_sign_up` says the
+     * code also makes an account on their server for someone without one.
+     */
+    case contact(address: String, name: String?, isInvite: Bool, canSignUp: Bool
+    )
+    /**
+     * Open a chat, with a draft.
+     */
+    case chat(address: String, body: String?
+    )
+    /**
+     * Join a group.
+     */
+    case group(address: String, hasPassword: Bool
+    )
+    /**
+     * Just an address: a person or a group.
+     */
+    case address(address: String
+    )
+    /**
+     * An invitation page on `host`: the app shows it as an invitation; signing up or adding
+     * the contact reads the page first.
+     */
+    case invitePage(host: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension OnboardingLink: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnboardingLink: FfiConverterRustBuffer {
+    typealias SwiftType = OnboardingLink
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnboardingLink {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .signUp(server: try FfiConverterString.read(from: &buf), username: try FfiConverterOptionString.read(from: &buf), isInvite: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 2: return .contact(address: try FfiConverterString.read(from: &buf), name: try FfiConverterOptionString.read(from: &buf), isInvite: try FfiConverterBool.read(from: &buf), canSignUp: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 3: return .chat(address: try FfiConverterString.read(from: &buf), body: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        case 4: return .group(address: try FfiConverterString.read(from: &buf), hasPassword: try FfiConverterBool.read(from: &buf)
+        )
+        
+        case 5: return .address(address: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 6: return .invitePage(host: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnboardingLink, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .signUp(server,username,isInvite):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(server, into: &buf)
+            FfiConverterOptionString.write(username, into: &buf)
+            FfiConverterBool.write(isInvite, into: &buf)
+            
+        
+        case let .contact(address,name,isInvite,canSignUp):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(address, into: &buf)
+            FfiConverterOptionString.write(name, into: &buf)
+            FfiConverterBool.write(isInvite, into: &buf)
+            FfiConverterBool.write(canSignUp, into: &buf)
+            
+        
+        case let .chat(address,body):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(address, into: &buf)
+            FfiConverterOptionString.write(body, into: &buf)
+            
+        
+        case let .group(address,hasPassword):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(address, into: &buf)
+            FfiConverterBool.write(hasPassword, into: &buf)
+            
+        
+        case let .address(address):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(address, into: &buf)
+            
+        
+        case let .invitePage(host):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(host, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnboardingLink_lift(_ buf: RustBuffer) throws -> OnboardingLink {
+    return try FfiConverterTypeOnboardingLink.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeOnboardingLink_lower(_ value: OnboardingLink) -> RustBuffer {
+    return FfiConverterTypeOnboardingLink.lower(value)
 }
 
 
@@ -15546,6 +15938,10 @@ enum XeniaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case UsernameTaken
     /**
+     * The server doesn't allow that username (reserved, or characters it refuses).
+     */
+    case InvalidUsername
+    /**
      * The server wants a stronger password.
      */
     case WeakPassword
@@ -15553,6 +15949,20 @@ enum XeniaError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      * The invitation (a link or a scanned code) is malformed, used up or expired.
      */
     case InviteInvalid
+    /**
+     * New devices of people in the conversation (or of mine) appeared since I last decided, so
+     * nothing was sent: the app shows each as "New device" with its fingerprint, and once the
+     * person accepts (`set_identity_trust` with `Verified` after comparing, or `Undecided` to
+     * accept without verifying) or refuses (`Distrusted`) each, sending again works.
+     */
+    case UndecidedDevices(identities: [EncryptionIdentity]
+    )
+    /**
+     * The conversation is encrypted and the message couldn't be encrypted for anyone who
+     * should read it (they publish no devices, or none can be used). Nothing was sent in the
+     * clear instead.
+     */
+    case EncryptionFailed
     /**
      * The server doesn't offer the sync Xenia needs (simplified sliding sync).
      */
@@ -15620,11 +16030,16 @@ public struct FfiConverterTypeXeniaError: FfiConverterRustBuffer {
             )
         case 18: return .RegistrationClosed
         case 19: return .UsernameTaken
-        case 20: return .WeakPassword
-        case 21: return .InviteInvalid
-        case 22: return .SlidingSyncUnsupported
-        case 23: return .InvalidRecoveryKey
-        case 24: return .Generic(
+        case 20: return .InvalidUsername
+        case 21: return .WeakPassword
+        case 22: return .InviteInvalid
+        case 23: return .UndecidedDevices(
+            identities: try FfiConverterSequenceTypeEncryptionIdentity.read(from: &buf)
+            )
+        case 24: return .EncryptionFailed
+        case 25: return .SlidingSyncUnsupported
+        case 26: return .InvalidRecoveryKey
+        case 27: return .Generic(
             message: try FfiConverterString.read(from: &buf)
             )
 
@@ -15718,24 +16133,37 @@ public struct FfiConverterTypeXeniaError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(19))
         
         
-        case .WeakPassword:
+        case .InvalidUsername:
             writeInt(&buf, Int32(20))
         
         
-        case .InviteInvalid:
+        case .WeakPassword:
             writeInt(&buf, Int32(21))
         
         
-        case .SlidingSyncUnsupported:
+        case .InviteInvalid:
             writeInt(&buf, Int32(22))
         
         
-        case .InvalidRecoveryKey:
+        case let .UndecidedDevices(identities):
             writeInt(&buf, Int32(23))
+            FfiConverterSequenceTypeEncryptionIdentity.write(identities, into: &buf)
+            
+        
+        case .EncryptionFailed:
+            writeInt(&buf, Int32(24))
+        
+        
+        case .SlidingSyncUnsupported:
+            writeInt(&buf, Int32(25))
+        
+        
+        case .InvalidRecoveryKey:
+            writeInt(&buf, Int32(26))
         
         
         case let .Generic(message):
-            writeInt(&buf, Int32(24))
+            writeInt(&buf, Int32(27))
             FfiConverterString.write(message, into: &buf)
             
         }
@@ -16280,6 +16708,30 @@ fileprivate struct FfiConverterOptionTypeMatrixLink: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeMatrixLink.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeOnboardingLink: FfiConverterRustBuffer {
+    typealias SwiftType = OnboardingLink?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeOnboardingLink.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeOnboardingLink.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -16907,6 +17359,31 @@ fileprivate struct FfiConverterSequenceTypePollAnswer: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypePushedMessage: FfiConverterRustBuffer {
+    typealias SwiftType = [PushedMessage]
+
+    public static func write(_ value: [PushedMessage], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePushedMessage.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PushedMessage] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PushedMessage]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePushedMessage.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeReaction: FfiConverterRustBuffer {
     typealias SwiftType = [Reaction]
 
@@ -17452,6 +17929,17 @@ public func networkCapabilities(network: Network) -> AccountCapabilities  {
 })
 }
 /**
+ * What a link scanned from a QR code (or pasted) is, or `None` when it's no XMPP link.
+ */
+public func parseOnboardingLink(text: String) -> OnboardingLink?  {
+    return try!  FfiConverterOptionTypeOnboardingLink.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_xenia_core_fn_func_parse_onboarding_link(
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+/**
  * How `room` notifies this device, for showing in its settings.
  */
 public func effectiveNotificationMode(room: ConversationSummary, roomsNotifyForAll: Bool) -> NotificationMode  {
@@ -17706,6 +18194,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_func_network_capabilities() != 18052) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_xenia_core_checksum_func_parse_onboarding_link() != 47020) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_xenia_core_checksum_func_effective_notification_mode() != 25710) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -17835,6 +18326,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_messenger_check_matrix_server() != 21508) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_xenia_core_checksum_method_messenger_contact_link() != 35269) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_xenia_core_checksum_method_messenger_default_server() != 16004) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -17847,6 +18341,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_xenia_core_checksum_method_messenger_pause() != 14304) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_xenia_core_checksum_method_messenger_redeem_contact_link() != 9033) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_xenia_core_checksum_method_messenger_remove_account() != 56880) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -17857,6 +18354,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_messenger_sign_in_again() != 8492) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_messenger_sign_up_with_link() != 45481) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_messenger_start() != 51074) {
@@ -18067,6 +18567,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_pushdecoder_describe() != 25924) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_xenia_core_checksum_method_pushdecoder_fetch_new_messages() != 8467) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_xenia_core_checksum_method_pushdecoder_flagged_unread_rooms() != 12330) {

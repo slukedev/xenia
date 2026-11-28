@@ -529,6 +529,11 @@ uint64_t uniffi_xenia_core_fn_method_messenger_add_account(uint64_t ptr, RustBuf
 uint64_t uniffi_xenia_core_fn_method_messenger_check_matrix_server(uint64_t ptr, RustBuffer address
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_CONTACT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_CONTACT_LINK
+uint64_t uniffi_xenia_core_fn_method_messenger_contact_link(uint64_t ptr, RustBuffer account_id
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_DEFAULT_SERVER
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_DEFAULT_SERVER
 RustBuffer uniffi_xenia_core_fn_method_messenger_default_server(uint64_t ptr, RustCallStatus *_Nonnull out_status
@@ -549,6 +554,11 @@ uint64_t uniffi_xenia_core_fn_method_messenger_network_changed(uint64_t ptr
 uint64_t uniffi_xenia_core_fn_method_messenger_pause(uint64_t ptr
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_REDEEM_CONTACT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_REDEEM_CONTACT_LINK
+uint64_t uniffi_xenia_core_fn_method_messenger_redeem_contact_link(uint64_t ptr, RustBuffer account_id, RustBuffer link
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_REMOVE_ACCOUNT
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_REMOVE_ACCOUNT
 uint64_t uniffi_xenia_core_fn_method_messenger_remove_account(uint64_t ptr, RustBuffer account_id
@@ -567,6 +577,11 @@ uint64_t uniffi_xenia_core_fn_method_messenger_resume(uint64_t ptr
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_SIGN_IN_AGAIN
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_SIGN_IN_AGAIN
 uint64_t uniffi_xenia_core_fn_method_messenger_sign_in_again(uint64_t ptr, RustBuffer account_id, RustBuffer credentials
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_SIGN_UP_WITH_LINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_SIGN_UP_WITH_LINK
+uint64_t uniffi_xenia_core_fn_method_messenger_sign_up_with_link(uint64_t ptr, RustBuffer link, RustBuffer username, RustBuffer password, RustBuffer appearance
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_START
@@ -959,6 +974,11 @@ RustBuffer uniffi_xenia_core_fn_method_pushdecoder_account(uint64_t ptr, RustCal
 uint64_t uniffi_xenia_core_fn_method_pushdecoder_describe(uint64_t ptr, RustBuffer room_id, RustBuffer event_id, int8_t rooms_notify_for_all
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_PUSHDECODER_FETCH_NEW_MESSAGES
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_PUSHDECODER_FETCH_NEW_MESSAGES
+uint64_t uniffi_xenia_core_fn_method_pushdecoder_fetch_new_messages(uint64_t ptr, int8_t rooms_notify_for_all
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_PUSHDECODER_FLAGGED_UNREAD_ROOMS
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_PUSHDECODER_FLAGGED_UNREAD_ROOMS
 uint32_t uniffi_xenia_core_fn_method_pushdecoder_flagged_unread_rooms(uint64_t ptr, RustBuffer except_room_id, RustCallStatus *_Nonnull out_status
@@ -1312,6 +1332,11 @@ RustBuffer uniffi_xenia_core_fn_func_parse_matrix_link(RustBuffer url, RustCallS
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_NETWORK_CAPABILITIES
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_NETWORK_CAPABILITIES
 RustBuffer uniffi_xenia_core_fn_func_network_capabilities(RustBuffer network, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_PARSE_ONBOARDING_LINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_PARSE_ONBOARDING_LINK
+RustBuffer uniffi_xenia_core_fn_func_parse_onboarding_link(RustBuffer text, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_EFFECTIVE_NOTIFICATION_MODE
@@ -1682,6 +1707,12 @@ uint16_t uniffi_xenia_core_checksum_func_network_capabilities(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_PARSE_ONBOARDING_LINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_PARSE_ONBOARDING_LINK
+uint16_t uniffi_xenia_core_checksum_func_parse_onboarding_link(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_EFFECTIVE_NOTIFICATION_MODE
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_EFFECTIVE_NOTIFICATION_MODE
 uint16_t uniffi_xenia_core_checksum_func_effective_notification_mode(void
@@ -1940,6 +1971,12 @@ uint16_t uniffi_xenia_core_checksum_method_messenger_check_matrix_server(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_CONTACT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_CONTACT_LINK
+uint16_t uniffi_xenia_core_checksum_method_messenger_contact_link(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_DEFAULT_SERVER
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_DEFAULT_SERVER
 uint16_t uniffi_xenia_core_checksum_method_messenger_default_server(void
@@ -1964,6 +2001,12 @@ uint16_t uniffi_xenia_core_checksum_method_messenger_pause(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_REDEEM_CONTACT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_REDEEM_CONTACT_LINK
+uint16_t uniffi_xenia_core_checksum_method_messenger_redeem_contact_link(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_REMOVE_ACCOUNT
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_REMOVE_ACCOUNT
 uint16_t uniffi_xenia_core_checksum_method_messenger_remove_account(void
@@ -1985,6 +2028,12 @@ uint16_t uniffi_xenia_core_checksum_method_messenger_resume(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_SIGN_IN_AGAIN
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_SIGN_IN_AGAIN
 uint16_t uniffi_xenia_core_checksum_method_messenger_sign_in_again(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_SIGN_UP_WITH_LINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_SIGN_UP_WITH_LINK
+uint16_t uniffi_xenia_core_checksum_method_messenger_sign_up_with_link(void
     
 );
 #endif
@@ -2405,6 +2454,12 @@ uint16_t uniffi_xenia_core_checksum_method_pushdecoder_account(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_PUSHDECODER_DESCRIBE
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_PUSHDECODER_DESCRIBE
 uint16_t uniffi_xenia_core_checksum_method_pushdecoder_describe(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_PUSHDECODER_FETCH_NEW_MESSAGES
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_PUSHDECODER_FETCH_NEW_MESSAGES
+uint16_t uniffi_xenia_core_checksum_method_pushdecoder_fetch_new_messages(void
     
 );
 #endif
