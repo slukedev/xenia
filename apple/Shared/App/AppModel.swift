@@ -348,6 +348,9 @@ final class AppModel {
         }
         #endif
         await messenger.start()
+        outboxObserver = OutboxObserver { [messenger] in
+            Task { await messenger.sendHandedOff() }
+        }
         if AppEnvironment.launchFlag("XeniaResetSession") || isNewDevice {
             // Development: this device forgets its accounts, as a new one would start.
             for account in messenger.accounts() { try? await messenger.removeAccount(accountId: account.id) }
@@ -373,6 +376,8 @@ final class AppModel {
 
     /// The saved accounts have been opened: no accounts now means the welcome screen.
     @ObservationIgnored private var hasStarted = false
+    /// What the share sheet and notification replies leave for the app goes out as they say so.
+    @ObservationIgnored private var outboxObserver: OutboxObserver?
 
     @ObservationIgnored private var isPaused = false
     @ObservationIgnored private var lifecycle: Task<Void, Never>?

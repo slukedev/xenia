@@ -112,7 +112,7 @@ final class ShareModel {
     private func open() async {
         do {
             guard let session = try await openShareSession(
-                config: AppEnvironment.clientConfig(forExtension: true),
+                config: AppEnvironment.clientConfig(forExtension: true, srvResolver: SrvLookup()),
                 secrets: AppEnvironment.secretStore()
             ) else {
                 phase = .signedOut
@@ -175,7 +175,10 @@ final class ShareModel {
             do {
                 let outcome = try await share.send()
                 progress = 1
-                if outcome == .sent { Self.donate(target) }
+                switch outcome {
+                case .sent: Self.donate(target)
+                case .handedOff: OutboxSignal.post()
+                }
                 finish(sent: true)
             } catch {
                 if Task.isCancelled { return }
@@ -199,6 +202,7 @@ final class ShareModel {
         Task {
             do {
                 try await share.handOff()
+                OutboxSignal.post()
                 finish(sent: true)
             } catch {
                 failure = Copy.error(error)

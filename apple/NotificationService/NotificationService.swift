@@ -330,7 +330,8 @@ private actor Decoders {
         decoders[account] = nil
         let task = Task {
             try await openPushDecoder(
-                config: AppEnvironment.clientConfig(forExtension: true), secrets: secrets, extension: .service, accountId: account
+                config: AppEnvironment.clientConfig(forExtension: true, srvResolver: SrvLookup()), secrets: secrets,
+                extension: .service, accountId: account
             )
         }
         opening[account] = (session, task)

@@ -82,6 +82,7 @@ final class ConversationPreviewModel {
         lines.append(Line(id: id, senderID: "", senderName: "", isYou: true, text: text, status: .sending))
         do {
             try await decoder.sendReply(roomId: conversation.id, text: text)
+            OutboxSignal.post()
             setStatus(.delivered, for: id)
             return true
         } catch {
@@ -120,7 +121,7 @@ final class ConversationPreviewModel {
         openedWith[account] = nil
         let task = Task {
             (try? await openPushDecoder(
-                config: AppEnvironment.clientConfig(forExtension: true),
+                config: AppEnvironment.clientConfig(forExtension: true, srvResolver: SrvLookup()),
                 secrets: secrets,
                 extension: .content,
                 accountId: account
