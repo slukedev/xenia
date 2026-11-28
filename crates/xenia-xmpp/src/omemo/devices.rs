@@ -338,16 +338,14 @@ pub(crate) struct PepBundles {
     pub inner: Arc<Inner>,
 }
 
-impl PepBundles {
-    async fn fetch(&self, jid: &BareJid, node: &str, item: &str) -> std::result::Result<Vec<Element>, FetchError> {
-        let own = jid == self.inner.me();
-        match pep::items(&self.inner, (!own).then_some(jid), node, Some(item), Some(1)).await {
-            Ok(items) => Ok(items.into_iter().map(|(_, payload)| payload).collect()),
-            Err(XmppError::NotFound) => Ok(Vec::new()),
-            // The error's text says what failed, never what was fetched.
-            Err(error) => Err(Box::new(error)),
-        }
-    }
+/// The OMEMO 2 bundle of a device among fetched items: only the item named after the device
+/// counts, whatever else a server answers with.
+fn bundle_item(items: Vec<(Option<String>, Element)>, device_id: u32) -> Option<v2::Bundle> {
+    let id = device_id.to_string();
+    items
+        .into_iter()
+        .filter(|(item, _)| item.as_deref() == Some(id.as_str()))
+        .find_map(|(_, payload)| v2::Bundle::try_from(payload).ok())
 }
 
 #[async_trait]
@@ -367,8 +365,14 @@ impl BundleFetcher for PepBundles {
         jid: &BareJid,
         device_id: u32,
     ) -> std::result::Result<Option<v2::Bundle>, FetchError> {
-        let items = self.fetch(jid, v2::BUNDLES_NODE, &device_id.to_string()).await?;
-        Ok(items.into_iter().find_map(|payload| v2::Bundle::try_from(payload).ok()))
+        let own = jid == self.inner.me();
+        let item = device_id.to_string();
+        match pep::items(&self.inner, (!own).then_some(jid), v2::BUNDLES_NODE, Some(&item), Some(1)).await {
+            Ok(items) => Ok(bundle_item(items, device_id)),
+            Err(XmppError::NotFound) => Ok(None),
+            // The error's text says what failed, never what was fetched.
+            Err(error) => Err(Box::new(error)),
+        }
     }
 }
 
@@ -425,6 +429,15 @@ mod tests {
         )];
         assert_eq!(parse_device_list(items.clone(), Version::V2).map(|l| l.ids), Some(vec![12345, 4223]));
         assert_eq!(parse_device_list(items, Version::V03), None);
+    }
+
+    #[test]
+    fn an_omemo_2_bundle_is_only_taken_from_the_item_of_its_device() {
+        let bundle = v2::Bundle { spk_id: 1, spk: [1; 32], spks: [2; 64], ik: [3; 32], prekeys: vec![(1, [4; 32])] };
+        let item = |id: &str| (Some(id.to_owned()), Element::from(bundle.clone()));
+        assert_eq!(bundle_item(vec![item("12")], 12), Some(bundle.clone()));
+        assert_eq!(bundle_item(vec![item("13"), (None, Element::from(bundle.clone()))], 12), None);
+        assert_eq!(bundle_item(vec![item("13"), item("12")], 12), Some(bundle));
     }
 
     fn v03_list(ids: impl Iterator<Item = u32>) -> Vec<(Option<String>, Element)> {
