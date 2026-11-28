@@ -128,7 +128,7 @@ struct ConversationInfoView: View {
             Section {
                 if case .encrypted(let method) = encryption {
                     LabeledContent {
-                        Text(AccountsCopy.protocolName(method))
+                        Text(EncryptionCopy.protocolName(method))
                     } label: {
                         Label(AccountsCopy.encrypted, systemImage: "lock.fill")
                     }

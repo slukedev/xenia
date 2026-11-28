@@ -13277,9 +13277,13 @@ public enum EncryptionProtocol: Equatable, Hashable {
      */
     case megolm
     /**
-     * XMPP's OMEMO.
+     * XMPP's OMEMO 0.3 (`eu.siacs.conversations.axolotl`).
      */
     case omemo
+    /**
+     * XMPP's OMEMO 2 (`urn:xmpp:omemo:2`), used when every device in the conversation has it.
+     */
+    case omemo2
 
 
 
@@ -13305,6 +13309,8 @@ public struct FfiConverterTypeEncryptionProtocol: FfiConverterRustBuffer {
         
         case 2: return .omemo
         
+        case 3: return .omemo2
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -13319,6 +13325,10 @@ public struct FfiConverterTypeEncryptionProtocol: FfiConverterRustBuffer {
         
         case .omemo:
             writeInt(&buf, Int32(2))
+        
+        
+        case .omemo2:
+            writeInt(&buf, Int32(3))
         
         }
     }

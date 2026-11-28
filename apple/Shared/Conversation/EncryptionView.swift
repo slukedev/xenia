@@ -119,7 +119,12 @@ struct EncryptionSummary: View {
     }
 
     private var heroProtocol: String? {
-        if case .encrypted(let method) = state, isEncrypted { return AccountsCopy.protocolName(method) }
+        if case .encrypted(let method) = state, isEncrypted { return EncryptionCopy.protocolName(method) }
+        return nil
+    }
+
+    private var heroNote: String? {
+        if case .encrypted(protocol: .omemo) = state, isEncrypted { return EncryptionCopy.olderProtocolNote }
         return nil
     }
 
@@ -198,6 +203,8 @@ struct EncryptionSummary: View {
                         }
                     }
                     .accessibilityElement(children: .combine)
+                } footer: {
+                    if let heroNote { Text(heroNote) }
                 }
                 if showsDevices || model.hasSeveralAccounts {
                     Section {
@@ -240,6 +247,9 @@ struct EncryptionSummary: View {
                     Text(heroTitle).font(.headline)
                     if let heroProtocol {
                         Text(heroProtocol).foregroundStyle(.secondary)
+                    }
+                    if let heroNote {
+                        Text(heroNote).font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
