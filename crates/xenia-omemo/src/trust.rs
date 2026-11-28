@@ -65,6 +65,11 @@ impl Fingerprint {
         Self(bytes)
     }
 
+    /// A fingerprint from its 32 key bytes, as a scanned code or another device carries it.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// The raw 32 key bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0

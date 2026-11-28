@@ -26,9 +26,11 @@ mod muc;
 pub mod omemo;
 pub mod payloads;
 mod pep;
-mod push;
+pub mod push;
 mod register;
 mod store;
+#[cfg(feature = "testkit")]
+pub mod testkit;
 mod tls;
 mod transport;
 mod upload;
@@ -44,6 +46,7 @@ pub use error::{Result, XmppError};
 pub use jid::{BareJid, FullJid, Jid};
 pub use models::*;
 pub use muc::RoomOptions;
+pub use push::{ApnsRegistration, PushNode};
 pub use uri::{UriError, XmppUri, parse_uri};
 
 #[cfg(test)]

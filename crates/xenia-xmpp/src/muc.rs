@@ -426,6 +426,25 @@ pub(crate) async fn self_ping_all(inner: &Arc<Inner>) {
 }
 
 impl XmppAccount {
+    /// The server's group chat service (XEP-0045), for creating rooms: the first component that
+    /// offers `http://jabber.org/protocol/muc`. `None` when the server has none.
+    pub async fn find_room_service(&self) -> Result<Option<BareJid>> {
+        let domain = Jid::from(BareJid::from_parts(None, self.jid().domain()));
+        let items = crate::disco::items(&self.inner, domain, None).await?;
+        for item in items.items.iter().take(32) {
+            if item.jid.node().is_some() || item.jid.resource().is_some() || item.node.is_some() {
+                continue;
+            }
+            let Ok(info) = crate::disco::info(&self.inner, item.jid.clone(), None).await else { continue };
+            if info.features.iter().any(|f| f == xmpp_parsers::ns::MUC)
+                && info.identities.iter().any(|i| i.category == "conference")
+            {
+                return Ok(Some(item.jid.to_bare()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Joins a room with `nick`, then catches up on its archive.
     pub async fn join_room(&self, room: &BareJid, nick: &str, password: Option<&str>) -> Result<()> {
         join(&self.inner, room, nick, password, None).await.map(|_| ())
