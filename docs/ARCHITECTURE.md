@@ -178,21 +178,56 @@ network, and is the only door the app needs.
 - **Trust is shared only for the same key.** A device's OMEMO 2 identity (Ed25519) must
   convert to the Curve25519 key it used for OMEMO 0.3 to share its trust entry; any other key
   under the same device id counts as a changed identity and the device is left out.
-- **Choosing a version** (xenia-xmpp's `omemo/messages.rs`). OMEMO 2 when every device the
-  message is for, the recipients' and my other ones, is in an OMEMO 2 device list. Otherwise
-  every device in an OMEMO 0.3 list gets 0.3 and devices only in an OMEMO 2 list get OMEMO 2,
-  both elements in the same `<message>`. XEP-0384 gives no rule for mixed device sets; this one
-  never leaves a device without a key it can read. `EncryptionState::On { version }` reports the
-  conversation's version from the cached lists; the app shows "OMEMO 2" or "OMEMO 0.3".
+- **Choosing a version, per device** (xenia-xmpp's `omemo/messages.rs`). Every device in an
+  OMEMO 2 device list gets OMEMO 2; devices only in an OMEMO 0.3 list get 0.3, both elements
+  in the same `<message>`. One device without OMEMO 2, a group member's or one a server slipped
+  into a list, no longer brings everyone else down to 0.3. The engine also remembers which
+  devices speak OMEMO 2 (named in an OMEMO 2 list once, or heard sending it): such a device
+  never gets 0.3 again, even after leaving the list, since only a server would notice, and once
+  heard its 0.3 messages are refused as a downgrade. Archived 0.3 messages from before a device
+  spoke OMEMO 2 still read. Nothing brings a device back to 0.3: a client that really drops
+  OMEMO 2 shows up under a new device id. `EncryptionState::On { version }` says OMEMO 2 when
+  every device gets it and OMEMO 0.3 when any falls back to it (from the cached lists, without
+  devices that would get nothing); the app shows "OMEMO 2" or "OMEMO 0.3".
 - **OMEMO 2's payload** is an SCE envelope (XEP-0420) with the body, random padding and `to`
   and `from` affixes, checked on receipt against the sender's account and the account or room
-  the message was addressed to. Other payloads (replies, fallbacks) stay outside, as with 0.3.
+  the message was addressed to.
+- **What the envelope protects.** Corrections, replies and their fallbacks, retractions and
+  reactions go inside the envelope, so nobody relaying a message can add or change what it
+  corrects, answers, quotes or removes. They also go beside the encryption, as with 0.3, only
+  when some device reads the stanza through OMEMO 0.3 (which carries nothing but a body) or the
+  conversation isn't encrypted. Retractions and reactions are encrypted for OMEMO 2 devices
+  only; 0.3 devices read the copies beside it, as before. For a message decrypted through OMEMO 2
+  these elements count only from its envelope, and a message that doesn't decrypt applies none.
+  A correction in the clear never replaces an encrypted message's text. This is what XEP-0420
+  intends; an OMEMO 2 peer that put these elements only outside its envelope would lose its
+  corrections and replies here rather than let anyone forge them. A stanza encrypted only for
+  other devices still applies its retraction or reactions from beside the encryption, the way
+  0.3 devices get them.
 - **Sessions.** Both versions answer a new session, and the first message on a receiving
   chain with counter 53 or more, with an empty message. A broken OMEMO 0.3 session, or an
-  OMEMO 2 message with no session at all, is rebuilt and the sender told. OMEMO 2 forbids
-  rebuilding on other decryption errors (XEP-0384 §8), so `reset_omemo_session` does that when
-  the person asks. A late copy of an OMEMO 2 message on a chain the session moved past reads
-  as a duplicate, so archive replays keep what was stored.
+  OMEMO 2 message with no session at all, is rebuilt and the sender told, only for devices the
+  sender's account lists. OMEMO 2 forbids rebuilding on other decryption errors (XEP-0384 §8),
+  so `reset_omemo_session` does that when the person asks. A late copy of an OMEMO 2 message on
+  a chain the session moved past reads as a duplicate, so archive replays keep what was stored.
+  A one-time prekey's private key is wiped the moment a key exchange uses it; only who used it,
+  with which ephemeral key, stays (for 30 days at most) to tell a replay from a new exchange. A
+  stored session that no longer deserializes is dropped, and a fresh one replaces it.
+- **Rooms.** A room message's account is the room's word for it (occupant presence or ids). A
+  first key exchange from a device we know nothing of counts only if that account's own device
+  list names the device: the cached list, else read again, at most every 30 seconds per account.
+- **Limits.** Anyone can send anything, so everything is bounded. The XML a server sends is
+  filtered before parsing: elements nested deeper than 64 levels are cut out with their contents
+  (rxml and minidom have no depth limit, and minidom trees clone and drop recursively). An SCE
+  envelope is at most 256 KiB, 16 levels deep and 1024 elements, checked while it is parsed;
+  only the elements above are taken from it, moved rather than cloned. Device lists are read up
+  to 1024 entries (in linear time) and 64 are kept per account: ours and known ones first, then
+  in published order. Our own list is republished only from a list read whole. An OMEMO 2
+  bundle is only taken from the item named after its device. One account may start 16 sessions
+  with us and have 8 rebuilt per hour, and keeps at most 64 devices: a new one replaces the
+  oldest undecided or blindly trusted device (those without sessions first) and is refused when
+  every one carries a decision. Bundle republishes are gathered for a second, and the engine's
+  memory of recent rebuilds, heartbeats and rate windows is a bounded LRU cache.
 
 Why OMEMO 2 isn't libsignal: libsignal's session code hardcodes Signal's KDF labels
 ("WhisperText", "WhisperRatchet", "WhisperMessageKeys"), its 8-byte MAC over a different
