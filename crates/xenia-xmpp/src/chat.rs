@@ -145,19 +145,15 @@ struct Context {
     peer: Jid,
 }
 
-fn is_own_archive(origin: &Origin) -> bool {
-    matches!(origin, Origin::Archive { archive: None, .. })
-}
-
 async fn resolve(inner: &Inner, message: &Message, origin: &Origin) -> Option<Context> {
     let me = inner.me().clone();
     if message.type_ == MessageType::Groupchat {
         let from = message.from.as_ref()?;
         let room = from.to_bare();
-        if let Origin::Archive { archive, .. } = origin {
-            if archive.as_ref() != Some(&room) {
-                return None;
-            }
+        if let Origin::Archive { archive, .. } = origin
+            && archive.as_ref() != Some(&room)
+        {
+            return None;
         }
         let (known, nick, my_occupant_id) = {
             let rt = inner.rt();
@@ -292,12 +288,13 @@ fn percent_decode(text: &str) -> String {
     let mut i = 0;
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push(high << 4 | low);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(high << 4 | low);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -341,10 +338,10 @@ pub(crate) async fn process(
     effects: &mut Effects,
 ) {
     if message.type_ == MessageType::Error {
-        if origin == Origin::Live {
-            if let Some(id) = &message.id {
-                mark_failed(inner, &id.0).await;
-            }
+        if origin == Origin::Live
+            && let Some(id) = &message.id
+        {
+            mark_failed(inner, &id.0).await;
         }
         return;
     }
@@ -437,65 +434,61 @@ pub(crate) async fn process(
         return;
     }
 
-    if kind == ConversationKind::Chat && !cx.author.outgoing {
-        if let Some(receipt) = payload::<ReceiptReceived>(&message.payloads, "received", ns::RECEIPTS) {
-            if let Some(id) = clean_id(&receipt.id) {
-                let key = conversation.clone();
-                let changed = inner
-                    .store
-                    .call(move |c| match store::conversation_id(c, &key)? {
-                        Some(conv) => store::mark_delivered(c, conv, &id),
-                        None => Ok(None),
-                    })
-                    .await;
-                if let Ok(Some(id)) = changed {
-                    effects.update(&conversation, id);
+    if kind == ConversationKind::Chat
+        && !cx.author.outgoing
+        && let Some(receipt) = payload::<ReceiptReceived>(&message.payloads, "received", ns::RECEIPTS)
+        && let Some(id) = clean_id(&receipt.id)
+    {
+        let key = conversation.clone();
+        let changed = inner
+            .store
+            .call(move |c| match store::conversation_id(c, &key)? {
+                Some(conv) => store::mark_delivered(c, conv, &id),
+                None => Ok(None),
+            })
+            .await;
+        if let Ok(Some(id)) = changed {
+            effects.update(&conversation, id);
+        }
+    }
+
+    if let Some(displayed) = payload::<Displayed>(&message.payloads, "displayed", ns::DISPLAYED_MARKERS)
+        && let Some(id) = clean_id(&displayed.id.0)
+    {
+        let key = conversation.clone();
+        let mine = cx.author.outgoing;
+        let changed = inner
+            .store
+            .call(move |c| {
+                let Some(conv) = store::conversation_id(c, &key)? else { return Ok((false, Vec::new())) };
+                if mine {
+                    Ok((store::mark_read_up_to_ref(c, conv, kind, &id)?, Vec::new()))
+                } else if kind == ConversationKind::Chat {
+                    Ok((false, store::mark_displayed_up_to(c, conv, kind, &id)?))
+                } else {
+                    // In rooms a marker is one person's; showing "read" needs everyone's.
+                    Ok((false, Vec::new()))
                 }
+            })
+            .await;
+        if let Ok((read_changed, displayed)) = changed {
+            effects.conversations |= read_changed;
+            for id in displayed {
+                effects.update(&conversation, id);
             }
         }
     }
 
-    if let Some(displayed) = payload::<Displayed>(&message.payloads, "displayed", ns::DISPLAYED_MARKERS) {
-        if let Some(id) = clean_id(&displayed.id.0) {
-            let key = conversation.clone();
-            let mine = cx.author.outgoing;
-            let changed = inner
-                .store
-                .call(move |c| {
-                    let Some(conv) = store::conversation_id(c, &key)? else { return Ok((false, Vec::new())) };
-                    if mine {
-                        Ok((store::mark_read_up_to_ref(c, conv, kind, &id)?, Vec::new()))
-                    } else if kind == ConversationKind::Chat {
-                        Ok((false, store::mark_displayed_up_to(c, conv, kind, &id)?))
-                    } else {
-                        // In rooms a marker is one person's; showing "read" needs everyone's.
-                        Ok((false, Vec::new()))
-                    }
-                })
-                .await;
-            if let Ok((read_changed, displayed)) = changed {
-                effects.conversations |= read_changed;
-                for id in displayed {
-                    effects.update(&conversation, id);
-                }
-            }
-        }
-    }
-
-    if origin == Origin::Live && !cx.author.outgoing {
-        if let Some(state) = message
+    if origin == Origin::Live
+        && !cx.author.outgoing
+        && let Some(state) = message
             .payloads
             .iter()
             .find(|p| p.has_ns(ns::CHATSTATES))
             .and_then(|p| WireChatState::try_from(p.clone()).ok())
-        {
-            let from = cx.author.nick.clone().or_else(|| cx.author.jid.clone()).unwrap_or_default();
-            inner.emit(XmppEvent::Typing {
-                conversation: cx.conversation.clone(),
-                from,
-                state: wire_chat_state(&state),
-            });
-        }
+    {
+        let from = cx.author.nick.clone().or_else(|| cx.author.jid.clone()).unwrap_or_default();
+        inner.emit(XmppEvent::Typing { conversation: cx.conversation.clone(), from, state: wire_chat_state(&state) });
     }
 
     if kind == ConversationKind::Group && body.is_none() && !message.subjects.is_empty() {
@@ -577,7 +570,6 @@ pub(crate) async fn process(
         Ok(Stored::Duplicate(_)) => {}
         Err(error) => tracing::warn!(%error, "couldn't store a message"),
     }
-    let _ = is_own_archive(&origin);
 }
 
 /// Who a reaction is from, as stored: the address in one-to-one chats, the occupant id (or

@@ -183,3 +183,22 @@ async fn direct_tls_connects() {
     account.connect().await.expect("connects over direct TLS");
     account.ping().await.expect("pings");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pausing_and_resuming_keeps_the_session() {
+    let server = quark_or_skip!();
+    let (mut alice, bob) = pair(&server).await;
+
+    alice.account.pause();
+    assert_eq!(alice.account.connection_state(), xenia_xmpp::ConnectionState::Paused);
+    bob.account.send_message(&alice.jid(), "while paused", SendOptions::default()).await.expect("sends");
+    alice.account.resume();
+    alice.wait_connected().await;
+    alice.wait_for_body(&bob.jid(), "while paused").await;
+
+    // A network change on a working connection keeps it.
+    alice.account.network_changed();
+    alice.account.ping().await.expect("still online");
+    bob.account.send_message(&alice.jid(), "after the switch", SendOptions::default()).await.expect("sends");
+    alice.wait_for_body(&bob.jid(), "after the switch").await;
+}

@@ -65,11 +65,11 @@ fn status_error(status: StatusCode) -> XmppError {
 }
 
 fn slot_error(failure: IqFailure) -> XmppError {
-    if let IqFailure::Stanza(error) = &failure {
-        if let Some(too_large) = error.other.as_ref().filter(|o| o.is("file-too-large", ns::HTTP_UPLOAD)) {
-            let max = too_large.get_child("max-file-size", ns::HTTP_UPLOAD).and_then(|m| m.text().trim().parse().ok());
-            return XmppError::TooLarge { max_bytes: max };
-        }
+    if let IqFailure::Stanza(error) = &failure
+        && let Some(too_large) = error.other.as_ref().filter(|o| o.is("file-too-large", ns::HTTP_UPLOAD))
+    {
+        let max = too_large.get_child("max-file-size", ns::HTTP_UPLOAD).and_then(|m| m.text().trim().parse().ok());
+        return XmppError::TooLarge { max_bytes: max };
     }
     failure.into_error()
 }

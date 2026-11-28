@@ -154,11 +154,6 @@ impl Link {
         self.0.state.subscribe()
     }
 
-    /// The full address the server bound us to, while connected.
-    pub fn bound_jid(&self) -> Option<FullJid> {
-        lock(&self.0.bound).clone()
-    }
-
     fn set_state(&self, state: ConnectionState) {
         self.0.state.send_if_modified(|current| {
             let changed = *current != state;
@@ -224,7 +219,8 @@ impl Link {
         token.cancel();
     }
 
-    fn poke(&self) {
+    /// Cuts a backoff or a wait after a fatal failure short (a new password was saved).
+    pub fn poke(&self) {
         self.0.control.send_modify(|c| c.poke = c.poke.wrapping_add(1));
     }
 
@@ -436,12 +432,17 @@ impl Link {
     }
 }
 
+/// Waits out `delay` (or forever), unless the poke counter moves past `start`, which the caller
+/// read before its attempt so a poke during the attempt isn't missed.
 async fn wait_for_poke(
     control: &mut watch::Receiver<Control>,
     slot: &mut oneshot::Sender<tokio_xmpp::stanzastream::Connection>,
     delay: Option<Duration>,
+    start: u64,
 ) -> bool {
-    let start = control.borrow_and_update().poke;
+    if control.borrow_and_update().poke != start {
+        return true;
+    }
     let sleep = async {
         match delay {
             Some(delay) => tokio::time::sleep(delay).await,
@@ -478,10 +479,14 @@ async fn reconnect(shared: Weak<Shared>, mut slot: oneshot::Sender<tokio_xmpp::s
         while control.borrow_and_update().paused {
             link.set_state(ConnectionState::Paused);
             tokio::select! {
-                changed = control.changed() => if changed.is_err() { return },
+                changed = control.changed() => if changed.is_err() {
+                    slot.closed().await;
+                    return;
+                },
                 () = slot.closed() => return,
             }
         }
+        let poke_before = control.borrow().poke;
         link.set_state(ConnectionState::Connecting);
         let kill = lock(&link.0.kill).clone();
         let nonzas = NonzaQueue::default();
@@ -526,22 +531,24 @@ async fn reconnect(shared: Weak<Shared>, mut slot: oneshot::Sender<tokio_xmpp::s
             }
             Err(error) => {
                 tracing::info!(%error, attempt, "connection attempt failed");
-                link.report_first(Err(error.clone()));
-                if error.is_fatal_for_connection() {
-                    link.set_state(ConnectionState::Failed(error));
+                // The state first: whoever waits for this attempt reads it next.
+                let delay = if error.is_fatal_for_connection() {
+                    link.set_state(ConnectionState::Failed(error.clone()));
                     attempt = 0;
-                    drop(link);
-                    if !wait_for_poke(&mut control, &mut slot, None).await {
-                        return;
-                    }
+                    None
                 } else {
                     let delay = backoff(attempt, link.0.config.timeouts.max_backoff);
-                    link.set_state(ConnectionState::WaitingToRetry { retry_in: delay, error });
+                    link.set_state(ConnectionState::WaitingToRetry { retry_in: delay, error: error.clone() });
                     attempt = attempt.saturating_add(1);
-                    drop(link);
-                    if !wait_for_poke(&mut control, &mut slot, Some(delay)).await {
-                        return;
-                    }
+                    Some(delay)
+                };
+                link.report_first(Err(error));
+                drop(link);
+                if !wait_for_poke(&mut control, &mut slot, delay, poke_before).await {
+                    // The account is gone. Dropping the slot while the stream still waits on it
+                    // would make tokio-xmpp's worker panic, so wait for the stream to go first.
+                    slot.closed().await;
+                    return;
                 }
             }
         }

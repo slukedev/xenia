@@ -51,12 +51,6 @@ impl Store {
         Ok(Self { jobs })
     }
 
-    /// An in-memory database, for tests.
-    #[cfg(test)]
-    pub async fn in_memory() -> Self {
-        Self::open(Path::new(":memory:")).await.expect("in-memory database opens")
-    }
-
     /// Runs `f` on the database thread and waits for its result without blocking the runtime.
     pub async fn call<T, F>(&self, f: F) -> Result<T>
     where

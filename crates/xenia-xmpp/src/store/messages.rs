@@ -145,14 +145,17 @@ fn find_by_stanza_id(c: &Connection, conv: i64, stanza_id: &str) -> rusqlite::Re
     .optional()
 }
 
+/// One of our messages, as `insert_message` needs it: row id, stanza-id and send state.
+struct OwnRow(i64, Option<String>, Option<i64>);
+
 /// Our own message with this id (origin-id or id attribute).
-fn find_own(c: &Connection, conv: i64, id: &str) -> rusqlite::Result<Option<(i64, Option<String>, Option<i64>)>> {
+fn find_own(c: &Connection, conv: i64, id: &str) -> rusqlite::Result<Option<OwnRow>> {
     c.query_row(
         "SELECT id, stanza_id, send_state FROM messages
          WHERE conversation_id = ?1 AND outgoing = 1 AND (origin_id = ?2 OR message_id = ?2)
          ORDER BY id DESC LIMIT 1",
         params![conv, id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok(OwnRow(r.get(0)?, r.get(1)?, r.get(2)?)),
     )
     .optional()
 }
@@ -173,15 +176,15 @@ fn find_theirs(c: &Connection, conv: i64, id: &str, m: &NewMessage) -> rusqlite:
 /// Stores a message unless we have it: by the archive's stanza-id first, then by the sender's
 /// own ids (a carbon, the room's echo of what we sent, the archive's copy of a live message).
 pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusqlite::Result<Stored> {
-    if let Some(stanza_id) = &m.stanza_id {
-        if let Some(id) = find_by_stanza_id(c, conv, stanza_id)? {
-            return Ok(Stored::Duplicate(MessageId(id)));
-        }
+    if let Some(stanza_id) = &m.stanza_id
+        && let Some(id) = find_by_stanza_id(c, conv, stanza_id)?
+    {
+        return Ok(Stored::Duplicate(MessageId(id)));
     }
     let sender_ids = [m.origin_id.as_deref(), m.message_id.as_deref()];
     for wire_id in sender_ids.into_iter().flatten() {
         if m.outgoing {
-            if let Some((id, known_stanza_id, state)) = find_own(c, conv, wire_id)? {
+            if let Some(OwnRow(id, known_stanza_id, state)) = find_own(c, conv, wire_id)? {
                 let state = state.map(SendState::from_db);
                 let learns_stanza_id = known_stanza_id.is_none() && m.stanza_id.is_some();
                 let now_acked = m.stanza_id.is_some() && matches!(state, Some(SendState::Pending | SendState::Sent));
@@ -397,12 +400,6 @@ pub(crate) fn set_reactions(
         insert.execute(params![row.id, sender, emoji, own])?;
     }
     Ok(Some(MessageId(row.id)))
-}
-
-/// Our own current reactions to a message, to send the whole set with a change.
-pub(crate) fn own_reactions(c: &Connection, message: MessageId) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = c.prepare_cached("SELECT emoji FROM reactions WHERE message_id = ?1 AND own = 1 ORDER BY emoji")?;
-    stmt.query_map([message.0], |r| r.get(0))?.collect()
 }
 
 /// A receipt (XEP-0184) for one of our messages.

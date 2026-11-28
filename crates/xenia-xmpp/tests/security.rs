@@ -13,6 +13,14 @@ async fn a_wrong_password_is_invalid_credentials() {
     account.set_password("not the password").expect("saves");
     assert_eq!(account.connect().await, Err(XmppError::InvalidCredentials));
     assert_eq!(account.connection_state(), ConnectionState::Failed(XmppError::InvalidCredentials));
+
+    // Saving the right password retries without anything else.
+    account.set_password(common::PASSWORD).expect("saves");
+    let mut state = account.watch_connection();
+    tokio::time::timeout(common::WAIT, state.wait_for(|s| *s == ConnectionState::Connected))
+        .await
+        .expect("connects in time")
+        .expect("state");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -103,7 +111,7 @@ async fn only_the_author_can_edit_or_retract() {
         server.create_user(user).await;
     }
     let mut alice = server.connect("alice").await;
-    let mut bob = server.connect("bob").await;
+    let bob = server.connect("bob").await;
     let sent = bob.account.send_message(&alice.jid(), "original", SendOptions::default()).await.expect("sends");
     let received = alice.wait_for_body(&bob.jid(), "original").await;
     let wire_id = sent.message_id.clone().expect("id");

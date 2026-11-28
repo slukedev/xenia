@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use jid::{BareJid, FullJid, Jid};
+use jid::{FullJid, Jid};
 use minidom::Element;
 use tokio_xmpp::Stanza;
 use xmpp_parsers::{
@@ -152,9 +152,4 @@ async fn handle_iq(inner: &Arc<Inner>, iq: Iq) {
         // Answers to requests nobody waits for any more (timed out, or our keepalive pings).
         Iq::Result { .. } | Iq::Error { .. } => {}
     }
-}
-
-/// The bare address a stanza came from, if it's a valid one with a local part or a domain.
-pub(crate) fn bare_of(jid: &Jid) -> BareJid {
-    jid.to_bare()
 }

@@ -22,8 +22,15 @@ async fn a_new_room_is_created_joined_and_keeps_history() {
     let options = RoomOptions { name: Some("Team".into()), members_only: false, ..RoomOptions::default() };
     assert!(alice.account.create_room(&team, "alice", options).await.expect("creates"), "status 201");
     bob.account.join_room(&team, "bob", None).await.expect("joins");
-    let occupants = alice.account.occupants(&team);
-    assert!(occupants.iter().any(|o| o.nick == "bob" && o.occupant_id.is_some()), "{occupants:?}");
+    let account = alice.account.clone();
+    let bob_is_in = alice
+        .wait_for("bob in the room", |e| {
+            matches!(e, XmppEvent::OccupantsChanged { room } if *room == team)
+                .then(|| account.occupants(&team))
+                .filter(|o| o.iter().any(|o| o.nick == "bob"))
+        })
+        .await;
+    assert!(bob_is_in.iter().all(|o| o.occupant_id.is_some()), "{bob_is_in:?}");
 
     alice.account.send_message(&team, "welcome", SendOptions::default()).await.expect("sends");
     let at_bob = bob.wait_for_body(&team, "welcome").await;

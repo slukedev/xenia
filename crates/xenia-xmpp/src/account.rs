@@ -33,8 +33,6 @@ pub(crate) struct RoomState {
     pub joined: bool,
     pub my_occupant_id: Option<String>,
     pub occupants: HashMap<String, Occupant>,
-    pub supports_mam: bool,
-    pub supports_stanza_id: bool,
     /// Waits for the outcome of a join: our own presence (with whether the room was just
     /// created) or the error.
     pub joining: Option<oneshot::Sender<Result<bool>>>,
@@ -145,6 +143,7 @@ impl XmppAccount {
         });
         tokio::spawn(run_handler(Arc::downgrade(&inner), inbound_rx));
         tokio::spawn(forward_connection_state(Arc::downgrade(&inner), inner.link.watch_state()));
+        tokio::spawn(check_rooms_periodically(Arc::downgrade(&inner)));
         Ok(Self { inner })
     }
 
@@ -167,7 +166,7 @@ impl XmppAccount {
         if !self.inner.config.secrets.save(&self.inner.config.password_key(), password) {
             return Err(XmppError::Storage { message: "the secret store refused the password".into() });
         }
-        self.inner.link.resume();
+        self.inner.link.poke();
         Ok(())
     }
 
@@ -307,6 +306,20 @@ async fn forward_connection_state(inner: Weak<Inner>, mut state: watch::Receiver
         }
         if state.changed().await.is_err() {
             return;
+        }
+    }
+}
+
+/// XEP-0410 recommends checking now and then that rooms still have us, since a room's
+/// restart doesn't tell its occupants.
+async fn check_rooms_periodically(inner: Weak<Inner>) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
+    interval.tick().await;
+    loop {
+        interval.tick().await;
+        let Some(inner) = inner.upgrade() else { return };
+        if inner.link.state().is_connected() {
+            crate::muc::self_ping_all(&inner).await;
         }
     }
 }

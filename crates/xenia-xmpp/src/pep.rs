@@ -389,10 +389,10 @@ impl XmppAccount {
 
     /// Someone's published nickname, asked fresh: XEP-0172, then their vCard4.
     pub async fn fetch_nickname(&self, jid: &BareJid) -> Result<Option<String>> {
-        if let Ok(found) = items(&self.inner, Some(jid), ns::NICK, None, Some(1)).await {
-            if let Some(nick) = found.into_iter().find_map(|(_, el)| Nick::try_from(el).ok()) {
-                return Ok(clean_line(&nick.0, MAX_NAME_CHARS));
-            }
+        if let Ok(found) = items(&self.inner, Some(jid), ns::NICK, None, Some(1)).await
+            && let Some(nick) = found.into_iter().find_map(|(_, el)| Nick::try_from(el).ok())
+        {
+            return Ok(clean_line(&nick.0, MAX_NAME_CHARS));
         }
         let card = items(&self.inner, Some(jid), NODE_VCARD4, None, Some(1)).await.unwrap_or_default();
         Ok(card

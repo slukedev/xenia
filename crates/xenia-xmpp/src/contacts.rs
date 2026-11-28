@@ -191,11 +191,11 @@ pub(crate) async fn handle_presence(inner: &Arc<Inner>, presence: Presence) {
                 }
             }
             inner.emit(XmppEvent::PresenceChanged { jid: bare.clone(), presence: presence_info(inner, &bare) });
-            if let Some(update) = payload::<VCardUpdate>(&presence.payloads, "x", ns::VCARD_UPDATE) {
-                if let Some(hash) = update.photo.and_then(|p| p.data) {
-                    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-                    crate::pep::avatar_hint(inner, &bare, &hex);
-                }
+            if let Some(update) = payload::<VCardUpdate>(&presence.payloads, "x", ns::VCARD_UPDATE)
+                && let Some(hash) = update.photo.and_then(|p| p.data)
+            {
+                let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                crate::pep::avatar_hint(inner, &bare, &hex);
             }
         }
         _ => {}

@@ -243,13 +243,12 @@ pub(crate) async fn join(
         return Ok(false);
     }
     let info = crate::disco::info(inner, Jid::from(room.clone()), None).await;
-    let (supports_mam, supports_stanza_id, room_name) = match &info {
+    let (supports_mam, room_name) = match &info {
         Ok(info) => (
             info.features.contains(ns::MAM),
-            info.features.contains(ns::SID),
             info.identities.first().and_then(|i| i.name.as_deref()).and_then(|n| clean_line(n, MAX_NAME_CHARS)),
         ),
-        Err(XmppError::NotFound) if create.is_some() => (true, true, None),
+        Err(XmppError::NotFound) if create.is_some() => (true, None),
         Err(error) => return Err(error.clone()),
     };
     let key = room.to_string();
@@ -268,8 +267,6 @@ pub(crate) async fn join(
         RoomState {
             nick: nick.clone(),
             password: password.map(str::to_owned),
-            supports_mam,
-            supports_stanza_id,
             joining: Some(tx),
             ..Default::default()
         },
@@ -360,15 +357,14 @@ pub(crate) async fn self_ping_all(inner: &Arc<Inner>) {
     for (room, nick) in rooms {
         let Ok(resource) = ResourcePart::new(&nick) else { continue };
         let to = Jid::from(room.with_resource(&resource));
-        match inner.link.iq_get(Some(to), Ping).await {
-            Err(XmppError::NotFound | XmppError::InvalidInput { .. } | XmppError::Forbidden { .. }) => {
-                tracing::info!(%room, "no longer in the room; joining again");
-                inner.rt().rooms.remove(&room);
-                if let Err(error) = join(inner, &room, &nick, None, None).await {
-                    inner.emit(XmppEvent::RoomLeft { room, error: Some(error) });
-                }
+        if let Err(XmppError::NotFound | XmppError::InvalidInput { .. } | XmppError::Forbidden { .. }) =
+            inner.link.iq_get(Some(to), Ping).await
+        {
+            tracing::info!(%room, "no longer in the room; joining again");
+            inner.rt().rooms.remove(&room);
+            if let Err(error) = join(inner, &room, &nick, None, None).await {
+                inner.emit(XmppEvent::RoomLeft { room, error: Some(error) });
             }
-            Ok(_) | Err(_) => {}
         }
     }
 }

@@ -143,6 +143,11 @@ impl TestServer {
     }
 
     pub async fn start_with(options: Options) -> Option<Self> {
+        // RUST_LOG=xenia_xmpp=debug shows the engine's side of a failing test.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_test_writer()
+            .try_init();
         let bin = quark_bin()?;
         let dir = tempfile::tempdir().expect("temp dir");
         let data = dir.path().join("data");
@@ -152,70 +157,43 @@ impl TestServer {
         let ca = TestCa::new(&names);
         std::fs::write(certs.join(format!("{DOMAIN}.crt")), &ca.leaf_pem).expect("cert");
         std::fs::write(certs.join(format!("{DOMAIN}.key")), &ca.leaf_key_pem).expect("key");
-        let (c2s, c2s_tls, http, https) = (free_port(), free_port(), free_port(), free_port());
         let sign_up = options.sign_up.unwrap_or("open");
-        let config = format!(
-            r#"[server]
-data_dir = {data:?}
-log = "quark=warn"
-
-[[host]]
-domain = "{DOMAIN}"
-admins = ["admin@{DOMAIN}"]
-[host.settings]
-sign_up = "{sign_up}"
-
-[listen]
-c2s = ["127.0.0.1:{c2s}"]
-c2s_tls = ["127.0.0.1:{c2s_tls}"]
-s2s = []
-s2s_tls = []
-http = ["127.0.0.1:{http}"]
-https = ["127.0.0.1:{https}"]
-
-[limits]
-auth_failures_per_minute = 1000
-registrations_per_hour = 1000
-
-[tls]
-cert_dir = {certs:?}
-
-[http]
-public_url = "https://{DOMAIN}:{https}"
-
-[turn]
-enabled = false
-"#
-        );
-        let config_path = dir.path().join("quark.toml");
-        std::fs::write(&config_path, config).expect("config");
-        let log = std::fs::File::create(dir.path().join("quark.log")).expect("log");
-        let child = tokio::process::Command::new(&bin)
-            .arg("--config")
-            .arg(&config_path)
-            .stdout(Stdio::from(log.try_clone().expect("log")))
-            .stderr(Stdio::from(log))
-            .kill_on_drop(true)
-            .spawn()
-            .expect("quark starts");
-        let server = Self { dir, config_path, bin, ca, c2s, c2s_tls, https, child: Some(child) };
-        server.wait_until_ready(&data.join("admin.sock")).await;
-        Some(server)
-    }
-
-    /// Ready means the admin socket exists and every listener accepts.
-    async fn wait_until_ready(&self, socket: &Path) {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let listening = [self.c2s, self.c2s_tls, self.https]
-                .iter()
-                .all(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok());
-            if socket.exists() && listening {
-                return;
+        // A port picked as free can be taken before Quark binds it (other tests' servers and
+        // clients run in parallel); Quark then exits, and we try again with other ports.
+        for _ in 0..8 {
+            let ports = (free_port(), free_port(), free_port(), free_port());
+            let config_path = write_config(dir.path(), &data, &certs, sign_up, ports);
+            let log = std::fs::File::create(dir.path().join("quark.log")).expect("log");
+            let mut child = tokio::process::Command::new(&bin)
+                .arg("--config")
+                .arg(&config_path)
+                .stdout(Stdio::from(log.try_clone().expect("log")))
+                .stderr(Stdio::from(log))
+                .kill_on_drop(true)
+                .spawn()
+                .expect("quark starts");
+            // Quark opens its admin socket only after every listener is bound.
+            let socket = data.join("admin.sock");
+            let deadline = tokio::time::Instant::now() + WAIT;
+            let started = loop {
+                if socket.exists() {
+                    break true;
+                }
+                if child.try_wait().expect("status").is_some() {
+                    break false;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "Quark didn't start");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            };
+            if started {
+                let (c2s, c2s_tls, _, https) = ports;
+                return Some(Self { dir, config_path, bin, ca, c2s, c2s_tls, https, child: Some(child) });
             }
-            assert!(tokio::time::Instant::now() < deadline, "Quark didn't start; log: {}", self.log());
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        panic!(
+            "Quark kept failing to start: {}",
+            std::fs::read_to_string(dir.path().join("quark.log")).unwrap_or_default()
+        );
     }
 
     pub fn log(&self) -> String {
@@ -402,4 +380,44 @@ pub async fn befriend(a: &mut Client, b: &mut Client) {
             let _ = tokio::time::timeout(Duration::from_secs(1), client.events.recv()).await;
         }
     }
+}
+
+fn write_config(dir: &Path, data: &Path, certs: &Path, sign_up: &str, ports: (u16, u16, u16, u16)) -> PathBuf {
+    let (c2s, c2s_tls, http, https) = ports;
+    let config = format!(
+        r#"[server]
+data_dir = {data:?}
+log = "quark=warn"
+
+[[host]]
+domain = "{DOMAIN}"
+admins = ["admin@{DOMAIN}"]
+[host.settings]
+sign_up = "{sign_up}"
+
+[listen]
+c2s = ["127.0.0.1:{c2s}"]
+c2s_tls = ["127.0.0.1:{c2s_tls}"]
+s2s = []
+s2s_tls = []
+http = ["127.0.0.1:{http}"]
+https = ["127.0.0.1:{https}"]
+
+[limits]
+auth_failures_per_minute = 1000
+registrations_per_hour = 1000
+
+[tls]
+cert_dir = {certs:?}
+
+[http]
+public_url = "https://{DOMAIN}:{https}"
+
+[turn]
+enabled = false
+"#
+    );
+    let path = dir.join("quark.toml");
+    std::fs::write(&path, config).expect("config");
+    path
 }
