@@ -13,7 +13,7 @@ use matrix_sdk::{
 };
 
 use crate::{
-    client::XeniaClient,
+    client::MatrixAccount,
     error::{Result, XeniaError},
     runtime::run,
 };
@@ -31,10 +31,15 @@ fn parse_source(handle: &str) -> Result<MediaSource> {
     serde_json::from_str(handle).map_err(|_| XeniaError::NotFound)
 }
 
-/// Where files saved for Quick Look, sharing and dragging out live. Decrypted copies, so they go
-/// when the session ends.
-pub(crate) fn saved_files_dir(cache_dir: &str) -> PathBuf {
+/// Where every account's saved files live, each account in a folder named by its ID.
+pub(crate) fn saved_files_root(cache_dir: &str) -> PathBuf {
     Path::new(cache_dir).join("files")
+}
+
+/// Where one account's files saved for Quick Look, sharing and dragging out live. Decrypted
+/// copies, so they go when the account's session ends, and only that account's.
+pub(crate) fn saved_files_dir(cache_dir: &str, account: &crate::ids::AccountId) -> PathBuf {
+    saved_files_root(cache_dir).join(account.as_str())
 }
 
 /// A file name that's safe on every file system: no separators, and short enough for one (most
@@ -113,24 +118,23 @@ pub(crate) async fn thumbnail_bytes(client: &Client, source: String, width_px: u
     Ok(client.media().get_media_content(&request, true).await?)
 }
 
-#[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// A square avatar thumbnail, `size_px` on a side (ask for 2x or 3x the point size).
-    pub async fn load_avatar(&self, mxc_url: String, size_px: u32) -> Result<Vec<u8>> {
+    pub(crate) async fn load_avatar(&self, mxc_url: String, size_px: u32) -> Result<Vec<u8>> {
         let core = self.core().await?;
         run(async move { avatar_bytes(&core.client, mxc_url, size_px).await }).await
     }
 
     /// A photo scaled to fit `width_px` by `height_px`. Encrypted photos can't be thumbnailed by
     /// the server, so they come at full size.
-    pub async fn load_thumbnail(&self, source: String, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+    pub(crate) async fn load_thumbnail(&self, source: String, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
         let core = self.core().await?;
         run(async move { thumbnail_bytes(&core.client, source, width_px, height_px).await }).await
     }
 
     /// What a link shows, read by the homeserver so the site never sees this device. `None`
     /// when the page has nothing to show.
-    pub async fn link_preview(&self, url: String) -> Result<Option<LinkPreview>> {
+    pub(crate) async fn link_preview(&self, url: String) -> Result<Option<LinkPreview>> {
         let core = self.core().await?;
         run(async move {
             use matrix_sdk::ruma::api::client::authenticated_media::get_media_preview::v1::Request;
@@ -143,7 +147,7 @@ impl XeniaClient {
     }
 
     /// The whole file behind a message, decrypted.
-    pub async fn load_media(&self, source: String) -> Result<Vec<u8>> {
+    pub(crate) async fn load_media(&self, source: String) -> Result<Vec<u8>> {
         let core = self.core().await?;
         run(async move {
             let request = MediaRequestParameters { source: parse_source(&source)?, format: MediaFormat::File };
@@ -154,11 +158,11 @@ impl XeniaClient {
 
     /// Saves the file behind a message under its own name in the cache, for Quick Look, sharing
     /// and dragging out. Returns its path.
-    pub async fn save_media(&self, source: String, filename: String) -> Result<String> {
+    pub(crate) async fn save_media(&self, source: String, filename: String) -> Result<String> {
         let core = self.core().await?;
-        let cache_dir = self.cache_dir();
+        let files = saved_files_dir(&self.cache_dir(), self.account_id_ref());
         run(async move {
-            let dir = saved_files_dir(&cache_dir).join(stable_hash(&source));
+            let dir = files.join(stable_hash(&source));
             let path = dir.join(safe_file_name(&filename));
             if !path.exists() {
                 let request = MediaRequestParameters { source: parse_source(&source)?, format: MediaFormat::File };

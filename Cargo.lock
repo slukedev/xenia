@@ -6301,6 +6301,7 @@ dependencies = [
 name = "xenia-core"
 version = "1.0.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "eyeball",
  "eyeball-im",

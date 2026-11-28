@@ -21,6 +21,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 name = "xenia_core"
 
 [dependencies]
+async-trait = "0.1.92"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 eyeball = "0.8.8"
 eyeball-im = "0.9.1"

@@ -8,7 +8,8 @@ use matrix_sdk::notification_settings::RoomNotificationMode;
 
 use crate::{
     content::Body,
-    models::{NotificationMode, RoomPreview, RoomSummary},
+    ids::{AccountId, ConversationRef},
+    models::{ConversationSummary, NotificationMode, RoomPreview},
 };
 
 impl From<RoomNotificationMode> for NotificationMode {
@@ -40,7 +41,7 @@ pub(crate) fn effective_mode(
 
 /// How `room` notifies this device, for showing in its settings.
 #[uniffi::export]
-pub fn effective_notification_mode(room: RoomSummary, rooms_notify_for_all: bool) -> NotificationMode {
+pub fn effective_notification_mode(room: ConversationSummary, rooms_notify_for_all: bool) -> NotificationMode {
     effective_mode(
         room.has_own_notification_mode.then_some(room.notification_mode),
         room.is_direct,
@@ -65,20 +66,22 @@ pub struct NotificationContext {
     /// The app is in front.
     pub is_active: bool,
     /// The conversation on screen, if any.
-    pub open_room_id: Option<String>,
+    pub open_conversation: Option<ConversationRef>,
     /// Groups notify for everything, or only mentions (direct chats always notify).
     pub rooms_notify_for_all: bool,
 }
 
 impl Default for NotificationContext {
     fn default() -> Self {
-        Self { is_active: true, open_room_id: None, rooms_notify_for_all: true }
+        Self { is_active: true, open_conversation: None, rooms_notify_for_all: true }
     }
 }
 
 /// A message the app should announce.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct IncomingMessage {
+    /// The account it arrived in: with `room_id`, the conversation to open.
+    pub account_id: AccountId,
     pub room_id: String,
     pub room_name: String,
     pub is_direct: bool,
@@ -110,8 +113,8 @@ pub(crate) fn mentions_keyword(text: Option<&str>, keywords: &[String]) -> bool 
 
 /// Whether `room`'s latest change deserves a notification, given what was known before.
 pub(crate) fn incoming_message(
-    room: &RoomSummary,
-    previous: Option<&RoomSummary>,
+    room: &ConversationSummary,
+    previous: Option<&ConversationSummary>,
     cx: &NotificationContext,
     keywords: &[String],
 ) -> Option<IncomingMessage> {
@@ -140,7 +143,9 @@ pub(crate) fn incoming_message(
     }
     // In the foreground, banner only from inside a different conversation, as Messages does: the
     // list already shows what's new.
-    if cx.is_active && (cx.open_room_id.is_none() || cx.open_room_id.as_deref() == Some(room.id.as_str())) {
+    let open_here =
+        cx.open_conversation.as_ref().is_none_or(|open| open.account_id == room.account_id && open.id == room.id);
+    if cx.is_active && open_here {
         return None;
     }
     let sender_name = match sender {
@@ -148,6 +153,7 @@ pub(crate) fn incoming_message(
         _ => None,
     };
     Some(IncomingMessage {
+        account_id: room.account_id.clone(),
         room_id: room.id.clone(),
         room_name: room.name.clone(),
         is_direct: room.is_direct,
@@ -171,7 +177,7 @@ mod tests {
     use super::*;
     use crate::{models::PreviewSender, rooms::rules::tests::room};
 
-    fn message(r: &mut RoomSummary, at: i64, from: &str, mentions_me: bool) {
+    fn message(r: &mut ConversationSummary, at: i64, from: &str, mentions_me: bool) {
         r.timestamp_ms = at;
         r.preview = RoomPreview::Message {
             sender: Some(PreviewSender::Other { first_name: from.into() }),
@@ -182,7 +188,7 @@ mod tests {
     }
 
     fn background() -> NotificationContext {
-        NotificationContext { is_active: false, open_room_id: None, rooms_notify_for_all: true }
+        NotificationContext { is_active: false, open_conversation: None, rooms_notify_for_all: true }
     }
 
     #[test]
@@ -281,11 +287,21 @@ mod tests {
         let before = room("!a", "Design", false);
         let mut after = before.clone();
         message(&mut after, 10, "Maya", false);
-        let list = NotificationContext { is_active: true, open_room_id: None, rooms_notify_for_all: true };
+        let list = NotificationContext { is_active: true, open_conversation: None, rooms_notify_for_all: true };
         assert!(incoming_message(&after, Some(&before), &list, &[]).is_none());
-        let same = NotificationContext { open_room_id: Some("!a".into()), ..list.clone() };
-        assert!(incoming_message(&after, Some(&before), &same, &[]).is_none());
-        let other = NotificationContext { open_room_id: Some("!z".into()), ..list };
-        assert!(incoming_message(&after, Some(&before), &other, &[]).is_some());
+        let open = |id: &str| NotificationContext {
+            open_conversation: Some(after.reference()).map(|r| ConversationRef { id: id.into(), ..r }),
+            ..list.clone()
+        };
+        assert!(incoming_message(&after, Some(&before), &open("!a"), &[]).is_none());
+        assert!(incoming_message(&after, Some(&before), &open("!z"), &[]).is_some());
+        // The same room ID open in another account is another conversation.
+        let elsewhere = ConversationRef {
+            account_id: AccountId::parse("00000000-0000-4000-8000-000000000002").expect("a UUID"),
+            id: "!a".into(),
+        };
+        let other_account = NotificationContext { open_conversation: Some(elsewhere), ..list };
+        let message = incoming_message(&after, Some(&before), &other_account, &[]).expect("announced");
+        assert_eq!(message.account_id, after.account_id);
     }
 }

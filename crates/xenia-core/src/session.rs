@@ -12,12 +12,18 @@ use matrix_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{error::Result, platform::ClientConfig};
+use crate::{error::Result, ids::AccountId, platform::ClientConfig};
 
-/// The key the session is saved under in the app's secret store.
-pub(crate) const SESSION_KEY: &str = "xenia.session.v1";
+/// The key the one session was saved under before Xenia had accounts. `accounts::migration`
+/// moves it to the account's own key.
+pub(crate) const LEGACY_SESSION_KEY: &str = "xenia.session.v1";
 
-/// Everything needed to come back signed in, kept in the secret store.
+/// The key an account's session is saved under in the app's secret store.
+pub(crate) fn session_key(account: &AccountId) -> String {
+    format!("{LEGACY_SESSION_KEY}.{account}")
+}
+
+/// Everything needed to come back signed in to a Matrix account, kept in the secret store.
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct StoredSession {
     pub session: MatrixSession,

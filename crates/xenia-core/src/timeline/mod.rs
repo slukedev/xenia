@@ -1,8 +1,12 @@
 //! A conversation (or one thread) as rows ready to draw, and everything you can do in it.
 
+mod controller;
 mod layout;
 mod receipts;
 mod rows;
+
+pub use self::controller::TimelineController;
+pub use self::receipts::{ReadReceipt, ReadReceipts};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -51,7 +55,7 @@ use self::{
     rows::{Context, People, raw_row},
 };
 use crate::{
-    client::{Core, XeniaClient},
+    client::{Core, MatrixAccount},
     content::{Body, Note},
     error::{Result, XeniaError},
     models::SendState,
@@ -350,6 +354,8 @@ pub struct TimelineUpdate {
     pub is_at_end: bool,
     /// For a jump to a message: the row to scroll to.
     pub focused_row_id: Option<String>,
+    /// Whether the conversation is end-to-end encrypted, for the header's lock.
+    pub encryption: crate::models::EncryptionState,
 }
 
 /// Something to send as a file.
@@ -439,8 +445,8 @@ struct Shared {
     last_marked: Mutex<Option<OwnedEventId>>,
 }
 
-#[derive(uniffi::Object)]
-pub struct TimelineController {
+/// The Matrix engine's open conversation, behind a `TimelineController`.
+pub(crate) struct MatrixTimeline {
     shared: Arc<Shared>,
     typing: AtomicBool,
     _tasks: Vec<TaskGuard>,
@@ -588,6 +594,7 @@ impl Shared {
                 history_starts_at_join: state.history_hidden && !state.is_at_start,
                 is_at_end: state.is_at_end,
                 focused_row_id,
+                encryption: crate::rooms::summary::encryption_state(self.room.encryption_state()),
             }
         };
         self.listener.on_update(update);
@@ -894,16 +901,16 @@ fn uint(value: Option<u64>) -> Option<UInt> {
     value.and_then(UInt::new)
 }
 
-#[uniffi::export]
-impl TimelineController {
+#[async_trait::async_trait]
+impl crate::network::TimelineEngine for MatrixTimeline {
     /// Loads older messages.
-    pub async fn load_older(&self) {
+    async fn load_older(&self) {
         let shared = Arc::clone(&self.shared);
         run(shared.paginate_backwards(30)).await
     }
 
     /// Loads newer messages (after jumping to a message in the past).
-    pub async fn load_newer(&self) {
+    async fn load_newer(&self) {
         let shared = Arc::clone(&self.shared);
         run(async move {
             if shared.state.locked().is_at_end || shared.paginating_forward.swap(true, Ordering::AcqRel) {
@@ -920,7 +927,7 @@ impl TimelineController {
     }
 
     /// Sends a message, as a reply when `reply_to` names a row.
-    pub async fn send(&self, message: ComposedMessage, reply_to: Option<String>) -> Result<()> {
+    async fn send(&self, message: ComposedMessage, reply_to: Option<String>) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let reply_to = reply_to.map(|row| shared.event_id(&row)).transpose()?;
         run(async move {
@@ -935,7 +942,7 @@ impl TimelineController {
     }
 
     /// Replaces the text of one of my messages.
-    pub async fn edit(&self, row_id: String, message: ComposedMessage) -> Result<()> {
+    async fn edit(&self, row_id: String, message: ComposedMessage) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let target = shared.target(&row_id)?;
         run(async move {
@@ -946,7 +953,7 @@ impl TimelineController {
     }
 
     /// Deletes a message (or cancels one that hasn't sent).
-    pub async fn delete(&self, row_id: String) -> Result<()> {
+    async fn delete(&self, row_id: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let target = shared.target(&row_id)?;
         run(async move {
@@ -956,7 +963,7 @@ impl TimelineController {
         .await
     }
 
-    pub async fn toggle_reaction(&self, row_id: String, key: String) -> Result<()> {
+    async fn toggle_reaction(&self, row_id: String, key: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let target = shared.target(&row_id)?;
         run(async move {
@@ -967,7 +974,7 @@ impl TimelineController {
     }
 
     /// Tries a failed message again.
-    pub async fn retry(&self, row_id: String) -> Result<()> {
+    async fn retry(&self, row_id: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         run(async move {
             let item = {
@@ -982,7 +989,7 @@ impl TimelineController {
         .await
     }
 
-    pub async fn set_pinned(&self, row_id: String, pinned: bool) -> Result<()> {
+    async fn set_pinned(&self, row_id: String, pinned: bool) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -998,7 +1005,7 @@ impl TimelineController {
     }
 
     /// "Typing" goes on keystrokes (the SDK throttles resends); "stopped" goes once.
-    pub async fn set_typing(&self, typing: bool) {
+    async fn set_typing(&self, typing: bool) {
         if !typing && !self.typing.load(Ordering::Relaxed) {
             return;
         }
@@ -1013,7 +1020,7 @@ impl TimelineController {
     /// Marks everything shown as read (publicly or privately, per the setting). Cheap to call
     /// often: nothing is sent unless a newer message arrived since the last call, and the SDK
     /// drops receipts the server already has.
-    pub async fn mark_read(&self) {
+    async fn mark_read(&self) {
         let shared = Arc::clone(&self.shared);
         run(async move {
             let Some(latest) = shared.timeline.latest_event_id().await else { return };
@@ -1049,7 +1056,7 @@ impl TimelineController {
     }
 
     /// Sends a photo, video, audio clip or file.
-    pub async fn send_attachment(&self, attachment: Attachment, reply_to: Option<String>) -> Result<()> {
+    async fn send_attachment(&self, attachment: Attachment, reply_to: Option<String>) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let reply_to = reply_to.map(|row| shared.event_id(&row)).transpose()?;
         run(async move {
@@ -1066,7 +1073,7 @@ impl TimelineController {
     }
 
     /// Votes in a poll: the whole selection, replacing any earlier vote (empty withdraws it).
-    pub async fn vote(&self, row_id: String, answer_ids: Vec<String>) -> Result<()> {
+    async fn vote(&self, row_id: String, answer_ids: Vec<String>) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -1078,7 +1085,7 @@ impl TimelineController {
     }
 
     /// Ends one of my polls, showing everyone the results.
-    pub async fn end_poll(&self, row_id: String) -> Result<()> {
+    async fn end_poll(&self, row_id: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -1090,7 +1097,7 @@ impl TimelineController {
     }
 
     /// Starts a poll. `max_selections` above one lets people choose several answers.
-    pub async fn create_poll(
+    async fn create_poll(
         &self,
         question: String,
         answers: Vec<String>,
@@ -1108,7 +1115,7 @@ impl TimelineController {
 
     /// Sends a copy of a message to another conversation: its text or file as it is, without
     /// its reply, thread or mentions, so nobody is notified twice.
-    pub async fn forward(&self, row_id: String, to_room_id: String) -> Result<()> {
+    async fn forward(&self, row_id: String, to_room_id: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let msgtype = {
             let state = shared.state.locked();
@@ -1127,7 +1134,7 @@ impl TimelineController {
     }
 
     /// Reports a message to the server's administrators.
-    pub async fn report(&self, row_id: String, reason: Option<String>) -> Result<()> {
+    async fn report(&self, row_id: String, reason: Option<String>) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -1139,7 +1146,7 @@ impl TimelineController {
     }
 
     /// Who has read a message, with when, and who in the room hasn't yet.
-    pub async fn read_receipts(&self, row_id: String) -> Result<receipts::ReadReceipts> {
+    async fn read_receipts(&self, row_id: String) -> Result<ReadReceipts> {
         let shared = Arc::clone(&self.shared);
         let (target, marks, sender) = {
             let state = shared.state.locked();
@@ -1175,7 +1182,7 @@ impl TimelineController {
     }
 
     /// A matrix.to link to a message, for sharing it with people in the conversation.
-    pub async fn permalink(&self, row_id: String) -> Result<String> {
+    async fn permalink(&self, row_id: String) -> Result<String> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -1187,7 +1194,7 @@ impl TimelineController {
 
     /// One of my text messages as the composer should show it for editing, with its formatting
     /// and mentions; `None` for anything that isn't a text message.
-    pub fn editable_text(&self, row_id: String) -> Option<crate::text::EditableText> {
+    fn editable_text(&self, row_id: String) -> Option<crate::text::EditableText> {
         let state = self.shared.state.locked();
         let item = state.items.iter().find(|i| i.unique_id().0 == row_id)?;
         let message = item.as_event()?.content().as_message()?;
@@ -1200,13 +1207,13 @@ impl TimelineController {
     }
 
     /// Unfolds a group of notes.
-    pub fn expand_notes(&self, group_id: String) {
+    fn expand_notes(&self, group_id: String) {
         self.shared.state.locked().expanded.insert(group_id);
         self.shared.dirty.notify_one();
     }
 }
 
-impl Drop for TimelineController {
+impl Drop for MatrixTimeline {
     fn drop(&mut self) {
         if self.typing.load(Ordering::Relaxed) {
             let room = self.shared.room.clone();
@@ -1217,16 +1224,15 @@ impl Drop for TimelineController {
     }
 }
 
-#[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Opens a conversation, a thread or a moment in the past. The first screenful loads right
     /// away; updates arrive on `listener` until the controller is dropped.
-    pub async fn timeline(
+    pub(crate) async fn timeline(
         &self,
         room_id: String,
         focus: TimelineFocus,
         listener: Arc<dyn TimelineListener>,
-    ) -> Result<Arc<TimelineController>> {
+    ) -> Result<Arc<MatrixTimeline>> {
         let room = self.sdk_room(&room_id).await?;
         let core = self.core().await?;
         let hub = self.hub().await?;
@@ -1443,16 +1449,15 @@ impl XeniaClient {
                 }
             });
 
-            Ok(Arc::new(TimelineController { shared, typing: AtomicBool::new(false), _tasks: tasks }))
+            Ok(Arc::new(MatrixTimeline { shared, typing: AtomicBool::new(false), _tasks: tasks }))
         })
         .await
     }
 }
 
-#[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Sends a message without opening the conversation (a reply from a notification).
-    pub async fn send_message(&self, room_id: String, message: ComposedMessage) -> Result<()> {
+    pub(crate) async fn send_message(&self, room_id: String, message: ComposedMessage) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         run(async move {
             room.send(RoomMessageEventContent::from(message_content(&message))).await?;

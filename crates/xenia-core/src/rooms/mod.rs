@@ -1,8 +1,8 @@
 //! The live list of conversations.
 //!
 //! The SDK's room list sends diffs of `Room`s as sync runs. This keeps a mirror of it, builds a
-//! [`RoomSummary`] for each room that changed (in parallel, newest read wins), and hands the app a
-//! whole, ordered snapshot, coalesced so a burst of updates is one redraw.
+//! [`ConversationSummary`] for each room that changed (in parallel, newest read wins), and hands
+//! the account layer a whole, ordered snapshot, coalesced so a burst of updates is one redraw.
 
 pub(crate) mod rules;
 pub(crate) mod summary;
@@ -35,7 +35,7 @@ pub(crate) use self::summary::{ARCHIVED_TAG, SummaryContext, build_summary};
 use self::summary::{LookBack, latest_is_edit, look_further_back, with_details};
 use crate::{
     client::Core,
-    models::{RoomPreview, RoomSummary},
+    models::{ConversationSummary, RoomPreview},
     notifications::incoming_message,
     runtime::{TaskGuard, spawn},
     sync::MutexExt,
@@ -58,7 +58,7 @@ const MAX_LOOK_BACKS: usize = 200;
 #[derive(Default)]
 struct State {
     rooms: Vector<Room>,
-    summaries: HashMap<String, RoomSummary>,
+    summaries: HashMap<String, ConversationSummary>,
     /// Per room, the newest summary read started; an older read that finishes later is dropped.
     reads: HashMap<String, u64>,
     drafts: HashMap<String, String>,
@@ -71,7 +71,7 @@ struct State {
     look_backs_started: usize,
     modes: HashMap<String, RoomNotificationMode>,
     loaded: bool,
-    snapshot: Arc<Vec<RoomSummary>>,
+    snapshot: Arc<Vec<ConversationSummary>>,
     /// Whether the last published snapshot was sent as loaded, so the change to loaded publishes.
     published_loaded: bool,
     /// Whether anything was published yet: the first (maybe empty) snapshot always goes out.
@@ -258,8 +258,14 @@ impl RoomListHub {
                 (state.modes.get(&id).cloned(), state.drafts.get(&id).cloned())
             };
             let my_name = hub.core.my_name();
-            let summary =
-                build_summary(&room, SummaryContext { me: &hub.core.user_id, my_name: &my_name, mode, draft }).await;
+            let cx = SummaryContext {
+                account_id: &hub.core.account_id,
+                me: &hub.core.user_id,
+                my_name: &my_name,
+                mode,
+                draft,
+            };
+            let mut summary = build_summary(&room, cx).await;
             let is_edit = latest_is_edit(&room);
             let needs_look_back =
                 matches!(summary.preview, RoomPreview::Empty { .. }) && room.state() == RoomState::Joined;
@@ -269,6 +275,10 @@ impl RoomListHub {
                     return;
                 }
                 let previous = state.summaries.get(&id);
+                summary.version = match previous {
+                    Some(previous) if previous.same_content(&summary) => previous.version,
+                    _ => crate::lists::next_version(),
+                };
                 // An edit alone isn't news; one that came in with a new message (the counts
                 // went up) still announces it.
                 let only_an_edit = is_edit
@@ -352,7 +362,7 @@ impl RoomListHub {
     fn publish(&self) {
         let (snapshot, loaded) = {
             let mut state = self.state.locked();
-            let rooms: Vec<RoomSummary> =
+            let rooms: Vec<ConversationSummary> =
                 state.rooms.iter().filter_map(|room| state.summaries.get(room.room_id().as_str()).cloned()).collect();
             // Loaded means every room has its summary, so an empty list really is empty.
             let loaded = state.loaded && rooms.len() == state.rooms.len();
@@ -364,11 +374,11 @@ impl RoomListHub {
             state.snapshot = Arc::new(rooms);
             (Arc::clone(&state.snapshot), loaded)
         };
-        self.core.listener.on_rooms_changed(snapshot.as_ref().clone(), loaded);
+        self.core.listener.on_rooms_changed(snapshot, loaded);
     }
 
     /// The latest snapshot, in list order.
-    pub(crate) fn snapshot(&self) -> Arc<Vec<RoomSummary>> {
+    pub(crate) fn snapshot(&self) -> Arc<Vec<ConversationSummary>> {
         Arc::clone(&self.state.locked().snapshot)
     }
 

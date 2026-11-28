@@ -16,7 +16,11 @@ use tracing::warn;
 use super::rules::{UnreadFacts, is_unread, scope_of, unread_kind};
 use crate::{
     content::{Actor, Summary, mentions_me, picture_of, summarize},
-    models::{NotificationMode, PreviewSender, RoomPreview, RoomSummary, SendState},
+    ids::AccountId,
+    models::{
+        ConversationSummary, EncryptionProtocol, EncryptionState, NotificationMode, PreviewSender, RoomPreview,
+        SendState,
+    },
     notifications::IncomingMessage,
     text::first_name,
 };
@@ -27,6 +31,7 @@ pub(crate) const ARCHIVED_TAG: &str = "dev.xenia.archived";
 
 /// What the summary needs from outside the room itself.
 pub(crate) struct SummaryContext<'a> {
+    pub account_id: &'a AccountId,
     pub me: &'a str,
     pub my_name: &'a str,
     /// The user-defined mode from the push rules, if any (the room's cached one lags behind).
@@ -34,7 +39,7 @@ pub(crate) struct SummaryContext<'a> {
     pub draft: Option<String>,
 }
 
-pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> RoomSummary {
+pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> ConversationSummary {
     let id = room.room_id().to_string();
     let is_invite = room.state() == RoomState::Invited;
     let is_direct = room.is_direct().await.unwrap_or(false);
@@ -68,7 +73,7 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> RoomSu
     };
 
     let tags = room.tags().await.ok().flatten();
-    let favourite_order =
+    let pin_order =
         if room.is_favourite() { tags.as_ref().and_then(|t| t.get(&TagName::Favorite)?.order) } else { None };
     // A new message leaves it archived, as WhatsApp keeps archived chats: bridged bots and busy
     // groups post all day, and bringing them back each time would undo archiving them.
@@ -83,16 +88,19 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> RoomSu
     };
     let timestamp_ms = timestamp_ms.unwrap_or(0);
 
-    RoomSummary {
+    ConversationSummary {
+        account_id: cx.account_id.clone(),
+        // Given by the list when it keeps this summary.
+        version: 0,
         avatar_url: room.avatar_url().or_else(|| hero.and_then(|h| h.avatar_url.clone())).map(|u| u.to_string()),
         avatar_seed: hero.map(|h| h.user_id.to_string()).unwrap_or_else(|| id.clone()),
         dm_user_id: if is_dm { hero.map(|h| h.user_id.to_string()) } else { None },
         scope: scope_of(is_direct),
         is_direct,
         is_dm,
-        is_encrypted: room.encryption_state().is_encrypted(),
-        is_favourite: room.is_favourite(),
-        favourite_order,
+        encryption: encryption_state(room.encryption_state()),
+        is_pinned: room.is_favourite(),
+        pin_order,
         is_low_priority: room.is_low_priority(),
         is_archived,
         is_invite,
@@ -116,6 +124,15 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> RoomSu
         last_send_state,
         id,
         name,
+    }
+}
+
+/// A Matrix room's encryption, in the terms every network shares.
+pub(crate) fn encryption_state(state: matrix_sdk::EncryptionState) -> EncryptionState {
+    match state {
+        matrix_sdk::EncryptionState::Encrypted => EncryptionState::Encrypted { protocol: EncryptionProtocol::Megolm },
+        matrix_sdk::EncryptionState::NotEncrypted => EncryptionState::NotEncrypted,
+        matrix_sdk::EncryptionState::Unknown => EncryptionState::Unknown,
     }
 }
 

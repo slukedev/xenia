@@ -14,7 +14,7 @@ use matrix_sdk_ui::timeline::{
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, UserId};
 
 use crate::{
-    client::XeniaClient,
+    client::MatrixAccount,
     content::{Actor, Body, Summary, summarize},
     error::Result,
     models::UnreadKind,
@@ -129,7 +129,7 @@ impl ThreadList {
 }
 
 #[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Follows a room's threads. The first page loads right away.
     pub async fn thread_list(&self, room_id: String, listener: Arc<dyn ThreadListListener>) -> Result<Arc<ThreadList>> {
         let room = self.sdk_room(&room_id).await?;

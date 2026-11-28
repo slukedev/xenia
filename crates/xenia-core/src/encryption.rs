@@ -9,8 +9,9 @@ use matrix_sdk::{
 };
 
 use crate::{
-    client::{ClientListener, XeniaClient},
+    client::MatrixAccount,
     error::{Result, XeniaError},
+    network::AccountEvents,
     runtime::{TaskGuard, run},
 };
 
@@ -52,7 +53,7 @@ fn status(client: &Client) -> EncryptionStatus {
 }
 
 /// Reports every change to backup or verification.
-pub(crate) fn watch_encryption(client: &Client, listener: Arc<dyn ClientListener>) -> TaskGuard {
+pub(crate) fn watch_encryption(client: &Client, listener: Arc<dyn AccountEvents>) -> TaskGuard {
     let client = client.clone();
     TaskGuard::spawn(async move {
         let encryption = client.encryption();
@@ -74,7 +75,7 @@ pub(crate) fn watch_encryption(client: &Client, listener: Arc<dyn ClientListener
 }
 
 #[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Where backup and verification stand right now.
     pub async fn encryption_status(&self) -> Result<EncryptionStatus> {
         let core = self.core().await?;

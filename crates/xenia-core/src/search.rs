@@ -32,10 +32,12 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::{
-    client::XeniaClient,
+    client::MatrixAccount,
     content::{Body, Summary, mentions_me, summarize_msg_like},
     error::{Result, XeniaError},
+    ids::{AccountId, ConversationRef},
     models::Scope,
+    network::{SearchArea, SearchEngine},
     runtime::run,
     text::normalize_for_search,
 };
@@ -208,18 +210,18 @@ fn fold(text: &str) -> String {
 /// Where to search.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SearchScope {
-    Everywhere,
-    Chats,
-    Rooms,
+    /// Some accounts' conversations, or every account's when `accounts` is empty; only chats or
+    /// only rooms when `kind` says so.
+    Accounts { accounts: Vec<AccountId>, kind: Option<Scope> },
     /// One conversation, from its Details.
-    Room {
-        room_id: String,
-    },
+    Conversation { conversation: ConversationRef },
 }
 
 /// A message that matched.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MessageHit {
+    /// The account it's in: with `room_id`, the conversation to open.
+    pub account_id: AccountId,
     pub room_id: String,
     pub event_id: String,
     pub sender_id: String,
@@ -406,7 +408,7 @@ impl HistoryWalk {
 
     /// Reads up to `WALK_PAGES_PER_BATCH` pages, stopping early once `BATCH` messages match.
     /// `None` once the walk has reached the start.
-    async fn next(&mut self, search: &MessageSearch) -> Option<Vec<Found>> {
+    async fn next(&mut self, search: &MatrixSearch) -> Option<Vec<Found>> {
         if self.reached_start {
             return None;
         }
@@ -463,8 +465,9 @@ fn is_searchable_event(raw: &Raw<AnySyncTimelineEvent>) -> bool {
         && !crate::push::is_edit(raw)
 }
 
-#[derive(uniffi::Object)]
-pub struct MessageSearch {
+/// One Matrix account's part of a search.
+pub(crate) struct MatrixSearch {
+    account_id: AccountId,
     client: Client,
     me: String,
     my_name: String,
@@ -478,7 +481,7 @@ pub struct MessageSearch {
     cancelled: AtomicBool,
 }
 
-impl MessageSearch {
+impl MatrixSearch {
     /// What a message reads as and whether it matches, before anything slower (its sender's
     /// name) is looked up: most of a history walk's messages stop here.
     async fn examine(&self, room: &Room, event: &TimelineEvent, check_words: bool) -> Option<(Body, i64)> {
@@ -533,6 +536,7 @@ impl MessageSearch {
             body => body.text().unwrap_or_default().to_owned(),
         };
         Some(MessageHit {
+            account_id: self.account_id.clone(),
             room_id: room.room_id().to_string(),
             event_id: event_id.to_string(),
             sender_id: sender.to_string(),
@@ -546,14 +550,14 @@ impl MessageSearch {
     }
 }
 
-#[uniffi::export]
-impl MessageSearch {
+#[async_trait::async_trait]
+impl SearchEngine for MatrixSearch {
     /// The next batch of results, newest first within the batch, or `None` when there are no
     /// more. Each batch asks every source together. A batch can be empty while a history walk
     /// is still going: ask again, and `coverage` says how far back it got.
-    pub async fn next_batch(self: Arc<Self>) -> Result<Option<Vec<MessageHit>>> {
-        let this = Arc::clone(&self);
-        run(async move {
+    async fn next_batch(&self) -> Result<Option<Vec<MessageHit>>> {
+        let this = self;
+        {
             // A batch whose results were all seen already asks again, a few times at most.
             for _ in 0..3 {
                 if this.cancelled.load(Ordering::Relaxed) {
@@ -573,7 +577,7 @@ impl MessageSearch {
                 let server = async { this.server.lock().await.next(&this.client).await };
                 let walk = async {
                     match this.walk.lock().await.as_mut() {
-                        Some(walk) => walk.next(&this).await,
+                        Some(walk) => walk.next(this).await,
                         None => None,
                     }
                 };
@@ -607,18 +611,14 @@ impl MessageSearch {
                 }
             }
             Ok(Some(Vec::new()))
-        })
-        .await
+        }
     }
 
-    /// Stops the search: batches already asked for end early and send nothing more. Swift's task
-    /// cancellation doesn't reach Rust, so the app calls this when the query changes.
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    /// What the results so far cover, for the app to say.
-    pub async fn coverage(&self) -> SearchCoverage {
+    async fn coverage(&self) -> SearchCoverage {
         let includes_server = self.server.lock().await.answered;
         match self.walk.lock().await.as_ref() {
             Some(walk) => SearchCoverage {
@@ -633,16 +633,15 @@ impl MessageSearch {
     }
 }
 
-#[uniffi::export]
-impl XeniaClient {
-    /// Starts a message search: words, filters, or both. Ask for batches with `next_batch`.
-    /// Filters without words only work in one conversation, where the history can be walked.
-    pub async fn search_messages(
+impl MatrixAccount {
+    /// Starts this account's part of a message search: words, filters, or both. Filters without
+    /// words only work in one conversation, where the history can be walked.
+    pub(crate) async fn search_messages(
         &self,
         query: String,
-        scope: SearchScope,
+        area: SearchArea,
         filters: SearchFilters,
-    ) -> Result<Arc<MessageSearch>> {
+    ) -> Result<Arc<MatrixSearch>> {
         let core = self.core().await?;
         let snapshot = self.room_snapshot();
         run(async move {
@@ -673,8 +672,8 @@ impl XeniaClient {
             };
             // The server is asked only when something it could read is in scope: otherwise it
             // would only learn the term.
-            let (local, rooms, readable, walk) = match &scope {
-                SearchScope::Everywhere => {
+            let (local, rooms, readable, walk) = match &area {
+                SearchArea::Everywhere { kind: None } => {
                     // Every room, without listing them (an account can have thousands).
                     let readable = client.joined_rooms().iter().any(server_can_read);
                     let local = index(LocalSearch::Everywhere(
@@ -684,9 +683,8 @@ impl XeniaClient {
                     ));
                     (local, None, readable, None)
                 }
-                SearchScope::Chats => listed(Scope::Chats),
-                SearchScope::Rooms => listed(Scope::Rooms),
-                SearchScope::Room { room_id } => {
+                SearchArea::Everywhere { kind: Some(kind) } => listed(*kind),
+                SearchArea::Conversation { id: room_id } => {
                     let id: OwnedRoomId = room_id.parse()?;
                     let room = client.get_room(&id).ok_or(XeniaError::NotFound)?;
                     let readable = server_can_read(&room);
@@ -701,7 +699,8 @@ impl XeniaClient {
                     (local, Some(vec![id]), readable, walk)
                 }
             };
-            Ok(Arc::new(MessageSearch {
+            Ok(Arc::new(MatrixSearch {
+                account_id: core.account_id.clone(),
                 client,
                 me: core.user_id.clone(),
                 my_name: core.my_name(),
@@ -719,6 +718,96 @@ impl XeniaClient {
                 seen: Mutex::default(),
                 cancelled: AtomicBool::new(false),
             }))
+        })
+        .await
+    }
+}
+
+/// A message search across one or more accounts, from `Messenger::search_messages`. Each batch
+/// asks every account's search together and merges what they found, newest first.
+#[derive(uniffi::Object)]
+pub struct MessageSearch {
+    parts: Vec<SearchPart>,
+}
+
+struct SearchPart {
+    engine: Arc<dyn SearchEngine>,
+    /// It has nothing more to give (or failed, with others still answering).
+    done: AtomicBool,
+}
+
+impl MessageSearch {
+    pub(crate) fn new(engines: Vec<Arc<dyn SearchEngine>>) -> Arc<Self> {
+        let parts = engines.into_iter().map(|engine| SearchPart { engine, done: AtomicBool::new(false) }).collect();
+        Arc::new(Self { parts })
+    }
+}
+
+#[uniffi::export]
+impl MessageSearch {
+    /// The next batch of results, newest first, or `None` when there are no more. A batch can be
+    /// empty while a history walk is still going: ask again, and `coverage` says how far back it
+    /// got. One account's search failing ends only its part, unless it's the only one.
+    pub async fn next_batch(self: Arc<Self>) -> Result<Option<Vec<MessageHit>>> {
+        let this = Arc::clone(&self);
+        run(async move {
+            let asking: Vec<&SearchPart> = this.parts.iter().filter(|p| !p.done.load(Ordering::Relaxed)).collect();
+            if asking.is_empty() {
+                return Ok(None);
+            }
+            let answers = futures_util::future::join_all(asking.iter().map(|p| p.engine.next_batch())).await;
+            let mut hits = Vec::new();
+            let mut failure = None;
+            let mut answered = false;
+            for (part, answer) in asking.iter().zip(answers) {
+                match answer {
+                    Ok(Some(found)) => {
+                        answered = true;
+                        hits.extend(found);
+                    }
+                    Ok(None) => part.done.store(true, Ordering::Relaxed),
+                    Err(error) => {
+                        warn!("One account's search failed: {error}");
+                        part.done.store(true, Ordering::Relaxed);
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            let finished = this.parts.iter().all(|p| p.done.load(Ordering::Relaxed));
+            if !answered && finished {
+                // Alone, its failure is the search's; among others, it only ends its part.
+                return match (failure, this.parts.len()) {
+                    (Some(error), 1) => Err(error),
+                    _ => Ok(None),
+                };
+            }
+            hits.sort_by_key(|hit| std::cmp::Reverse(hit.timestamp_ms));
+            Ok(Some(hits))
+        })
+        .await
+    }
+
+    /// Stops the search: batches already asked for end early and send nothing more. Swift's task
+    /// cancellation doesn't reach Rust, so the app calls this when the query changes.
+    pub fn cancel(&self) {
+        for part in &self.parts {
+            part.engine.cancel();
+        }
+    }
+
+    /// What the results so far cover, for the app to say. Across accounts, the server counts as
+    /// asked when any account's was; only one conversation's search walks its history.
+    pub async fn coverage(self: Arc<Self>) -> SearchCoverage {
+        let this = Arc::clone(&self);
+        run(async move {
+            if let [only] = this.parts.as_slice() {
+                return only.engine.coverage().await;
+            }
+            let mut merged = SearchCoverage::default();
+            for part in &this.parts {
+                merged.includes_server |= part.engine.coverage().await.includes_server;
+            }
+            merged
         })
         .await
     }

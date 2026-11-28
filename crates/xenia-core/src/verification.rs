@@ -29,8 +29,9 @@ use matrix_sdk::{
 use tracing::warn;
 
 use crate::{
-    client::{ClientListener, XeniaClient},
+    client::MatrixAccount,
     error::{Result, XeniaError},
+    network::AccountEvents,
     runtime::{TaskGuard, run},
     sync::MutexExt,
 };
@@ -377,7 +378,7 @@ impl Verification {
 // MARK: Incoming requests
 
 /// Tells the app when another device or person asks to verify with this one.
-pub(crate) fn watch_verification_requests(client: &Client, listener: Arc<dyn ClientListener>) {
+pub(crate) fn watch_verification_requests(client: &Client, listener: Arc<dyn AccountEvents>) {
     let to_device = Arc::clone(&listener);
     client.add_event_handler(move |event: ToDeviceKeyVerificationRequestEvent, client: Client| {
         let listener = Arc::clone(&to_device);
@@ -395,7 +396,7 @@ pub(crate) fn watch_verification_requests(client: &Client, listener: Arc<dyn Cli
     });
 }
 
-async fn announce(client: &Client, sender: &UserId, flow_id: &str, listener: Arc<dyn ClientListener>) {
+async fn announce(client: &Client, sender: &UserId, flow_id: &str, listener: Arc<dyn AccountEvents>) {
     let Some(request) = client.encryption().get_verification_request(sender, flow_id).await else { return };
     // Requests I sent, and ones already over, aren't news.
     if request.we_started() || request.is_done() || request.is_cancelled() || request.is_passive() {
@@ -407,7 +408,7 @@ async fn announce(client: &Client, sender: &UserId, flow_id: &str, listener: Arc
 // MARK: Client
 
 #[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// The account's signed-in devices, this one first, then most recently used.
     pub async fn sessions(&self) -> Result<Vec<Session>> {
         let core = self.core().await?;

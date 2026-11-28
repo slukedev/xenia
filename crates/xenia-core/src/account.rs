@@ -12,7 +12,7 @@ use matrix_sdk::{
 use tracing::{info, warn};
 
 use crate::{
-    client::XeniaClient,
+    client::MatrixAccount,
     error::{Result, XeniaError},
     models::Person,
     runtime::run,
@@ -26,12 +26,11 @@ pub struct StorageUsage {
     pub media_bytes: u64,
 }
 
-#[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     // MARK: Profile photo
 
     /// Uploads a new profile photo (JPEG or PNG bytes) and uses it.
-    pub async fn set_avatar(&self, data: Vec<u8>, mimetype: String) -> Result<()> {
+    pub(crate) async fn set_avatar(&self, data: Vec<u8>, mimetype: String) -> Result<()> {
         let core = self.core().await?;
         let client = core.client.clone();
         let url = run(async move { change_avatar(&client, &mimetype, data).await }).await?;
@@ -41,7 +40,7 @@ impl XeniaClient {
         Ok(())
     }
 
-    pub async fn remove_avatar(&self) -> Result<()> {
+    pub(crate) async fn remove_avatar(&self) -> Result<()> {
         let core = self.core().await?;
         let client = core.client.clone();
         run(async move { clear_avatar(&client).await }).await?;
@@ -52,7 +51,7 @@ impl XeniaClient {
     // MARK: Blocked people
 
     /// People I've blocked (ignored): their messages and invitations don't reach me.
-    pub async fn blocked_people(&self) -> Result<Vec<Person>> {
+    pub(crate) async fn blocked_people(&self) -> Result<Vec<Person>> {
         let core = self.core().await?;
         run(async move {
             let content = core.client.account().account_data::<IgnoredUserListEventContent>().await?;
@@ -87,12 +86,12 @@ impl XeniaClient {
     }
 
     /// The IDs of people I've blocked, from what this device already knows (no request).
-    pub async fn blocked_user_ids(&self) -> Vec<String> {
+    pub(crate) async fn blocked_user_ids(&self) -> Vec<String> {
         let Ok(core) = self.core().await else { return Vec::new() };
         core.client.subscribe_to_ignore_user_list_changes().get().into_iter().map(String::from).collect()
     }
 
-    pub async fn block(&self, user_id: String) -> Result<()> {
+    pub(crate) async fn block(&self, user_id: String) -> Result<()> {
         let core = self.core().await?;
         run(async move {
             core.client.account().ignore_user(&UserId::parse(&user_id)?).await?;
@@ -101,7 +100,7 @@ impl XeniaClient {
         .await
     }
 
-    pub async fn unblock(&self, user_id: String) -> Result<()> {
+    pub(crate) async fn unblock(&self, user_id: String) -> Result<()> {
         let core = self.core().await?;
         run(async move {
             core.client.account().unignore_user(&UserId::parse(&user_id)?).await?;
@@ -109,7 +108,10 @@ impl XeniaClient {
         })
         .await
     }
+}
 
+#[uniffi::export]
+impl MatrixAccount {
     // MARK: Keywords
 
     /// Words that notify like a mention, from the account's push rules (shared by every device).
@@ -147,17 +149,18 @@ impl XeniaClient {
         })
         .await
     }
+}
 
+impl MatrixAccount {
     // MARK: Storage
 
     /// Downloaded media in the SDK's media store, plus files saved for Quick Look and sharing.
-    pub async fn storage_usage(&self) -> StorageUsage {
-        let cache = self.cache_dir();
+    pub(crate) async fn storage_usage(&self) -> StorageUsage {
+        let files = crate::media::saved_files_dir(&self.cache_dir(), self.account_id_ref());
         let Ok(core) = self.core().await else { return StorageUsage { media_bytes: 0 } };
         run(async move {
             let store = core.client.get_store_sizes().await.ok().and_then(|s| s.media_store).unwrap_or(0);
             // A walk of the disk: off the async threads.
-            let files = crate::media::saved_files_dir(&cache);
             let saved = tokio::task::spawn_blocking(move || folder_size(&files)).await.unwrap_or(0);
             StorageUsage { media_bytes: store as u64 + saved }
         })
@@ -165,11 +168,10 @@ impl XeniaClient {
     }
 
     /// Removes downloaded photos and files. Messages, keys and settings stay.
-    pub async fn clear_media_cache(&self) -> Result<()> {
+    pub(crate) async fn clear_media_cache(&self) -> Result<()> {
         let core = self.core().await?;
-        let cache = self.cache_dir();
+        let files = crate::media::saved_files_dir(&self.cache_dir(), self.account_id_ref());
         run(async move {
-            let files = crate::media::saved_files_dir(&cache);
             if let Err(error) = tokio::fs::remove_dir_all(&files).await
                 && error.kind() != std::io::ErrorKind::NotFound
             {

@@ -1,21 +1,26 @@
-//! Push: telling the server where to send this device's pushes, and turning a push (a room and
-//! an event, nothing more) into a notification inside the iOS Notification Service Extension,
-//! which runs in its own process with the app's stores.
+//! Push: telling each account's server where to send this device's pushes, and turning a push (an
+//! account, a room and an event, nothing more) into a notification inside the iOS Notification
+//! Service Extension, which runs in its own process with the app's stores.
 //!
 //! Pushes carry only IDs (`event_id_only`), so neither the gateway nor Apple ever sees who wrote
-//! what. The extension fetches and decrypts the event itself.
+//! what. The extension fetches and decrypts the event itself. Each pusher carries its account's
+//! ID (`account_id` in the pusher's data, which the gateway copies into the push), so the
+//! extension opens that account and no other.
 
 use std::sync::Arc;
 
 use crate::{
-    client::XeniaClient,
+    accounts::{AccountLabel, saved_session},
+    client::MatrixAccount,
     content::{Actor, Summary, picture_of, summarize},
     error::{Result, XeniaError},
+    ids::{AccountId, Network},
     models::NotificationMode,
+    network::PushTarget,
     notifications::{IncomingMessage, effective_mode, mode_notifies},
     platform::{ClientConfig, SecretStore},
     runtime::run,
-    session::{Process, SESSION_KEY, Server, StoredSession, build_client, lock_crypto_store},
+    session::{Process, Server, build_client, lock_crypto_store},
     text::first_name,
 };
 use matrix_sdk::{
@@ -36,7 +41,8 @@ use matrix_sdk_ui::{
     timeline::TimelineItemContent,
 };
 
-/// Where this device's pushes go.
+/// Where this device's pushes go. The same for every account: `Messenger::register_push` gives
+/// it to each.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PushRegistration {
     /// The device's push token, as the gateway expects it (APNs: hex).
@@ -63,6 +69,20 @@ fn default_payload() -> serde_json::Value {
     })
 }
 
+/// The pusher's data beyond its URL and format: what the gateway copies into each push (the
+/// account, never anything about the message) and whether it may set the badge.
+fn pusher_data(target: &PushTarget) -> serde_json::Map<String, serde_json::Value> {
+    let data = serde_json::json!({
+        "default_payload": default_payload(),
+        "account_id": target.account_id.as_str(),
+        "sets_badge": target.sets_badge,
+    });
+    match data {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
 /// A pushed message, described for the notification extension.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PushedMessage {
@@ -72,18 +92,16 @@ pub struct PushedMessage {
     pub is_quiet: bool,
 }
 
-#[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Registers (or refreshes) this device's pusher. Safe to call on every launch: the server
     /// replaces a pusher with the same key and app ID.
-    pub async fn register_pusher(&self, registration: PushRegistration) -> Result<()> {
+    pub(crate) async fn register_pusher(&self, target: PushTarget) -> Result<()> {
         let core = self.core().await?;
         run(async move {
+            let registration = target.registration.clone();
             let mut data = HttpPusherData::new(registration.gateway_url.clone());
             data.format = Some(PushFormat::EventIdOnly);
-            if let serde_json::Value::Object(payload) = serde_json::json!({ "default_payload": default_payload() }) {
-                data.data = payload.into_iter().collect();
-            }
+            data.data = pusher_data(&target).into_iter().collect();
             let pusher: Pusher = PusherInit {
                 ids: PusherIds::new(registration.push_key, registration.app_id),
                 kind: PusherKind::Http(data),
@@ -100,7 +118,7 @@ impl XeniaClient {
     }
 
     /// Stops pushes to this device (notifications turned off, or signing out).
-    pub async fn unregister_pusher(&self, push_key: String, app_id: String) -> Result<()> {
+    pub(crate) async fn unregister_pusher(&self, push_key: String, app_id: String) -> Result<()> {
         let core = self.core().await?;
         run(async move {
             core.client.pusher().delete(PusherIds::new(push_key, app_id)).await?;
@@ -110,10 +128,12 @@ impl XeniaClient {
     }
 }
 
-/// Opens the signed-in session in the notification extension, without syncing, and describes
-/// pushed events. One per extension process; reuse it across pushes.
+/// Opens one account's session in a notification extension, without syncing, and describes its
+/// pushed events. One per account per extension process; keep them by `account().id` and reuse
+/// them across pushes.
 #[derive(uniffi::Object)]
 pub struct PushDecoder {
+    account: AccountLabel,
     client: Client,
     /// Taken on drop, to be released on the runtime (see `Drop`).
     notifications: Option<NotificationClient>,
@@ -142,13 +162,27 @@ pub enum NotificationExtension {
     Content,
 }
 
-/// Opens the signed-in session for a notification extension, or `None` when no one is signed in
-/// (a push that arrived after signing out).
+/// The account a push is for: the `account_id` its payload carries, when it carries one.
+/// Pushes from pushers registered before Xenia had accounts carry none; they belong to the first
+/// Matrix account, the one the migration made.
+#[uniffi::export]
+pub fn push_account(secrets: Arc<dyn SecretStore>, payload_account_id: Option<String>) -> Option<AccountLabel> {
+    let accounts = crate::accounts::saved_accounts(secrets);
+    match payload_account_id.as_deref().and_then(AccountId::parse) {
+        Some(id) => accounts.into_iter().find(|a| a.id == id),
+        None => accounts.into_iter().find(|a| a.network == Network::Matrix),
+    }
+}
+
+/// Opens one account's session for a notification extension, or `None` when that account isn't
+/// signed in here (a push that arrived after removing it). `account_id` is the push's account
+/// (see `push_account`); `None` opens the first Matrix account.
 #[uniffi::export]
 pub async fn open_push_decoder(
     config: ClientConfig,
     secrets: Arc<dyn SecretStore>,
     extension: NotificationExtension,
+    account_id: Option<AccountId>,
 ) -> Result<Option<Arc<PushDecoder>>> {
     crate::client::init_tracing();
     let process = match extension {
@@ -156,8 +190,13 @@ pub async fn open_push_decoder(
         NotificationExtension::Content => Process::NotificationContent,
     };
     run(async move {
-        let Some(raw) = secrets.load(SESSION_KEY.to_owned()) else { return Ok(None) };
-        let stored: StoredSession = serde_json::from_str(&raw).map_err(XeniaError::generic)?;
+        let Some(account) = push_account(Arc::clone(&secrets), account_id.map(|id| id.to_string())) else {
+            return Ok(None);
+        };
+        if account.network != Network::Matrix {
+            return Err(XeniaError::Unsupported);
+        }
+        let Some(stored) = saved_session(secrets.as_ref(), &account.id) else { return Ok(None) };
         let client =
             build_client(&config, Server::Url(&stored.homeserver_url), &stored.folder, &stored.passphrase, process)
                 .await?;
@@ -172,7 +211,7 @@ pub async fn open_push_decoder(
             ),
             NotificationExtension::Content => None,
         };
-        Ok(Some(Arc::new(PushDecoder { client, notifications, me })))
+        Ok(Some(Arc::new(PushDecoder { account, client, notifications, me })))
     })
     .await
 }
@@ -192,6 +231,11 @@ pub struct NotificationLine {
 
 #[uniffi::export]
 impl PushDecoder {
+    /// The account this decoder opened.
+    pub fn account(&self) -> AccountLabel {
+        self.account.clone()
+    }
+
     /// The notification for a pushed event, decrypted, or `None` when there's nothing to show (my
     /// own message, a blocked sender, a deleted message, one the push rules filter out, or a
     /// reaction or edit). A message the room's mode keeps quiet comes back marked `is_quiet`.
@@ -265,6 +309,7 @@ impl PushDecoder {
                 NotificationEvent::Invite(_) => chrono::Utc::now().timestamp_millis(),
             };
             let message = IncomingMessage {
+                account_id: this.account.id.clone(),
                 room_id: room_id.to_string(),
                 room_name,
                 is_direct,

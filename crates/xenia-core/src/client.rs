@@ -1,8 +1,10 @@
-//! `XeniaClient`: the object an app holds for its whole life.
+//! `MatrixAccount`: the Matrix engine for one account.
 //!
-//! It owns the session (sign in, restore, sign out), the sync service and the room list, and it
-//! reports everything the app shows through one [`ClientListener`]. Work that belongs to one
-//! screen (a timeline, a search, a thread list) comes from here as its own object.
+//! It owns the account's session (sign in, restore, sign out), the sync service and the room
+//! list, and reports what happens through the [`AccountEvents`] the account layer gave it. The
+//! account layer drives it through `NetworkAccount` (see `networks::matrix`); what only Matrix
+//! has (verification, backups, sessions, threads, the room directory, links) the app reaches
+//! on this object through `Messenger::matrix`.
 
 use std::sync::{
     Arc, Mutex, Once, RwLock,
@@ -36,45 +38,48 @@ use matrix_sdk_ui::{
 use tracing::{info, warn};
 
 use crate::{
-    encryption::{EncryptionStatus, watch_encryption},
+    encryption::watch_encryption,
     error::{Result, XeniaError},
+    ids::AccountId,
     models::{
-        Account, ArchiveSummary, ConnectionState, ListFilter, Member, NotificationMode, Person, RoomSummary, Scope,
-        SessionState, SignOutReason,
+        Account, ConnectionState, ConversationSummary, Member, NotificationMode, Person, SessionState, SignOutReason,
     },
-    notifications::{IncomingMessage, NotificationContext},
+    network::AccountEvents,
+    notifications::NotificationContext,
     platform::{ClientConfig, SecretStore},
-    rooms::{ARCHIVED_TAG, RoomListHub, rules},
+    rooms::{ARCHIVED_TAG, RoomListHub},
     runtime::{TaskGuard, run},
     session::{
-        Process, SESSION_KEY, Server, StoredSession, build_client, lock_crypto_store, new_passphrase, remove_stores,
+        LEGACY_SESSION_KEY, Process, Server, StoredSession, build_client, lock_crypto_store, new_passphrase,
+        remove_stores, session_key,
     },
     sync::{MutexExt, RwLockExt},
 };
 
-/// Everything Xenia reports to the app. Calls arrive on background threads; the app hops to its
-/// UI thread itself.
-#[uniffi::export(rust, foreign)]
-pub trait ClientListener: Send + Sync {
-    fn on_session_changed(&self, state: SessionState);
-    fn on_account_changed(&self, account: Account);
-    fn on_connection_changed(&self, state: ConnectionState);
-    /// The whole list, in order (newest activity first). `is_loaded` turns true once the first
-    /// full page has arrived, so an empty list then really means no conversations.
-    fn on_rooms_changed(&self, rooms: Vec<RoomSummary>, is_loaded: bool);
-    /// A message that deserves a notification on this device.
-    fn on_incoming_message(&self, message: IncomingMessage);
-    fn on_encryption_changed(&self, status: EncryptionStatus);
-    /// Another device (or person) asks to verify with this one. Pick it up with
-    /// `incoming_verification`.
-    fn on_verification_request(&self, peer: crate::verification::VerificationPeer);
+/// The app's settings that every account follows, shared by all of them.
+#[derive(Clone)]
+pub(crate) struct DeviceSettings {
+    pub notification_context: Arc<Mutex<NotificationContext>>,
+    pub public_receipts: Arc<AtomicBool>,
+    pub show_membership: Arc<AtomicBool>,
+}
+
+impl Default for DeviceSettings {
+    fn default() -> Self {
+        Self {
+            notification_context: Arc::default(),
+            public_receipts: Arc::new(AtomicBool::new(true)),
+            show_membership: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 /// What the rest of the crate shares about the signed-in session.
 pub(crate) struct Core {
+    pub account_id: AccountId,
     pub client: Client,
     pub user_id: String,
-    pub listener: Arc<dyn ClientListener>,
+    pub listener: Arc<dyn AccountEvents>,
     my_name: RwLock<String>,
     /// The account's notification keywords, which notify like mentions.
     keywords: RwLock<Vec<String>>,
@@ -148,17 +153,20 @@ pub struct DirectoryRoom {
     pub can_join: bool,
 }
 
+/// The Matrix side of one account: verification, backups, sessions, threads, the room directory
+/// and links. Get it from `Messenger::matrix` for an account whose `capabilities` say so.
 #[derive(uniffi::Object)]
-pub struct XeniaClient {
+pub struct MatrixAccount {
+    account_id: AccountId,
     config: ClientConfig,
     secrets: Arc<dyn SecretStore>,
-    listener: Arc<dyn ClientListener>,
+    listener: Arc<dyn AccountEvents>,
     active: tokio::sync::RwLock<Option<Active>>,
+    /// The running room list, for synchronous reads that must never wait on `active`.
+    current_hub: RwLock<Option<Arc<RoomListHub>>>,
     /// A copy of the signed-in account for synchronous reads.
     account: RwLock<Option<Account>>,
-    notification_context: Arc<Mutex<NotificationContext>>,
-    public_receipts: Arc<AtomicBool>,
-    show_membership: Arc<AtomicBool>,
+    settings: DeviceSettings,
     /// Held while a session is restored, signed in or signed out. One at a time: two clients on
     /// one account's stores would corrupt them, a second sign-in would leave a device behind,
     /// and a sign-out must never delete stores a restore is opening.
@@ -202,7 +210,7 @@ pub(crate) fn init_tracing() {
     });
 }
 
-impl XeniaClient {
+impl MatrixAccount {
     pub(crate) async fn core(&self) -> Result<Arc<Core>> {
         self.active.read().await.as_ref().map(|a| Arc::clone(&a.core)).ok_or(XeniaError::NotSignedIn)
     }
@@ -231,21 +239,33 @@ impl XeniaClient {
 
     fn save_session(&self, stored: &StoredSession) -> Result<()> {
         let json = serde_json::to_string(stored).map_err(XeniaError::generic)?;
-        if self.secrets.save(SESSION_KEY.to_owned(), json) {
+        if self.secrets.save(session_key(&self.account_id), json) {
             Ok(())
         } else {
             Err(XeniaError::generic("the session couldn't be saved"))
         }
     }
 
-    fn load_session(&self) -> Option<StoredSession> {
-        let raw = self.secrets.load(SESSION_KEY.to_owned())?;
-        match serde_json::from_str(&raw) {
-            Ok(stored) => Some(stored),
-            Err(error) => {
-                warn!("The saved session couldn't be read: {error}");
-                None
-            }
+    /// The account's saved session. One saved before Xenia had accounts, under the old key, is
+    /// this account's when its folder is this account's ID (see `accounts::migration`): read
+    /// from there until the migration has moved it.
+    pub(crate) fn load_session(&self) -> Option<StoredSession> {
+        if let Some(raw) = self.secrets.load(session_key(&self.account_id)) {
+            return parse_session(&raw);
+        }
+        let legacy = parse_session(&self.secrets.load(LEGACY_SESSION_KEY.to_owned())?)?;
+        crate::accounts::migration::legacy_account_id(&legacy).filter(|id| *id == self.account_id).map(|_| legacy)
+    }
+
+    /// Forgets the saved session, wherever it's kept.
+    fn delete_saved_session(&self) {
+        self.secrets.delete(session_key(&self.account_id));
+        let legacy = self.secrets.load(LEGACY_SESSION_KEY.to_owned()).and_then(|raw| parse_session(&raw));
+        if legacy
+            .and_then(|s| crate::accounts::migration::legacy_account_id(&s))
+            .is_some_and(|id| id == self.account_id)
+        {
+            self.secrets.delete(LEGACY_SESSION_KEY.to_owned());
         }
     }
 
@@ -254,14 +274,15 @@ impl XeniaClient {
         let user_id = client.user_id().ok_or(XeniaError::NotSignedIn)?.to_string();
         lock_crypto_store(&client, Process::App).await?;
         let core = Arc::new(Core {
+            account_id: self.account_id.clone(),
             client: client.clone(),
             user_id: user_id.clone(),
             listener: Arc::clone(&self.listener),
             my_name: RwLock::new(String::new()),
             keywords: RwLock::default(),
-            notification_context: Arc::clone(&self.notification_context),
-            public_receipts: Arc::clone(&self.public_receipts),
-            show_membership: Arc::clone(&self.show_membership),
+            notification_context: Arc::clone(&self.settings.notification_context),
+            public_receipts: Arc::clone(&self.settings.public_receipts),
+            show_membership: Arc::clone(&self.settings.show_membership),
         });
 
         // Offline mode keeps the service alive through network drops and resumes by itself.
@@ -294,6 +315,7 @@ impl XeniaClient {
             homeserver: client.homeserver().to_string().trim_end_matches('/').to_owned(),
         };
 
+        *self.current_hub.write_now() = Some(Arc::clone(&hub));
         *self.active.write().await =
             Some(Active { core: Arc::clone(&core), stored, sync: Arc::clone(&sync), hub, _tasks: tasks });
         self.set_account(Some(account.clone()));
@@ -303,7 +325,12 @@ impl XeniaClient {
             sync.start().await;
             // Anything the share extension couldn't send itself goes out now. Not while paused in
             // the background: an upload then could be suspended mid-write; `resume` sends it.
-            crate::runtime::spawn(crate::share::send_handed_off(client.clone(), self.config.data_dir.clone(), user_id));
+            crate::runtime::spawn(crate::share::send_handed_off(
+                client.clone(),
+                self.config.data_dir.clone(),
+                self.account_id.clone(),
+                user_id,
+            ));
         }
         drop(paused);
 
@@ -555,6 +582,7 @@ impl XeniaClient {
     /// when it happened by itself; `ending` says whether anything on disk goes with it.
     async fn end_session(&self, reason: Option<SignOutReason>, ending: Ending) {
         let active = self.active.write().await.take();
+        *self.current_hub.write_now() = None;
         if let Some(active) = &active {
             active.hub.stop();
             active.sync.stop().await;
@@ -563,6 +591,7 @@ impl XeniaClient {
             if let Some(active) = &active {
                 remove_stores(&self.config, &active.stored.folder).await;
                 self.forget_saved_session(&active.stored.folder);
+                crate::share::discard_handed_off(&self.config.data_dir, &self.account_id, &active.core.user_id).await;
             }
             self.remove_saved_files().await;
         }
@@ -570,9 +599,11 @@ impl XeniaClient {
         self.listener.on_session_changed(SessionState::SignedOut { reason });
     }
 
-    /// Decrypted copies of attachments belong to the session that opened them.
+    /// Decrypted copies of attachments belong to the session that opened them; other accounts'
+    /// stay.
     async fn remove_saved_files(&self) {
-        if let Err(error) = tokio::fs::remove_dir_all(crate::media::saved_files_dir(&self.config.cache_dir)).await
+        let files = crate::media::saved_files_dir(&self.config.cache_dir, &self.account_id);
+        if let Err(error) = tokio::fs::remove_dir_all(files).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
             warn!("Couldn't remove saved files: {error}");
@@ -608,7 +639,7 @@ impl XeniaClient {
     /// saved there by someone else isn't this one to forget.
     fn forget_saved_session(&self, folder: &str) {
         if self.load_session().is_some_and(|saved| saved.folder == folder) {
-            self.secrets.delete(SESSION_KEY.to_owned());
+            self.delete_saved_session();
         }
     }
 
@@ -635,19 +666,36 @@ enum Ending {
 }
 
 #[uniffi::export]
-impl XeniaClient {
-    #[uniffi::constructor]
-    pub fn new(config: ClientConfig, secrets: Arc<dyn SecretStore>, listener: Arc<dyn ClientListener>) -> Arc<Self> {
+impl MatrixAccount {
+    /// The account this is the Matrix side of.
+    pub fn account_id(&self) -> AccountId {
+        self.account_id.clone()
+    }
+
+    /// Public rooms on my server, matching `query`.
+    pub async fn public_rooms(&self, query: String) -> Result<Vec<DirectoryRoom>> {
+        self.public_rooms_matching(query).await
+    }
+}
+
+impl MatrixAccount {
+    pub(crate) fn new(
+        account_id: AccountId,
+        config: ClientConfig,
+        secrets: Arc<dyn SecretStore>,
+        listener: Arc<dyn AccountEvents>,
+        settings: DeviceSettings,
+    ) -> Arc<Self> {
         init_tracing();
         Arc::new(Self {
+            account_id,
             config,
             secrets,
             listener,
             active: tokio::sync::RwLock::new(None),
+            current_hub: RwLock::new(None),
             account: RwLock::new(None),
-            notification_context: Arc::default(),
-            public_receipts: Arc::new(AtomicBool::new(true)),
-            show_membership: Arc::new(AtomicBool::new(true)),
+            settings,
             gate: tokio::sync::Mutex::new(()),
             sign_out_requested: AtomicBool::new(false),
             sign_out_wakes: tokio::sync::Notify::new(),
@@ -655,13 +703,8 @@ impl XeniaClient {
         })
     }
 
-    /// The server the sign-in screen starts with.
-    pub fn default_server(&self) -> String {
-        self.config.default_server.clone()
-    }
-
     /// Comes back signed in if a session was saved. Reports `SignedIn` or `SignedOut`.
-    pub async fn restore(self: Arc<Self>) {
+    pub(crate) async fn restore(self: Arc<Self>) {
         let this = Arc::clone(&self);
         run(async move {
             // Whatever holds the gate reports to the same listener, so a second caller (another
@@ -743,7 +786,7 @@ impl XeniaClient {
     }
 
     /// Checks what a typed server address offers, for the sign-in screen.
-    pub async fn check_server(&self, address: String) -> Result<ServerInfo> {
+    pub(crate) async fn check_server(address: String) -> Result<ServerInfo> {
         run(async move {
             let client = Client::builder()
                 .server_name_or_homeserver_url(crate::session::normalize_server(&address))
@@ -769,7 +812,12 @@ impl XeniaClient {
     }
 
     /// Signs in with a username (or full Matrix ID) and password.
-    pub async fn sign_in(self: Arc<Self>, server: String, username: String, password: String) -> Result<Account> {
+    pub(crate) async fn sign_in(
+        self: Arc<Self>,
+        server: String,
+        username: String,
+        password: String,
+    ) -> Result<Account> {
         let this = Arc::clone(&self);
         run(async move {
             // The app only offers signing in while signed out; getting here otherwise is a race
@@ -825,7 +873,7 @@ impl XeniaClient {
                 // The session may already be saved; left behind, the next launch would restore
                 // it into empty stores without its keys.
                 if this.load_session().is_some_and(|s| s.folder == folder) {
-                    this.secrets.delete(SESSION_KEY.to_owned());
+                    this.delete_saved_session();
                 }
                 remove_stores(&this.config, &folder).await;
             }
@@ -835,7 +883,7 @@ impl XeniaClient {
     }
 
     /// Signs out: tells the server, then forgets the session and its stores on this device.
-    pub async fn sign_out(self: Arc<Self>) {
+    pub(crate) async fn sign_out(self: Arc<Self>) {
         let this = Arc::clone(&self);
         run(async move {
             // Wait for any restore or sign-in to finish (a restore waiting to retry stops now),
@@ -869,71 +917,13 @@ impl XeniaClient {
     }
 
     /// The signed-in account, if any.
-    pub fn account(&self) -> Option<Account> {
+    pub(crate) fn account(&self) -> Option<Account> {
         self.account.read_now().clone()
-    }
-
-    // MARK: Lists
-
-    /// The conversations one list shows, from the latest snapshot.
-    pub fn rooms(&self, scope: Scope, filter: ListFilter, query: String) -> Vec<RoomSummary> {
-        rules::filter_rooms(&self.room_snapshot(), Some(scope), filter, &query)
-    }
-
-    /// Conversations in a scope that want attention, for badges.
-    pub fn unread_total(&self, scope: Scope) -> u32 {
-        rules::unread_total(&self.room_snapshot(), Some(scope))
-    }
-
-    /// Conversations in a list the app already holds that want attention, in one scope or
-    /// everywhere (the same rule as `unread_total`).
-    pub fn count_unread(&self, rooms: Vec<RoomSummary>, scope: Option<Scope>) -> u32 {
-        rules::unread_total(&rooms, scope)
-    }
-
-    /// What a list's Archived row says: how many are archived, and how many of those are unread.
-    pub fn archive_summary(&self, rooms: Vec<RoomSummary>, scope: Option<Scope>) -> ArchiveSummary {
-        rules::archive_summary(&rooms, scope)
-    }
-
-    /// Filters a list the app already holds (the same rules as `rooms`).
-    pub fn filter_rooms(
-        &self,
-        rooms: Vec<RoomSummary>,
-        scope: Scope,
-        filter: ListFilter,
-        query: String,
-    ) -> Vec<RoomSummary> {
-        rules::filter_rooms(&rooms, Some(scope), filter, &query)
-    }
-
-    /// Chats and rooms in one list (the unified view), with the same rules as `filter_rooms`.
-    pub fn filter_all_rooms(&self, rooms: Vec<RoomSummary>, filter: ListFilter, query: String) -> Vec<RoomSummary> {
-        rules::filter_rooms(&rooms, None, filter, &query)
-    }
-
-    // MARK: This device
-
-    /// What's on screen and how this device notifies, for deciding notifications.
-    pub fn set_notification_context(&self, context: NotificationContext) {
-        *self.notification_context.locked() = context;
-    }
-
-    /// Whether reading a conversation tells the people in it. Off, Xenia still marks it read,
-    /// with a private receipt only my own devices see.
-    pub fn set_send_read_receipts(&self, enabled: bool) {
-        self.public_receipts.store(enabled, Ordering::Relaxed);
-    }
-
-    /// Whether conversations show people joining, leaving and changing their names. Takes
-    /// effect in conversations opened after the change.
-    pub fn set_show_membership_changes(&self, show: bool) {
-        self.show_membership.store(show, Ordering::Relaxed);
     }
 
     /// The app went to the background (iOS suspends it; sync stops cleanly first). Holds for a
     /// session restored or signed in later, until `resume`.
-    pub async fn pause(&self) {
+    pub(crate) async fn pause(&self) {
         let mut paused = self.paused.lock().await;
         *paused = true;
         let sync = self.active.read().await.as_ref().map(|a| Arc::clone(&a.sync));
@@ -944,7 +934,7 @@ impl XeniaClient {
 
     /// The app came back: sync picks up where it left off, and anything shared from another app
     /// meanwhile that the share extension handed over is sent.
-    pub async fn resume(&self) {
+    pub(crate) async fn resume(&self) {
         let mut paused = self.paused.lock().await;
         *paused = false;
         let active = self.active.read().await.as_ref().map(|a| (Arc::clone(&a.sync), Arc::clone(&a.core)));
@@ -955,6 +945,7 @@ impl XeniaClient {
                 crate::runtime::spawn(crate::share::send_handed_off(
                     core.client.clone(),
                     data_dir,
+                    core.account_id.clone(),
                     core.user_id.clone(),
                 ));
             })
@@ -967,7 +958,7 @@ impl XeniaClient {
     // door does the same thing.
 
     /// Marks a conversation read (and clears a manual unread flag).
-    pub async fn mark_read(&self, room_id: String) -> Result<()> {
+    pub(crate) async fn mark_read(&self, room_id: String) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         let core = self.core().await?;
         let hub = self.hub().await?;
@@ -985,7 +976,7 @@ impl XeniaClient {
     }
 
     /// Flags a conversation unread (or clears the flag).
-    pub async fn set_marked_unread(&self, room_id: String, unread: bool) -> Result<()> {
+    pub(crate) async fn set_marked_unread(&self, room_id: String, unread: bool) -> Result<()> {
         if !unread {
             return self.mark_read(room_id).await;
         }
@@ -999,23 +990,7 @@ impl XeniaClient {
         .await
     }
 
-    /// Marks every unread conversation in a list (or everywhere) read, leaving Archived as it is.
-    pub async fn mark_all_read(&self, scope: Option<Scope>) -> Result<()> {
-        let snapshot = self.room_snapshot();
-        let ids: Vec<String> = snapshot
-            .iter()
-            .filter(|r| !r.is_invite && rules::counts_toward_badge(r) && scope.is_none_or(|s| r.scope == s))
-            .map(|r| r.id.clone())
-            .collect();
-        for id in ids {
-            if let Err(error) = self.mark_read(id).await {
-                warn!("Couldn't mark a conversation read: {error}");
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn set_favourite(&self, room_id: String, favourite: bool) -> Result<()> {
+    pub(crate) async fn set_favourite(&self, room_id: String, favourite: bool) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         let hub = self.hub().await?;
         run(async move {
@@ -1027,7 +1002,7 @@ impl XeniaClient {
     }
 
     /// Archives a conversation or brings it back. It's a room tag, so every device agrees.
-    pub async fn set_archived(&self, room_id: String, archived: bool) -> Result<()> {
+    pub(crate) async fn set_archived(&self, room_id: String, archived: bool) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         let hub = self.hub().await?;
         run(async move {
@@ -1044,7 +1019,7 @@ impl XeniaClient {
     }
 
     /// Moves a pin: saves its place among the others, so every device shows the same order.
-    pub async fn set_favourite_order(&self, room_id: String, order: f64) -> Result<()> {
+    pub(crate) async fn set_favourite_order(&self, room_id: String, order: f64) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         let hub = self.hub().await?;
         run(async move {
@@ -1055,7 +1030,7 @@ impl XeniaClient {
         .await
     }
 
-    pub async fn set_notification_mode(&self, room_id: String, mode: NotificationMode) -> Result<()> {
+    pub(crate) async fn set_notification_mode(&self, room_id: String, mode: NotificationMode) -> Result<()> {
         let core = self.core().await?;
         let hub = self.hub().await?;
         run(async move {
@@ -1077,23 +1052,23 @@ impl XeniaClient {
         .await
     }
 
-    pub async fn leave(&self, room_id: String) -> Result<()> {
+    pub(crate) async fn leave(&self, room_id: String) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         run(async move { room.leave().await.map_err(XeniaError::from) }).await
     }
 
-    pub async fn accept_invite(&self, room_id: String) -> Result<()> {
+    pub(crate) async fn accept_invite(&self, room_id: String) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         run(async move { room.join().await.map_err(XeniaError::from) }).await
     }
 
-    pub async fn decline_invite(&self, room_id: String) -> Result<()> {
+    pub(crate) async fn decline_invite(&self, room_id: String) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         run(async move { room.leave().await.map_err(XeniaError::from) }).await
     }
 
     /// Joins "#room:server" or "!id:server". Returns the room ID.
-    pub async fn join(&self, address: String) -> Result<String> {
+    pub(crate) async fn join(&self, address: String) -> Result<String> {
         let core = self.core().await?;
         run(async move {
             let address = address.trim();
@@ -1106,7 +1081,7 @@ impl XeniaClient {
     }
 
     /// Opens the existing chat with someone, or starts an encrypted one. Returns the room ID.
-    pub async fn start_direct_chat(&self, user_id: String) -> Result<String> {
+    pub(crate) async fn start_direct_chat(&self, user_id: String) -> Result<String> {
         let core = self.core().await?;
         run(async move {
             let user = UserId::parse(&user_id)?;
@@ -1122,7 +1097,7 @@ impl XeniaClient {
     }
 
     /// Creates an encrypted group with a name and people. Returns the room ID.
-    pub async fn create_group(&self, name: String, user_ids: Vec<String>) -> Result<String> {
+    pub(crate) async fn create_group(&self, name: String, user_ids: Vec<String>) -> Result<String> {
         let core = self.core().await?;
         run(async move {
             let invite: Vec<OwnedUserId> = user_ids.iter().filter_map(|u| UserId::parse(u).ok()).collect();
@@ -1144,7 +1119,7 @@ impl XeniaClient {
         .await
     }
 
-    pub async fn invite(&self, room_id: String, user_ids: Vec<String>) -> Result<()> {
+    pub(crate) async fn invite(&self, room_id: String, user_ids: Vec<String>) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         run(async move {
             for user in user_ids {
@@ -1155,7 +1130,7 @@ impl XeniaClient {
         .await
     }
 
-    pub async fn set_room_name(&self, room_id: String, name: String) -> Result<()> {
+    pub(crate) async fn set_room_name(&self, room_id: String, name: String) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         run(async move {
             room.set_name(name.trim().to_owned()).await?;
@@ -1164,7 +1139,7 @@ impl XeniaClient {
         .await
     }
 
-    pub async fn set_room_topic(&self, room_id: String, topic: String) -> Result<()> {
+    pub(crate) async fn set_room_topic(&self, room_id: String, topic: String) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         run(async move {
             room.set_room_topic(topic.trim()).await?;
@@ -1174,7 +1149,7 @@ impl XeniaClient {
     }
 
     /// Joined and invited members, sorted by name.
-    pub async fn members(&self, room_id: String) -> Result<Vec<Member>> {
+    pub(crate) async fn members(&self, room_id: String) -> Result<Vec<Member>> {
         let room = self.sdk_room(&room_id).await?;
         let me = self.core().await?.user_id.clone();
         run(async move {
@@ -1187,7 +1162,7 @@ impl XeniaClient {
     }
 
     /// People in the server's user directory.
-    pub async fn search_people(&self, query: String) -> Result<Vec<Person>> {
+    pub(crate) async fn search_people(&self, query: String) -> Result<Vec<Person>> {
         let core = self.core().await?;
         run(async move {
             let term = query.trim();
@@ -1210,7 +1185,7 @@ impl XeniaClient {
     }
 
     /// A person's profile, for a Matrix ID typed in full.
-    pub async fn profile(&self, user_id: String) -> Result<Person> {
+    pub(crate) async fn profile(&self, user_id: String) -> Result<Person> {
         let core = self.core().await?;
         run(async move {
             let user = UserId::parse(&user_id)?;
@@ -1225,7 +1200,7 @@ impl XeniaClient {
     }
 
     /// Public rooms on my server, matching `query`.
-    pub async fn public_rooms(&self, query: String) -> Result<Vec<DirectoryRoom>> {
+    pub(crate) async fn public_rooms_matching(&self, query: String) -> Result<Vec<DirectoryRoom>> {
         let core = self.core().await?;
         let joined: std::collections::HashSet<String> =
             self.room_snapshot().iter().filter(|r| !r.is_invite).map(|r| r.id.clone()).collect();
@@ -1267,7 +1242,7 @@ impl XeniaClient {
     // MARK: Drafts
 
     /// Unsent text for a conversation or thread.
-    pub async fn load_draft(&self, room_id: String, thread_root: Option<String>) -> Option<String> {
+    pub(crate) async fn load_draft(&self, room_id: String, thread_root: Option<String>) -> Option<String> {
         let room = self.sdk_room(&room_id).await.ok()?;
         run(async move {
             let root = thread_root.as_deref().and_then(|r| matrix_sdk::ruma::EventId::parse(r).ok());
@@ -1277,7 +1252,7 @@ impl XeniaClient {
     }
 
     /// Keeps unsent text; empty text clears the draft.
-    pub async fn save_draft(&self, room_id: String, thread_root: Option<String>, text: String) {
+    pub(crate) async fn save_draft(&self, room_id: String, thread_root: Option<String>, text: String) {
         let Ok(room) = self.sdk_room(&room_id).await else {
             return;
         };
@@ -1312,7 +1287,7 @@ impl XeniaClient {
 
     // MARK: Profile
 
-    pub async fn set_display_name(&self, name: String) -> Result<()> {
+    pub(crate) async fn set_display_name(&self, name: String) -> Result<()> {
         let core = self.core().await?;
         run(async move {
             core.client.account().set_display_name(Some(name.trim())).await.map_err(|error| {
@@ -1327,11 +1302,14 @@ impl XeniaClient {
     }
 }
 
-impl XeniaClient {
-    /// The latest room list, empty before sign-in (or while signing in or out holds the lock).
-    pub(crate) fn room_snapshot(&self) -> Arc<Vec<RoomSummary>> {
-        let Ok(guard) = self.active.try_read() else { return Arc::default() };
-        guard.as_ref().map(|a| a.hub.snapshot()).unwrap_or_default()
+impl MatrixAccount {
+    /// The latest room list, empty while signed out.
+    pub(crate) fn room_snapshot(&self) -> Arc<Vec<ConversationSummary>> {
+        self.current_hub.read_now().as_ref().map(|hub| hub.snapshot()).unwrap_or_default()
+    }
+
+    pub(crate) fn account_id_ref(&self) -> &AccountId {
+        &self.account_id
     }
 
     pub(crate) fn cache_dir(&self) -> String {
@@ -1362,6 +1340,16 @@ async fn latest_event_id(room: &matrix_sdk::Room) -> Option<matrix_sdk::ruma::Ow
     let (cache, _drop) = crate::rooms::event_cache(room).await?;
     let events = cache.events().await.ok()?;
     events.iter().rev().find_map(|e| e.event_id().map(ToOwned::to_owned))
+}
+
+fn parse_session(raw: &str) -> Option<StoredSession> {
+    match serde_json::from_str(raw) {
+        Ok(stored) => Some(stored),
+        Err(error) => {
+            warn!("The saved session couldn't be read: {error}");
+            None
+        }
+    }
 }
 
 /// The server has already ended the session (signed out elsewhere, or the token is unknown), so
@@ -1397,16 +1385,20 @@ mod tests {
         }
     }
 
-    struct Quiet;
+    pub(crate) struct Quiet;
 
-    impl ClientListener for Quiet {
+    impl AccountEvents for Quiet {
         fn on_session_changed(&self, _: SessionState) {}
         fn on_account_changed(&self, _: Account) {}
         fn on_connection_changed(&self, _: ConnectionState) {}
-        fn on_rooms_changed(&self, _: Vec<RoomSummary>, _: bool) {}
-        fn on_incoming_message(&self, _: IncomingMessage) {}
-        fn on_encryption_changed(&self, _: EncryptionStatus) {}
+        fn on_rooms_changed(&self, _: Arc<Vec<ConversationSummary>>, _: bool) {}
+        fn on_incoming_message(&self, _: crate::notifications::IncomingMessage) {}
+        fn on_encryption_changed(&self, _: crate::encryption::EncryptionStatus) {}
         fn on_verification_request(&self, _: crate::verification::VerificationPeer) {}
+    }
+
+    fn account_id() -> AccountId {
+        AccountId::parse("00000000-0000-4000-8000-000000000001").expect("a UUID")
     }
 
     fn stored(folder: &str, token: &str) -> StoredSession {
@@ -1419,7 +1411,7 @@ mod tests {
         .expect("a stored session")
     }
 
-    fn client_in(dir: &std::path::Path) -> Arc<XeniaClient> {
+    fn client_in(dir: &std::path::Path) -> Arc<MatrixAccount> {
         let config = ClientConfig {
             data_dir: dir.join("data").to_string_lossy().into_owned(),
             cache_dir: dir.join("cache").to_string_lossy().into_owned(),
@@ -1427,12 +1419,18 @@ mod tests {
             user_agent: String::new(),
             default_server: String::new(),
         };
-        XeniaClient::new(config, Arc::new(Secrets::default()), Arc::new(Quiet))
+        MatrixAccount::new(
+            account_id(),
+            config,
+            Arc::new(Secrets::default()),
+            Arc::new(Quiet),
+            DeviceSettings::default(),
+        )
     }
 
     /// A client sharing its secret store with another copy of the app, which has since signed in
     /// as the session in "newer".
-    fn client_after_another_sign_in() -> Arc<XeniaClient> {
+    fn client_after_another_sign_in() -> Arc<MatrixAccount> {
         let client = client_in(std::path::Path::new("/nonexistent"));
         client.save_session(&stored("newer", "new-token")).expect("saved");
         client
@@ -1440,11 +1438,11 @@ mod tests {
 
     /// A session saved and given stores on disk but not running, as a restore that failed
     /// leaves it, plus a decrypted attachment.
-    fn kept_session(dir: &std::path::Path) -> (Arc<XeniaClient>, Vec<std::path::PathBuf>) {
+    fn kept_session(dir: &std::path::Path) -> (Arc<MatrixAccount>, Vec<std::path::PathBuf>) {
         let client = client_in(dir);
         client.save_session(&stored("kept", "kept-token")).expect("saved");
         let paths = crate::session::store_paths(&client.config, "kept");
-        let saved_files = crate::media::saved_files_dir(&client.config.cache_dir);
+        let saved_files = crate::media::saved_files_dir(&client.config.cache_dir, &account_id());
         let leftovers = vec![paths.data, paths.cache, saved_files];
         for path in &leftovers {
             std::fs::create_dir_all(path).expect("a folder");
@@ -1511,6 +1509,76 @@ mod tests {
         assert!(matches!(state, SyncState::Idle), "not syncing while paused: {state:?}");
         let state = restored_sync_state(false).await.expect("restored");
         assert!(!matches!(state, SyncState::Idle), "syncing in front: {state:?}");
+    }
+
+    #[test]
+    fn the_list_reads_while_a_sign_in_or_out_holds_the_session() {
+        use crate::account::tests::{MockServer, block_on_foreign, signed_in};
+        let server = MockServer::start(|_, _| (404, r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#.to_owned()));
+        let dir = tempfile::tempdir().expect("a folder");
+        let account = client_in(dir.path());
+        let core = Arc::new(Core {
+            account_id: account_id(),
+            client: signed_in(&server),
+            user_id: "@me:localhost".into(),
+            listener: Arc::new(Quiet),
+            my_name: RwLock::default(),
+            keywords: RwLock::default(),
+            notification_context: Arc::default(),
+            public_receipts: Arc::default(),
+            show_membership: Arc::default(),
+        });
+        let hub = RoomListHub::new(core);
+        *account.current_hub.write_now() = Some(Arc::clone(&hub));
+        let held = block_on_foreign(account.active.write());
+        assert!(Arc::ptr_eq(&account.room_snapshot(), &hub.snapshot()), "the hub's list, not an empty one");
+        drop(held);
+        *account.current_hub.write_now() = None;
+        assert!(account.room_snapshot().is_empty());
+    }
+
+    #[test]
+    fn an_accounts_session_lives_under_its_own_key_and_reads_the_old_one_until_moved() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let config = ClientConfig {
+            data_dir: dir.path().join("data").to_string_lossy().into_owned(),
+            cache_dir: dir.path().join("cache").to_string_lossy().into_owned(),
+            device_name: String::new(),
+            user_agent: String::new(),
+            default_server: String::new(),
+        };
+        let secrets = Arc::new(Secrets::default());
+        let mine = MatrixAccount::new(
+            account_id(),
+            config.clone(),
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            Arc::new(Quiet),
+            DeviceSettings::default(),
+        );
+        // The session from before accounts, in this account's folder.
+        let legacy = serde_json::to_string(&stored(account_id().as_str(), "old")).unwrap();
+        secrets.save(LEGACY_SESSION_KEY.to_owned(), legacy);
+        assert_eq!(mine.load_session().map(|s| s.session.tokens.access_token), Some("old".into()));
+        // Another account never reads it.
+        let other_id = AccountId::parse("00000000-0000-4000-8000-000000000002").unwrap();
+        let other = MatrixAccount::new(
+            other_id.clone(),
+            config,
+            Arc::clone(&secrets) as Arc<dyn SecretStore>,
+            Arc::new(Quiet),
+            DeviceSettings::default(),
+        );
+        assert!(other.load_session().is_none());
+
+        mine.save_session(&stored(account_id().as_str(), "new")).unwrap();
+        assert!(secrets.load(session_key(&account_id())).is_some());
+        assert_eq!(mine.load_session().map(|s| s.session.tokens.access_token), Some("new".into()));
+        // Forgetting it forgets both copies, and nothing of the other account's.
+        other.save_session(&stored("theirs", "theirs")).unwrap();
+        mine.forget_saved_session(account_id().as_str());
+        assert!(mine.load_session().is_none());
+        assert!(secrets.load(LEGACY_SESSION_KEY.to_owned()).is_none());
+        assert!(other.load_session().is_some());
     }
 
     #[test]
