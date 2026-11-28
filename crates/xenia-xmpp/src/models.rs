@@ -184,6 +184,8 @@ pub struct Conversation {
     pub name: Option<String>,
     pub last_message: Option<Message>,
     pub unread_count: u32,
+    /// Messages up to this time are read, here or on another device of the account.
+    pub last_read_ms: i64,
     pub last_activity_ms: i64,
     /// A room's subject.
     pub subject: Option<String>,

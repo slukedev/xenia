@@ -86,6 +86,8 @@ async fn after_connect(inner: &Arc<Inner>, _bound: &FullJid, stream_features: &[
         crate::account::send_csi(inner, false);
     }
     report(inner, "blocklist", crate::contacts::fetch_blocklist(inner).await);
+    // Before the archives: messages they bring that another device read arrive read.
+    report(inner, "read positions", crate::displayed::sync(inner).await);
     // Before the archive: once it's synced, contacts can encrypt for this device.
     report(inner, "OMEMO", crate::omemo::publish_own(inner).await);
     report(inner, "own archive", crate::mam::catch_up(inner, None).await);

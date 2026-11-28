@@ -331,6 +331,7 @@ pub(crate) async fn handle_event(inner: &Arc<Inner>, message: &Message) {
                 set_nickname(inner, &from, Some(name)).await;
             }
         }
+        crate::displayed::NODE_DISPLAYED if own => crate::displayed::on_event(inner, published).await,
         crate::marks::NODE_MARKS if own => {
             crate::marks::on_event(inner, published, retracted.into_iter().map(|id| id.0).collect()).await;
         }

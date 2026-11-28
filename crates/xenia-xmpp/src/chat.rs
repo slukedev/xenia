@@ -1286,27 +1286,40 @@ impl XmppAccount {
         }
     }
 
-    /// Marks a conversation read here and tells the sender (and my other devices) with a chat
-    /// marker (XEP-0333). In private rooms the marker goes to the room, so people see who read
-    /// what; in bigger or public rooms only my other devices learn it from the archive. With
-    /// receipts off (`set_send_receipts`) no marker goes out: it's read here only. Reading also
-    /// clears a conversation's marked-unread.
+    /// Marks a conversation read here and on my other devices (XEP-0490, whatever the receipts
+    /// setting), and tells the sender with a chat marker (XEP-0333). In private rooms the marker
+    /// goes to the room, so people see who read what; in bigger or public rooms it doesn't go.
+    /// With receipts off (`set_send_receipts`) no marker goes out. Reading also clears a
+    /// conversation's marked-unread.
     pub async fn mark_read(&self, conversation: &(impl ConversationJid + ?Sized)) -> Result<()> {
         let (conversation, kind) = self.resolve_conversation(&conversation.conversation_jid()).await?;
         let key = conversation.to_string();
-        let latest = self
+        // The archive whose stanza-ids name the conversation's messages.
+        let archive = match kind {
+            ConversationKind::Chat => Some(self.jid().to_string()),
+            ConversationKind::Group => Some(conversation.to_bare().to_string()),
+            ConversationKind::Private => None,
+        };
+        let (latest, position) = self
             .inner
             .store
             .call(move |c| {
-                let Some(conv) = store::conversation_id(c, &key)? else { return Ok(None) };
+                let Some(conv) = store::conversation_id(c, &key)? else { return Ok((None, None)) };
                 let marker = store::latest_markable(c, conv, kind)?;
                 if let Some(ts) = store::latest_timestamp(c, conv)? {
                     store::mark_read_up_to(c, conv, ts)?;
                 }
-                Ok(marker)
+                let position = match &archive {
+                    Some(by) => store::read_here(c, conv, &key, by)?,
+                    None => None,
+                };
+                Ok((marker, position))
             })
             .await?;
         self.inner.emit(XmppEvent::ConversationsChanged);
+        if position.is_some() {
+            crate::displayed::send_soon(&self.inner);
+        }
         let key = conversation.to_string();
         if let Ok(Some(row)) = self.inner.store.call(move |c| store::mark(c, &key)).await
             && row.mark.marked_unread

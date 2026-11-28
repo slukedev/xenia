@@ -141,6 +141,16 @@ const MIGRATIONS: &[&str] = &[
         unread INTEGER NOT NULL DEFAULT 0,
         dirty INTEGER NOT NULL DEFAULT 0
     );",
+    // 4: how far each conversation is read on any device of the account (XEP-0490): the
+    // stanza-id of the last message read, by the archive that gave it. `dirty` rows were read
+    // here and haven't reached the server yet. A row can name a message not fetched yet; it's
+    // applied when the message arrives.
+    "CREATE TABLE displayed (
+        conversation TEXT PRIMARY KEY,
+        stanza_id TEXT NOT NULL,
+        by_jid TEXT NOT NULL,
+        dirty INTEGER NOT NULL DEFAULT 0
+    );",
 ];
 
 /// The newest schema version this build knows.

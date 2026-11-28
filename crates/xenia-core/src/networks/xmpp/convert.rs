@@ -699,6 +699,7 @@ mod tests {
             name: Some("Bob Builder".into()),
             last_message: last,
             unread_count: unread,
+            last_read_ms: 0,
             last_activity_ms: 5_000,
             subject: None,
             nick: None,

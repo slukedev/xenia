@@ -317,6 +317,9 @@ pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusql
             params![conv, m.timestamp_ms],
         )?;
     }
+    if let Some(stanza_id) = &m.stanza_id {
+        read_on_arrival(c, conv, stanza_id, m.timestamp_ms)?;
+    }
     Ok(Stored::New(MessageId(id)))
 }
 
@@ -530,6 +533,147 @@ pub(crate) fn latest_timestamp(c: &Connection, conv: i64) -> rusqlite::Result<Op
     c.query_row("SELECT MAX(timestamp_ms) FROM messages WHERE conversation_id = ?1", [conv], |r| r.get(0))
 }
 
+/// How far a conversation is read on the account's devices (XEP-0490): the stanza-id of the
+/// last message read and the archive (`by`) that gave it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DisplayedRow {
+    pub conversation: String,
+    pub stanza_id: String,
+    pub by: String,
+    /// Read here; not on the server yet.
+    pub dirty: bool,
+}
+
+fn displayed_from_row(r: &Row<'_>) -> rusqlite::Result<DisplayedRow> {
+    Ok(DisplayedRow { conversation: r.get(0)?, stanza_id: r.get(1)?, by: r.get(2)?, dirty: r.get(3)? })
+}
+
+pub(crate) fn displayed(c: &Connection, conversation: &str) -> rusqlite::Result<Option<DisplayedRow>> {
+    c.query_row(
+        "SELECT conversation, stanza_id, by_jid, dirty FROM displayed WHERE conversation = ?1",
+        [conversation],
+        displayed_from_row,
+    )
+    .optional()
+}
+
+/// Read positions read here that haven't reached the server yet.
+pub(crate) fn displayed_waiting(c: &Connection) -> rusqlite::Result<Vec<DisplayedRow>> {
+    c.prepare_cached(
+        "SELECT conversation, stanza_id, by_jid, dirty FROM displayed WHERE dirty = 1 ORDER BY conversation",
+    )?
+    .query_map([], displayed_from_row)?
+    .collect()
+}
+
+fn displayed_set(c: &Connection, row: &DisplayedRow) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO displayed (conversation, stanza_id, by_jid, dirty) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(conversation) DO UPDATE SET stanza_id = excluded.stanza_id, by_jid = excluded.by_jid,
+            dirty = excluded.dirty",
+        params![row.conversation, row.stanza_id, row.by, row.dirty],
+    )?;
+    Ok(())
+}
+
+/// The server has `row`: settled, unless it was read further here meanwhile.
+pub(crate) fn displayed_settled(c: &Connection, row: &DisplayedRow) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE displayed SET dirty = 0 WHERE conversation = ?1 AND stanza_id = ?2 AND by_jid = ?3",
+        params![row.conversation, row.stanza_id, row.by],
+    )?;
+    Ok(())
+}
+
+/// When the message with this stanza-id arrived, if we have it.
+fn stanza_time(c: &Connection, conv: i64, stanza_id: &str) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT timestamp_ms FROM messages WHERE conversation_id = ?1 AND stanza_id = ?2",
+        params![conv, stanza_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// The conversation was read here up to its newest message: the newest one with a stanza-id
+/// from `by` becomes its read position, to be sent to the server. `None` when that's no further
+/// than the position already known.
+pub(crate) fn read_here(
+    c: &Connection,
+    conv: i64,
+    conversation: &str,
+    by: &str,
+) -> rusqlite::Result<Option<DisplayedRow>> {
+    let newest: Option<(String, i64)> = c
+        .query_row(
+            "SELECT stanza_id, timestamp_ms FROM messages WHERE conversation_id = ?1 AND stanza_id IS NOT NULL
+             ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
+            [conv],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((stanza_id, at)) = newest else { return Ok(None) };
+    if let Some(known) = displayed(c, conversation)? {
+        if known.stanza_id == stanza_id && known.by == by {
+            return Ok(None);
+        }
+        // Already read further on another device.
+        if stanza_time(c, conv, &known.stanza_id)?.is_some_and(|known_at| known_at >= at) {
+            return Ok(None);
+        }
+    }
+    let row = DisplayedRow { conversation: conversation.to_owned(), stanza_id, by: by.to_owned(), dirty: true };
+    displayed_set(c, &row)?;
+    Ok(Some(row))
+}
+
+/// Another device read the conversation up to `stanza_id` (from the archive `by`): everything up
+/// to that message is read here too. The position is kept for when the message hasn't been
+/// fetched yet. A position read further here and not yet sent stays. Returns whether the
+/// conversation's read state changed.
+pub(crate) fn read_elsewhere(c: &Connection, conversation: &str, stanza_id: &str, by: &str) -> rusqlite::Result<bool> {
+    let conv = conversation_id(c, conversation)?;
+    let at = match conv {
+        Some(conv) => stanza_time(c, conv, stanza_id)?,
+        None => None,
+    };
+    let keep_ours = match (displayed(c, conversation)?, conv) {
+        (Some(ours), Some(conv)) if ours.dirty => match (stanza_time(c, conv, &ours.stanza_id)?, at) {
+            (Some(ours_at), Some(theirs_at)) => ours_at >= theirs_at,
+            (Some(_), None) => true,
+            (None, _) => false,
+        },
+        _ => false,
+    };
+    if !keep_ours {
+        let row = DisplayedRow {
+            conversation: conversation.to_owned(),
+            stanza_id: stanza_id.to_owned(),
+            by: by.to_owned(),
+            dirty: false,
+        };
+        displayed_set(c, &row)?;
+    }
+    match (conv, at) {
+        (Some(conv), Some(at)) => mark_read_up_to(c, conv, at),
+        _ => Ok(false),
+    }
+}
+
+/// A message just stored that another device already read up to: everything up to it is read.
+fn read_on_arrival(c: &Connection, conv: i64, stanza_id: &str, timestamp_ms: i64) -> rusqlite::Result<()> {
+    let known: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM displayed d JOIN conversations c ON c.jid = d.conversation
+            WHERE c.id = ?1 AND d.stanza_id = ?2)",
+        params![conv, stanza_id],
+        |r| r.get(0),
+    )?;
+    if known {
+        mark_read_up_to(c, conv, timestamp_ms)?;
+    }
+    Ok(())
+}
+
 /// The conversation a message belongs to.
 pub(crate) fn conversation_jid_of(c: &Connection, id: MessageId) -> rusqlite::Result<Option<String>> {
     c.query_row(
@@ -730,6 +874,7 @@ fn conversation_from_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<Conver
         name: roster_name.or(name),
         last_message: last_id.map(|id| message(c, MessageId(id))).transpose()?.flatten(),
         unread_count: unread.clamp(0, u32::MAX as i64) as u32,
+        last_read_ms: last_read,
         last_activity_ms: r.get(9)?,
         subject: r.get(4)?,
         nick: r.get(5)?,
@@ -999,6 +1144,78 @@ mod tests {
         mark_read_up_to_ref(&c, conv, ConversationKind::Chat, "m1").expect("ok");
         let after = conversation(&c, "bob@example.org").expect("read").expect("exists");
         assert_eq!(after.unread_count, 1);
+    }
+
+    fn unread(c: &Connection, jid: &str) -> u32 {
+        conversation(c, jid).expect("read").expect("exists").unread_count
+    }
+
+    #[test]
+    fn reading_here_sets_a_position_to_send_once() {
+        let c = db();
+        let bob = "bob@example.org";
+        let conv = ensure_conversation(&c, bob, ConversationKind::Chat).expect("conv");
+        assert_eq!(read_here(&c, conv, bob, "me@example.org").expect("ok"), None, "nothing to point at");
+        insert_message(&c, conv, &incoming(bob, "m1", Some("s1"), "one", 10)).expect("insert");
+        insert_message(&c, conv, &incoming(bob, "m2", None, "no stanza-id", 20)).expect("insert");
+        let position = read_here(&c, conv, bob, "me@example.org").expect("ok").expect("a position");
+        assert_eq!((position.stanza_id.as_str(), position.by.as_str(), position.dirty), ("s1", "me@example.org", true));
+        assert_eq!(displayed_waiting(&c).expect("ok"), vec![position.clone()]);
+        assert_eq!(read_here(&c, conv, bob, "me@example.org").expect("ok"), None, "already there");
+
+        // Sent: settled, unless it moved on meanwhile.
+        insert_message(&c, conv, &incoming(bob, "m3", Some("s3"), "three", 30)).expect("insert");
+        let further = read_here(&c, conv, bob, "me@example.org").expect("ok").expect("further");
+        displayed_settled(&c, &position).expect("ok");
+        assert_eq!(displayed_waiting(&c).expect("ok"), vec![further.clone()]);
+        displayed_settled(&c, &further).expect("ok");
+        assert!(displayed_waiting(&c).expect("ok").is_empty());
+    }
+
+    #[test]
+    fn reading_elsewhere_reads_up_to_that_message_now_or_when_it_arrives() {
+        let c = db();
+        let bob = "bob@example.org";
+        let conv = ensure_conversation(&c, bob, ConversationKind::Chat).expect("conv");
+        insert_message(&c, conv, &incoming(bob, "m1", Some("s1"), "one", 10)).expect("insert");
+        insert_message(&c, conv, &incoming(bob, "m2", Some("s2"), "two", 20)).expect("insert");
+        insert_message(&c, conv, &incoming(bob, "m3", Some("s3"), "three", 30)).expect("insert");
+        assert!(read_elsewhere(&c, bob, "s2", "me@example.org").expect("ok"));
+        assert_eq!(unread(&c, bob), 1);
+        assert!(!read_elsewhere(&c, bob, "s1", "me@example.org").expect("ok"), "never backwards");
+        assert_eq!(unread(&c, bob), 1);
+
+        // A message not fetched yet: read once it arrives, with everything before it.
+        assert!(!read_elsewhere(&c, bob, "s5", "me@example.org").expect("ok"));
+        insert_message(&c, conv, &incoming(bob, "m4", Some("s4"), "four", 40)).expect("insert");
+        assert_eq!(unread(&c, bob), 2);
+        insert_message(&c, conv, &incoming(bob, "m5", Some("s5"), "five", 50)).expect("insert");
+        assert_eq!(unread(&c, bob), 0);
+        insert_message(&c, conv, &incoming(bob, "m6", Some("s6"), "six", 60)).expect("insert");
+        assert_eq!(unread(&c, bob), 1, "what comes after is new");
+
+        // A conversation this device hasn't seen yet.
+        assert!(!read_elsewhere(&c, "carol@example.org", "c1", "me@example.org").expect("ok"));
+        let carol = ensure_conversation(&c, "carol@example.org", ConversationKind::Chat).expect("conv");
+        insert_message(&c, carol, &incoming("carol@example.org", "n1", Some("c1"), "hi", 10)).expect("insert");
+        assert_eq!(unread(&c, "carol@example.org"), 0);
+    }
+
+    #[test]
+    fn a_position_read_further_here_waits_to_be_sent() {
+        let c = db();
+        let bob = "bob@example.org";
+        let conv = ensure_conversation(&c, bob, ConversationKind::Chat).expect("conv");
+        insert_message(&c, conv, &incoming(bob, "m1", Some("s1"), "one", 10)).expect("insert");
+        insert_message(&c, conv, &incoming(bob, "m2", Some("s2"), "two", 20)).expect("insert");
+        let ours = read_here(&c, conv, bob, "me@example.org").expect("ok").expect("a position");
+        read_elsewhere(&c, bob, "s1", "me@example.org").expect("ok");
+        assert_eq!(displayed(&c, bob).expect("ok"), Some(ours), "an older position doesn't replace ours");
+        insert_message(&c, conv, &incoming(bob, "m3", Some("s3"), "three", 30)).expect("insert");
+        read_elsewhere(&c, bob, "s3", "me@example.org").expect("ok");
+        let theirs = displayed(&c, bob).expect("ok").expect("a position");
+        assert_eq!((theirs.stanza_id.as_str(), theirs.dirty), ("s3", false), "a newer one does");
+        assert_eq!(read_here(&c, conv, bob, "me@example.org").expect("ok"), None, "nothing newer to send");
     }
 
     #[test]

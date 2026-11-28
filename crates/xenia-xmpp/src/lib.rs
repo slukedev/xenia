@@ -16,6 +16,7 @@ pub mod config;
 mod connection;
 mod contacts;
 mod disco;
+mod displayed;
 pub mod error;
 mod files;
 mod handler;

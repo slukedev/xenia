@@ -70,6 +70,33 @@ async fn a_new_room_is_created_joined_and_keeps_history() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_room_read_on_one_device_is_read_on_the_others() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let bob = server.connect("bob").await;
+    let mut phone = server.connect_device("alice", "alice-phone").await;
+    let mut laptop = server.connect_device("alice", "alice-laptop").await;
+    phone.account.set_send_receipts(false);
+    laptop.account.set_send_receipts(false);
+    let team = room("team");
+    let options = RoomOptions { members_only: false, ..RoomOptions::default() };
+    bob.account.create_room(&team, "bob", options).await.expect("creates");
+    phone.account.join_room(&team, "alice", None).await.expect("joins");
+    laptop.account.join_room(&team, "alice-laptop", None).await.expect("joins");
+
+    bob.account.send_message(&team, "hello room", SendOptions::default()).await.expect("sends");
+    let at_laptop = laptop.wait_for_body(&team, "hello room").await;
+    phone.wait_for_body(&team, "hello room").await;
+    assert_eq!(laptop.account.conversation(&team).await.expect("ok").expect("exists").unread_count, 1);
+    phone.account.mark_read(&team).await.expect("reads");
+    laptop.wait_until_read(&team, "read on the phone").await;
+    let (id, by) = laptop.read_position(&team).await.expect("a read position");
+    assert_eq!(Some(id), at_laptop.stanza_id, "the room's stanza-id");
+    assert_eq!(by, team.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn moderators_remove_messages_and_impostors_cannot_retract() {
     let server = quark_or_skip!();
     for user in ["alice", "bob", "mallory"] {

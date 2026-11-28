@@ -55,6 +55,7 @@ pub(crate) fn our_features(_inner: &Inner) -> Vec<String> {
     features.push(format!("{NODE_VCARD4}+notify"));
     features.push(crate::omemo::DEVICE_LIST_NOTIFY.to_owned());
     features.push(format!("{}+notify", crate::marks::NODE_MARKS));
+    features.push(format!("{}+notify", crate::displayed::NODE_DISPLAYED));
     features.extend([crate::files::NS_SFS.to_owned(), crate::files::NS_FILE_METADATA.to_owned()]);
     features.sort();
     features.dedup();
