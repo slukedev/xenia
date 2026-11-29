@@ -98,7 +98,10 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             content.threadIdentifier = label.id
         }
         lock.withLock { self.fallback = titled }
+        // The task reads the titled fallback back through the lock: it belongs to this object
+        // now, which the time limit can hand over at any moment.
         let work = Task { [self] in
+            let titled = lock.withLock { self.fallback } ?? UNMutableNotificationContent()
             guard let label, label.network == .xmpp else {
                 finish(quietly: Self.placeholder(titled))
                 return
