@@ -138,6 +138,8 @@ final class ConversationModel {
     /// so coming back from Details doesn't load it again.
     func close() {
         saveDraftNow()
+        // Opening it again reads again: a mark that didn't reach the server isn't skipped for good.
+        markedRowID = nil
         typingTask?.cancel()
         if let controller {
             Task { await controller.setTyping(typing: false) }
