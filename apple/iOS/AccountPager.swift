@@ -138,29 +138,33 @@ private struct AccountTabBar: View {
         let showsLabels = tabWidth >= 64 && !dynamicTypeSize.isAccessibilitySize
         GlassEffectContainer(spacing: Theme.Spacing.m) {
             HStack(spacing: Theme.Spacing.m) {
-                Group {
-                    if scrolls {
-                        ScrollViewReader { proxy in
-                            ScrollView(.horizontal) {
-                                tabs(tabWidth: tabWidth, showsLabels: showsLabels)
+                // The space is measured on an empty view and the tabs drawn over it: tabs sized
+                // from the last measurement would otherwise hold the bar open when it should
+                // shrink (a larger text size grows the search button beside it).
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+                    .overlay {
+                        if scrolls {
+                            ScrollViewReader { proxy in
+                                ScrollView(.horizontal) {
+                                    tabs(tabWidth: tabWidth, showsLabels: showsLabels)
+                                }
+                                .scrollIndicators(.hidden)
+                                .onChange(of: pager.nearest) { _, nearest in
+                                    guard accounts.indices.contains(nearest) else { return }
+                                    withAnimation(Theme.Motion.panel) { proxy.scrollTo(accounts[nearest].id, anchor: .center) }
+                                }
                             }
-                            .scrollIndicators(.hidden)
-                            .onChange(of: pager.nearest) { _, nearest in
-                                guard accounts.indices.contains(nearest) else { return }
-                                withAnimation(Theme.Motion.panel) { proxy.scrollTo(accounts[nearest].id, anchor: .center) }
-                            }
+                        } else {
+                            tabs(tabWidth: tabWidth, showsLabels: showsLabels)
                         }
-                    } else {
-                        tabs(tabWidth: tabWidth, showsLabels: showsLabels)
                     }
-                }
-                .frame(maxWidth: .infinity)
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-                .frame(height: barHeight)
-                .padding(Theme.Spacing.xs)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel(Text(AccountsCopy.accounts))
+                    .frame(height: barHeight)
+                    .padding(Theme.Spacing.xs)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel(Text(AccountsCopy.accounts))
 
                 Button(action: search) {
                     Image(systemName: "magnifyingglass")
