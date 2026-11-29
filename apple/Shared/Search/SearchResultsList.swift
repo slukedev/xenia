@@ -164,6 +164,8 @@ struct PersonRow: View {
     let person: Person
     var isWorking = false
     var isSelected = false
+    /// Picking several: an empty circle shows each row can be chosen.
+    var isSelectable = false
 
     var body: some View {
         HStack(spacing: Theme.Spacing.m) {
@@ -184,6 +186,10 @@ struct PersonRow: View {
                     .foregroundStyle(.tint)
                     .font(.title3)
                     .transition(.scale(scale: 0.5).combined(with: .opacity))
+            } else if isSelectable {
+                Image(systemName: "circle")
+                    .foregroundStyle(.tertiary)
+                    .font(.title3)
             }
         }
         .contentShape(.rect)

@@ -36,15 +36,10 @@ struct NewConversationView: View {
     var body: some View {
         #if os(macOS)
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                Text(title)
-                    .font(.title2.bold())
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding([.horizontal, .top], Theme.Spacing.xl)
-            .padding(.bottom, Theme.Spacing.m)
+            Text(title)
+                .font(.title2.bold())
+                .padding([.horizontal, .top], Theme.Spacing.xl)
+                .padding(.bottom, Theme.Spacing.s)
             fields
                 .padding(.horizontal, Theme.Spacing.xl)
             results
@@ -70,9 +65,10 @@ struct NewConversationView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 fields
-                    .padding(.horizontal, Theme.Spacing.l)
-                    .padding(.vertical, Theme.Spacing.s)
+                    .padding(.leading, Theme.Spacing.l)
+                Divider()
                 results
+                    .listStyle(.plain)
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
@@ -102,14 +98,6 @@ struct NewConversationView: View {
         }
     }
 
-    private var subtitle: LocalizedStringKey {
-        switch mode {
-        case .message: "Choose someone to chat with."
-        case .group: "Choose people, then name the group if you like."
-        case .invite: "They’ll get an invitation to join."
-        }
-    }
-
     private var confirmTitle: LocalizedStringKey {
         if case .invite = mode { return "Add" }
         return "Create"
@@ -133,66 +121,70 @@ struct NewConversationView: View {
         }
     }
 
+    /// The header rows, as in Mail and Messages: From (with several accounts), To with the chosen
+    /// people as tokens, and a group's name. Labels sit in one column, rows between hairlines.
     private var fields: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-            if mode == .group {
-                TextField("Group Name (Optional)", text: $groupName)
-                    .textFieldStyle(.roundedBorder)
+        Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: Theme.Spacing.s, verticalSpacing: 0) {
+            if !mode.isInvite, eligible.count > 1 {
+                HeaderRow(Text("From:")) {
+                    Picker(AccountsCopy.from, selection: Binding(
+                        get: { from?.id },
+                        set: { new in
+                            guard new != from?.id else { return }
+                            chosen = new
+                            selected = []
+                            directory = []
+                        }
+                    )) {
+                        ForEach(eligible, id: \.id) { account in
+                            Text(account.displayTitle)
+                                .tag(AccountId?.some(account.id))
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                rowDivider
             }
-            if !selected.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: Theme.Spacing.xs) {
-                        ForEach(selected, id: \.userId) { person in
-                            Button {
-                                toggle(person)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(person.name).lineLimit(1)
-                                    Image(systemName: "xmark").font(.caption2.weight(.bold))
-                                }
-                                .font(.subheadline)
-                                .padding(.horizontal, Theme.Spacing.s)
-                                .padding(.vertical, 5)
-                                .background(.tint.opacity(0.15), in: .capsule)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(Text("Remove \(person.name)"))
+            HeaderRow(Text("To:")) {
+                RecipientsLayout {
+                    ForEach(selected, id: \.userId) { person in
+                        RecipientToken(name: person.name) { toggle(person) }
+                    }
+                    HStack(spacing: Theme.Spacing.s) {
+                        TextField(selected.isEmpty ? addressPrompt : "", text: $query)
+                            .textFieldStyle(.plain)
+                            .focused($searchFocused)
+                            .onSubmit(chooseFirst)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.emailAddress)
+                            #endif
+                        if isSearching {
+                            ProgressView().controlSize(.small)
                         }
                     }
                 }
-                .scrollIndicators(.hidden)
+                .animation(Theme.Motion.row, value: selected.map(\.userId))
             }
-            if !mode.isInvite, eligible.count > 1 {
-                AccountPicker(accounts: eligible, selection: Binding(
-                    get: { from?.id },
-                    set: { new in
-                        guard new != from?.id else { return }
-                        chosen = new
-                        selected = []
-                        directory = []
-                    }
-                ))
-            }
-            HStack(spacing: Theme.Spacing.s) {
-                Text("To:").foregroundStyle(.secondary)
-                TextField(addressPrompt, text: $query)
-                    .textFieldStyle(.plain)
-                    .focused($searchFocused)
-                    .onSubmit(chooseFirst)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                if isSearching {
-                    ProgressView().controlSize(.small)
+            if mode == .group {
+                rowDivider
+                HeaderRow(Text("Name:")) {
+                    TextField("Optional", text: $groupName)
+                        .textFieldStyle(.plain)
                 }
             }
-            .padding(.horizontal, Theme.Spacing.m)
-            .padding(.vertical, Theme.Spacing.s)
-            .background(.fill.tertiary, in: .rect(cornerRadius: 10, style: .continuous))
         }
         .onAppear { searchFocused = true }
         .task(id: from?.id) { loadKnownPeople() }
+    }
+
+    private var rowDivider: some View {
+        GridRow {
+            Divider().gridCellColumns(2)
+        }
     }
 
     private var results: some View {
@@ -206,30 +198,30 @@ struct NewConversationView: View {
                     .buttonStyle(.plain)
                 }
             }
-            Section(query.isEmpty ? "Recent" : "People") {
-                ForEach(people, id: \.userId) { person in
-                    Button { choose(person) } label: {
-                        PersonRow(person: person, isWorking: working == person.userId, isSelected: selected.contains(where: { $0.userId == person.userId }))
+            if !people.isEmpty {
+                Section(query.isEmpty ? "Recent" : "People") {
+                    ForEach(people, id: \.userId) { person in
+                        Button { choose(person) } label: {
+                            PersonRow(
+                                person: person,
+                                isWorking: working == person.userId,
+                                isSelected: selected.contains(where: { $0.userId == person.userId }),
+                                isSelectable: mode.picksMany
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
         .environment(\.accountID, from?.id)
         .overlay {
-            if people.isEmpty, typedUserID == nil, !isSearching {
-                if query.trimmingCharacters(in: .whitespaces).count >= 2 {
-                    ContentUnavailableView {
-                        Label("No One Found", systemImage: "person.crop.circle.badge.questionmark")
-                    } description: {
-                        Text("Type their full address, like \(exampleAddress), to reach someone the directory doesn’t list.")
-                    }
-                } else if query.isEmpty {
-                    ContentUnavailableView {
-                        Label("Find People", systemImage: "person.2")
-                    } description: {
-                        Text("Search by name, or type a full address like \(exampleAddress).")
-                    }
+            if people.isEmpty, typedUserID == nil, !isSearching,
+               query.trimmingCharacters(in: .whitespaces).count >= 2 {
+                ContentUnavailableView {
+                    Label("No One Found", systemImage: "person.crop.circle.badge.questionmark")
+                } description: {
+                    Text("Type their full address, like \(exampleAddress).")
                 }
             }
         }
@@ -380,5 +372,116 @@ struct NewConversationView: View {
                 self.error = Copy.error(error)
             }
         }
+    }
+}
+
+/// One header row: its label in the first column, the field beside it.
+private struct HeaderRow<Content: View>: View {
+    let label: Text
+    @ViewBuilder let content: Content
+
+    init(_ label: Text, @ViewBuilder content: () -> Content) {
+        self.label = label
+        self.content = content()
+    }
+
+    var body: some View {
+        GridRow {
+            label
+                .foregroundStyle(.secondary)
+                .gridColumnAlignment(.leading)
+                .padding(.vertical, Theme.Spacing.m)
+            content
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, Theme.Spacing.m)
+                .padding(.trailing, Theme.Spacing.l)
+        }
+    }
+}
+
+/// A chosen person in the To line. Tapping it takes them off.
+private struct RecipientToken: View {
+    let name: String
+    let remove: () -> Void
+
+    var body: some View {
+        Button(action: remove) {
+            HStack(spacing: 4) {
+                Text(name).lineLimit(1)
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.tint.opacity(0.7))
+            }
+            .foregroundStyle(.tint)
+            .padding(.horizontal, Theme.Spacing.s)
+            .padding(.vertical, 3)
+            .background(.tint.opacity(0.12), in: .capsule)
+            .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("Remove \(name)"))
+        .transition(.scale(scale: 0.8).combined(with: .opacity))
+    }
+}
+
+/// Tokens wrap like Mail's To line; the last subview (the typing field) takes what's left of
+/// the last line, or a line of its own when too little is left.
+private struct RecipientsLayout: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+    var minimumField: CGFloat = 120
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 320
+        let height = arrange(width: width, subviews: subviews).map(\.maxY).max() ?? 0
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (frame, subview) in zip(arrange(width: bounds.width, subviews: subviews), subviews) {
+            subview.place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                proposal: ProposedViewSize(frame.size)
+            )
+        }
+    }
+
+    /// Frames in lines, each item centered on its line's height.
+    private func arrange(width: CGFloat, subviews: Subviews) -> [CGRect] {
+        var lines: [[(index: Int, size: CGSize, x: CGFloat)]] = [[]]
+        var x: CGFloat = 0
+        for (index, subview) in subviews.enumerated() {
+            var size: CGSize
+            if index == subviews.count - 1 {
+                if x > 0, width - x < minimumField {
+                    lines.append([])
+                    x = 0
+                }
+                let fieldWidth = max(width - x, 0)
+                size = CGSize(width: fieldWidth, height: subview.sizeThatFits(ProposedViewSize(width: fieldWidth, height: nil)).height)
+            } else {
+                size = subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+                size.width = min(size.width, width)
+                if x > 0, x + size.width > width {
+                    lines.append([])
+                    x = 0
+                }
+            }
+            lines[lines.count - 1].append((index, size, x))
+            x += size.width + spacing
+        }
+        var frames = [CGRect](repeating: .zero, count: subviews.count)
+        var y: CGFloat = 0
+        for line in lines where !line.isEmpty {
+            let height = line.map(\.size.height).max() ?? 0
+            for item in line {
+                frames[item.index] = CGRect(
+                    origin: CGPoint(x: item.x, y: y + (height - item.size.height) / 2),
+                    size: item.size
+                )
+            }
+            y += height + lineSpacing
+        }
+        return frames
     }
 }
