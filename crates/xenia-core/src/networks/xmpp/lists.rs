@@ -46,6 +46,8 @@ struct Inner {
     nicks: HashMap<String, String>,
     /// The first list went out: later changes may notify.
     published: bool,
+    /// Invited rooms' names, looked up once each (None while looking or when the room has none).
+    invite_names: HashMap<String, Option<String>>,
 }
 
 pub(crate) struct Lists {
@@ -260,6 +262,8 @@ impl Lists {
             }
             seen.insert(id);
         }
+        let invite_names = self.inner.locked().invite_names.clone();
+        let mut to_name = Vec::new();
         for invite in invites {
             let room = invite.room;
             let id = room.to_string();
@@ -270,7 +274,14 @@ impl Lists {
                 .get(&invite.from)
                 .map(xenia_xmpp::Contact::display_name)
                 .or_else(|| invite.from.node().map(|n| n.to_string()));
-            rows.push(convert::invite_summary(&self.account_id, &Jid::from(room), inviter, true, invite.received_ms));
+            let mut row =
+                convert::invite_summary(&self.account_id, &Jid::from(room.clone()), inviter, true, invite.received_ms);
+            match invite_names.get(&id) {
+                Some(Some(name)) => row.name = name.clone(),
+                Some(None) => {}
+                None => to_name.push(room),
+            }
+            rows.push(row);
         }
         rows.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms).then_with(|| a.name.cmp(&b.name)));
 
@@ -318,6 +329,9 @@ impl Lists {
         for (id, jid) in to_check {
             self.check_encryption(id, jid);
         }
+        for room in to_name {
+            self.name_invite(room);
+        }
     }
 
     /// The sender and message of an announcement, from the conversation's newest message.
@@ -344,6 +358,26 @@ impl Lists {
             message.picture = Some(convert::file_handle(last.id));
         }
         message
+    }
+
+    /// Looks up an invited room's name once; the list shows it when it arrives.
+    fn name_invite(self: &Arc<Self>, room: BareJid) {
+        let id = room.to_string();
+        {
+            let mut inner = self.inner.locked();
+            if inner.invite_names.contains_key(&id) {
+                return;
+            }
+            inner.invite_names.insert(id.clone(), None);
+        }
+        let lists = Arc::clone(self);
+        crate::runtime::spawn(async move {
+            let lookup = tokio::time::timeout(ENCRYPTION_CHECK_TIMEOUT, lists.account.room_name(&room)).await;
+            if let Ok(Ok(Some(name))) = lookup {
+                lists.inner.locked().invite_names.insert(id, Some(name));
+                lists.refresh();
+            }
+        });
     }
 
     fn check_encryption(self: &Arc<Self>, id: String, jid: Jid) {

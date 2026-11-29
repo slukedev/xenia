@@ -597,6 +597,13 @@ impl XmppAccount {
         rt.rooms.get(room).and_then(|r| r.occupants.get(&r.nick)).is_some_and(|me| me.affiliation == "owner")
     }
 
+    /// A room's name from its configuration (its disco#info identity): what an invitation, which
+    /// names only the room's address, is shown as before joining.
+    pub async fn room_name(&self, room: &BareJid) -> Result<Option<String>> {
+        let info = crate::disco::info(&self.inner, Jid::from(room.clone()), None).await?;
+        Ok(info.identities.first().and_then(|i| i.name.as_deref()).and_then(|n| clean_line(n, MAX_NAME_CHARS)))
+    }
+
     /// Renames a room for everyone in it, as its owner: only the name in its configuration
     /// changes (`muc#roomconfig_roomname`). An empty name clears it.
     pub async fn rename_room(&self, room: &BareJid, name: &str) -> Result<()> {

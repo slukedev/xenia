@@ -806,7 +806,8 @@ async fn group_invitations_survive_a_relaunch_and_owners_rename_for_everyone() {
     let group =
         app.messenger.create_group(alice.id.clone(), "Book club".into(), vec![address("bob")]).await.expect("creates");
     let owned = app.conversation_until(&alice.id, &group.id, "the group", |r| r.name == "Book club").await;
-    app.conversation_until(&bob.id, &group.id, "the invitation", |r| r.is_invite).await;
+    // Named as the room is, not by its address.
+    app.conversation_until(&bob.id, &group.id, "the invitation", |r| r.is_invite && r.name == "Book club").await;
 
     let app = app.relaunch().await;
     let invited = app.conversation_until(&bob.id, &group.id, "the invitation, still", |r| r.is_invite).await;
