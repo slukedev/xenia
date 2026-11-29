@@ -29,7 +29,7 @@ struct AccountPager: View {
             // Not lazy: every page stays alive, so each keeps its scroll position.
             HStack(spacing: 0) {
                 ForEach(accounts, id: \.id) { account in
-                    AccountPage(account: account, pager: pager)
+                    AccountListPage(account: account, pager: pager)
                         .containerRelativeFrame(.horizontal)
                         .id(account.id)
                 }
@@ -74,7 +74,7 @@ struct AccountPager: View {
 }
 
 /// One account's page: its name and address scrolling with its list.
-private struct AccountPage: View {
+private struct AccountListPage: View {
     let account: AccountInfo
     let pager: PagerState
 

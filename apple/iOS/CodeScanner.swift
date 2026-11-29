@@ -1,6 +1,7 @@
 import AVFoundation
 import SwiftUI
 import UIKit
+import Vision
 import VisionKit
 
 /// Scan Code: the camera looking for an XMPP invitation or contact code, and Paste for a link
@@ -197,7 +198,7 @@ private struct DataScanner: UIViewControllerRepresentable {
 
 /// For phones VisionKit's scanner can't run on: the camera's own code reading.
 private struct MetadataScanner: UIViewRepresentable {
-    let onCode: (String) -> Bool
+    let onCode: @MainActor (String) -> Bool
 
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
