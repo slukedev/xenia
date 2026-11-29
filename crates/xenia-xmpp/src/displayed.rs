@@ -113,7 +113,7 @@ pub(crate) fn send_soon(inner: &Arc<Inner>) {
         rt.displayed_sending = true;
     }
     let inner = inner.clone();
-    tokio::spawn(async move {
+    inner.spawner().spawn(async move {
         tokio::time::sleep(GATHER).await;
         inner.rt().displayed_sending = false;
         if let Err(error) = flush(&inner).await {

@@ -1,5 +1,5 @@
 // POST /_matrix/push/v1/notify (vercel.json routes it here).
-import { notify } from '../lib/gateway.js';
+import { MAX_BODY_BYTES, notify } from '../lib/gateway.js';
 import { credentialsFromEnvironment, send } from '../lib/apns.js';
 import { isJSON, readBody } from '../lib/request.js';
 import { throttle } from '../lib/throttle.js';
@@ -25,7 +25,10 @@ export default async function handler(req, res) {
     // The homeserver keeps retrying with backoff, so pushes resume once the key is added.
     return res.status(503).json({ error: 'The gateway has no APNs key yet' });
   }
-  const { body } = readBody(req);
+  const { body, size } = readBody(req);
+  if (size > MAX_BODY_BYTES) {
+    return res.status(413).json({ errcode: 'M_TOO_LARGE', error: 'Too large' });
+  }
   const result = await notify(body, (request) => send(request, credentials), console, limit);
   return res.status(result.status).json(result.body);
 }

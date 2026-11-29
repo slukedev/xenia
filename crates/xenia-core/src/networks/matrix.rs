@@ -63,6 +63,7 @@ pub(crate) const CAPABILITIES: AccountCapabilities = AccountCapabilities {
     notification_keywords: true,
     matrix_links: true,
     push: true,
+    group_service_available: true,
 };
 
 pub(crate) struct MatrixNetwork {
@@ -120,6 +121,10 @@ impl NetworkAccount for MatrixNetwork {
 
     async fn storage_bytes(&self) -> u64 {
         self.account.storage_usage().await.media_bytes
+    }
+
+    async fn upload_limit(&self) -> Option<u64> {
+        self.account.upload_limit().await
     }
 
     async fn clear_media_cache(&self) -> Result<()> {
@@ -188,6 +193,10 @@ impl NetworkAccount for MatrixNetwork {
 
     async fn members(&self, id: String) -> Result<Vec<Member>> {
         self.account.members(id).await
+    }
+
+    async fn known_members(&self, id: String) -> Option<Vec<Member>> {
+        self.account.known_members(id).await
     }
 
     async fn load_draft(&self, id: String, thread_root: Option<String>) -> Option<String> {
@@ -261,7 +270,7 @@ impl NetworkAccount for MatrixNetwork {
         self.account.load_avatar(url, size_px).await
     }
 
-    async fn load_thumbnail(&self, source: String, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+    async fn load_thumbnail(&self, source: String, width_px: u32, height_px: u32, _force: bool) -> Result<Vec<u8>> {
         self.account.load_thumbnail(source, width_px, height_px).await
     }
 

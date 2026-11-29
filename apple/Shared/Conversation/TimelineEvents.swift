@@ -14,14 +14,15 @@ final class TimelineEvents: TimelineListener, @unchecked Sendable {
     nonisolated init() {}
 
     nonisolated func onUpdate(update: TimelineUpdate) {
-        let changed = previous.withLock { previous in
+        let (changed, links) = previous.withLock { previous in
             let current = Dictionary(update.rows.map { (Self.rowID($0), $0) }, uniquingKeysWith: { first, _ in first })
             let changed = Self.changedRows(from: previous, to: current)
+            let fresh = update.rows.filter { previous[Self.rowID($0)] == nil || changed.contains(Self.rowID($0)) }
             previous = current
-            return changed
+            return (changed, LinkPreviews.findLinks(in: fresh))
         }
         DispatchQueue.main.async {
-            MainActor.assumeIsolated { self.conversation?.apply(update, changed: changed) }
+            MainActor.assumeIsolated { self.conversation?.apply(update, changed: changed, links: links) }
         }
     }
 

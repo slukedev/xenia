@@ -142,11 +142,24 @@ const MAX_PASSWORD_CHARS: usize = 256;
 fn bookmark_from(id: Option<&str>, payload: Element) -> Option<Bookmark> {
     let room = BareJid::new(id?).ok()?;
     room.node()?;
-    let conference = Conference::try_from(payload).ok()?;
+    // A nickname that isn't a valid one (written by another client) would drop the whole
+    // bookmark; it's kept as text, and joining falls back from it.
+    let raw_nick = payload.get_child("nick", ns::BOOKMARKS2).map(Element::text);
+    let (conference, nick) = match Conference::try_from(payload.clone()) {
+        Ok(conference) => {
+            let nick = conference.nick.as_ref().map(|n| n.as_str().to_owned());
+            (conference, nick)
+        }
+        Err(_) => {
+            let mut payload = payload;
+            payload.remove_child("nick", ns::BOOKMARKS2)?;
+            (Conference::try_from(payload).ok()?, raw_nick)
+        }
+    };
     Some(Bookmark {
         room,
         name: conference.name.as_deref().and_then(|n| clean_line(n, MAX_NAME_CHARS)),
-        nick: conference.nick.as_ref().and_then(|n| clean_line(n.as_str(), MAX_NAME_CHARS)),
+        nick: nick.as_deref().and_then(|n| clean_line(n, MAX_NAME_CHARS)),
         autojoin: conference.autojoin,
         password: conference.password.filter(|p| !p.is_empty() && p.chars().count() <= MAX_PASSWORD_CHARS),
     })
@@ -197,9 +210,48 @@ async fn save_avatar(inner: &Inner, jid: &BareJid, hash: &str, mime: Option<Stri
     }
     tokio::fs::write(&path, bytes).await.map_err(|e| XmppError::Storage { message: e.to_string() })?;
     let (key, hash) = (jid.to_string(), hash.to_ascii_lowercase());
-    inner.store.call(move |c| store::avatar_set(c, &key, &hash, mime.as_deref())).await?;
+    let unused = inner.store.call(move |c| replace_avatar(c, &key, &hash, mime.as_deref())).await?;
+    if let Some(path) = unused.as_deref().and_then(|old| avatar_path(inner, old)) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
     inner.emit(XmppEvent::AvatarChanged { jid: jid.clone() });
     Ok(())
+}
+
+/// Saves someone's new avatar. Returns the hash of the picture it replaced when nobody shows it
+/// any more, so its file can go: otherwise every change someone makes stays on disk.
+fn replace_avatar(
+    c: &rusqlite::Connection,
+    jid: &str,
+    hash: &str,
+    mime: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    let old = store::avatar_get(c, jid)?.map(|(old, _)| old).filter(|old| old != hash);
+    store::avatar_set(c, jid, hash, mime)?;
+    let Some(old) = old else { return Ok(None) };
+    let unused: bool = c.query_row("SELECT NOT EXISTS(SELECT 1 FROM avatars WHERE hash = ?1)", [&old], |r| r.get(0))?;
+    Ok(unused.then_some(old))
+}
+
+/// Avatars are kept only for people who show up in Xenia: myself, my contacts and the people in
+/// my groups. Anyone else could fill the disk by publishing pictures at us.
+fn shows_avatar(c: &rusqlite::Connection, jid: &str, domain: &str, me: &str) -> rusqlite::Result<bool> {
+    if jid == me {
+        return Ok(true);
+    }
+    if store::is_blocked(c, jid, domain)? {
+        return Ok(false);
+    }
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM roster WHERE jid = ?1) OR EXISTS(SELECT 1 FROM occupant_jids WHERE jid = ?1)",
+        [jid],
+        |r| r.get(0),
+    )
+}
+
+async fn may_show_avatar(inner: &Inner, jid: &BareJid) -> bool {
+    let (key, domain, me) = (jid.to_string(), jid.domain().to_string(), inner.me().to_string());
+    inner.store.call(move |c| shows_avatar(c, &key, &domain, &me)).await.unwrap_or(false)
 }
 
 /// Someone (or we) removed their avatar: it goes from the database and its file from disk.
@@ -244,8 +296,8 @@ pub(crate) fn avatar_hint(inner: &Arc<Inner>, jid: &BareJid, hash: &str) {
     let inner = inner.clone();
     let jid = jid.clone();
     let hash = hash.to_ascii_lowercase();
-    tokio::spawn(async move {
-        if known_avatar(&inner, &jid).await.as_deref() == Some(hash.as_str()) {
+    inner.spawner().spawn(async move {
+        if !may_show_avatar(&inner, &jid).await || known_avatar(&inner, &jid).await.as_deref() == Some(hash.as_str()) {
             return;
         }
         let answer = inner.link.iq_get(Some(Jid::from(jid.clone())), VCardQuery).await;
@@ -304,10 +356,13 @@ pub(crate) async fn handle_event(inner: &Arc<Inner>, message: &Message) {
             let Some(metadata) = published.into_iter().find_map(|i| AvatarMetadata::try_from(i.payload?).ok()) else {
                 return;
             };
+            if !may_show_avatar(inner, &from).await {
+                return;
+            }
             match metadata.infos.into_iter().find(|i| i.url.is_none()) {
                 Some(info) => {
                     let inner = inner.clone();
-                    tokio::spawn(async move {
+                    inner.spawner().spawn(async move {
                         if let Err(error) = fetch_pep_avatar(&inner, &from, &info).await {
                             tracing::debug!(%error, "avatar fetch failed");
                         }
@@ -498,6 +553,48 @@ mod tests {
         );
         assert!(bookmark_from(Some("rooms.example.org"), conference.clone()).is_none());
         assert!(bookmark_from(None, conference).is_none());
+    }
+
+    #[test]
+    fn a_bookmark_with_a_nickname_no_room_takes_is_kept() {
+        let xml = "<conference xmlns='urn:xmpp:bookmarks:1' autojoin='true' name='Team'>\
+                   <nick>🦄 Sparkle Unicorn</nick></conference>";
+        let bookmark = bookmark_from(Some("team@rooms.example.org"), xml.parse().expect("xml")).expect("kept");
+        assert!(bookmark.autojoin);
+        assert_eq!(bookmark.nick.as_deref(), Some("🦄 Sparkle Unicorn"));
+    }
+
+    fn db() -> rusqlite::Connection {
+        let mut c = rusqlite::Connection::open_in_memory().expect("opens");
+        store::schema::open(&mut c).expect("schema");
+        c
+    }
+
+    #[test]
+    fn a_replaced_avatar_frees_its_picture_unless_someone_else_shows_it() {
+        let c = db();
+        assert_eq!(replace_avatar(&c, "ann@example.org", "aa", None).expect("saved"), None);
+        assert_eq!(replace_avatar(&c, "ann@example.org", "bb", None).expect("saved").as_deref(), Some("aa"));
+        replace_avatar(&c, "bob@example.org", "bb", None).expect("saved");
+        assert_eq!(replace_avatar(&c, "ann@example.org", "cc", None).expect("saved"), None, "bob still shows bb");
+        assert_eq!(replace_avatar(&c, "ann@example.org", "cc", None).expect("saved"), None, "same picture again");
+    }
+
+    #[test]
+    fn only_people_shown_in_xenia_get_avatars() {
+        let c = db();
+        c.execute("INSERT INTO roster (jid) VALUES ('ann@example.org')", []).expect("contact");
+        c.execute("INSERT INTO occupant_jids (room, occupant_id, jid) VALUES ('team@rooms.example.org', 'x', 'cat@example.org')", [])
+            .expect("occupant");
+        c.execute("INSERT INTO roster (jid) VALUES ('eve@spam.example')", []).expect("contact");
+        c.execute("INSERT INTO blocklist (jid) VALUES ('spam.example')", []).expect("blocked");
+        let me = "me@example.org";
+        let shows = |jid: &str| shows_avatar(&c, jid, jid.split('@').nth(1).unwrap_or(jid), me).expect("reads");
+        assert!(shows(me));
+        assert!(shows("ann@example.org"));
+        assert!(shows("cat@example.org"));
+        assert!(!shows("stranger@example.org"));
+        assert!(!shows("eve@spam.example"), "blocked domain");
     }
 
     #[test]

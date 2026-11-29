@@ -25,17 +25,17 @@ struct MessageRowView: View {
                     SenderName(message: message)
                         .lineLimit(1)
                         .padding(.horizontal, Theme.Spacing.m)
-                        // Tapbacks rise above the bubble's far corner: the name, on the near side,
-                        // sits as close as it would without them.
-                        .padding(.bottom, message.reactions.isEmpty ? 0 : -TapbackCluster.rise(for: tapback))
+                        // Above the room the Tapbacks rise into, as in Messages: on a short
+                        // bubble they reach back over where the name starts.
                         .accessibilityHidden(true)
                 }
-                HStack(alignment: .center, spacing: Theme.Spacing.s) {
+                // Marks sit at the bubble's foot, clear of the Tapbacks on its top corner.
+                HStack(alignment: .bottom, spacing: Theme.Spacing.s) {
                     if message.sendState == .failed {
                         FailedButton(message: message)
                     }
                     if message.isOwn, let concern = EncryptionCopy.senderDevice(message.senderTrust) {
-                        SenderDeviceMark(label: concern)
+                        SenderDeviceMark(label: concern, trust: message.senderTrust)
                     }
                     BubbleWithTapbacks(message: message, tapback: tapback, readBy: readBy)
                         .overlay(alignment: .leading) {
@@ -55,7 +55,7 @@ struct MessageRowView: View {
                         .liftable(message)
                         #endif
                     if !message.isOwn, let concern = EncryptionCopy.senderDevice(message.senderTrust) {
-                        SenderDeviceMark(label: concern)
+                        SenderDeviceMark(label: concern, trust: message.senderTrust)
                     }
                 }
                 if let thread = message.thread, !context.isThread, let root = message.eventId {
@@ -257,18 +257,43 @@ private struct SlowSendSpinner: View {
     }
 }
 
-/// Beside a message from a device that isn't trusted (unverified, refused or unknown): a small
-/// gray shield on the bubble's outer side, saying what it means to VoiceOver and the pointer.
+/// Beside a message from a device that isn't trusted (unverified, refused or unknown), or one
+/// that came unencrypted into an encrypted conversation: a small filled symbol on the bubble's
+/// outer side. Tapping it (or the pointer resting on it) says what it means.
 private struct SenderDeviceMark: View {
     let label: String
+    let trust: SenderTrust
+
+    @State private var isExplaining = false
+    @ScaledMetric(relativeTo: .subheadline) private var side: CGFloat = 28
 
     var body: some View {
-        Image(systemName: "exclamationmark.shield")
-            .font(.footnote)
-            .imageScale(.small)
-            .foregroundStyle(.secondary)
-            .help(label)
-            .accessibilityLabel(Text(label))
+        Button { isExplaining = true } label: {
+            Image(systemName: symbol)
+                .font(.subheadline)
+                // One solid shape with the "!" cut out reads at this size; tinted layers wash out.
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(trust == .notEncrypted ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                .frame(width: side, height: side)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .popover(isPresented: $isExplaining) {
+            Text(label)
+                .font(.subheadline)
+                .padding(Theme.Spacing.m)
+                .presentationCompactAdaptation(.popover)
+        }
+        .accessibilityLabel(Text(label))
+    }
+
+    private var symbol: String {
+        switch trust {
+        case .notEncrypted: EncryptionLock.notEncryptedSymbol
+        case .untrusted: "xmark.shield.fill"
+        default: "exclamationmark.shield.fill"
+        }
     }
 }
 
@@ -354,3 +379,29 @@ private struct HighlightFlash: View {
             .accessibilityHidden(true)
     }
 }
+
+#if DEBUG
+private func previewMessage(_ text: String, from sender: String, first: Bool = true, reactions: [Reaction] = []) -> TimelineMessage {
+    let span = RichSpan(text: text, bold: false, italic: false, strike: false, code: false, link: nil, linkMismatch: false, mention: nil)
+    return TimelineMessage(
+        id: UUID().uuidString, eventId: nil, senderId: "@\(sender.lowercased()):localhost", senderName: sender, senderAvatarUrl: nil,
+        isOwn: false, timestampMs: 0, content: .text(blocks: [.paragraph(spans: [span])], plain: text, kind: .normal, isJumbo: false),
+        isEdited: false, mentionsMe: false, sendState: .sent, senderTrust: .notApplicable, reactions: reactions, reply: nil,
+        thread: nil, readBy: [], canEdit: false, canReply: true, canForward: true, canRedact: false, isPinned: false,
+        run: RunPosition(isFirst: first, isLast: true), showSender: first, delivery: nil, seen: nil, isHighlighted: false
+    )
+}
+
+#Preview("Group Tapbacks") {
+    let heart = Reaction(key: "❤️", count: 1, isMine: false, senderNames: ["Sam Reyes"])
+    let laugh = Reaction(key: "😂", count: 2, isMine: true, senderNames: ["", "Priya"])
+    VStack(spacing: 0) {
+        MessageRowView(message: previewMessage("Ok", from: "Maya Okafor", reactions: [heart]))
+        MessageRowView(message: previewMessage("See you at 7", from: "Christopher Montgomery", reactions: [heart, laugh]))
+        MessageRowView(message: previewMessage("Bring chalk, the gym ran out last week", from: "Sam Reyes", reactions: [laugh]))
+        MessageRowView(message: previewMessage("No reactions here", from: "Priya Natarajan"))
+    }
+    .environment(AppModel())
+    .environment(ConversationModel(ref: ConversationRef(accountId: "preview", id: "!r:localhost"), focus: .live))
+}
+#endif

@@ -60,7 +60,12 @@ struct AccountRow: View {
                     }
                 }
             } icon: {
-                SettingsIconTile(systemImage: account.symbolName, color: account.tint)
+                // Its own photo, marked with its symbol as its conversations are.
+                AvatarView(name: account.displayName ?? account.displayTitle, seed: account.seed, url: account.avatarUrl, size: 32, account: account.id)
+                    .overlay(alignment: .bottomTrailing) {
+                        AccountBadge(tint: account.tint, symbol: account.symbolName, side: 13)
+                            .offset(x: 3, y: 3)
+                    }
             }
         }
         .accessibilityElement(children: .combine)
@@ -94,9 +99,18 @@ struct AccountPage: View {
                             Text(AccountsCopy.signedOutMessage(account.signOutReason))
                         }
                     }
-                    AccountLookSection(account: account)
                     if account.isSignedIn, account.capabilities.displayName {
-                        Section { DisplayNameRow(account: account) }
+                        Section {
+                            DisplayNameRow(account: account)
+                        } header: {
+                            Text(AccountsCopy.profile)
+                        } footer: {
+                            Text(AccountsCopy.profileFooter)
+                        }
+                    }
+                    // Its description, color and symbol tell accounts apart; one account has nothing to tell apart.
+                    if model.showsOrganize {
+                        AccountLookSection(account: account)
                     }
                     if account.isSignedIn, account.network == .xmpp {
                         Section { ShareContactRow(account: account) }
@@ -108,7 +122,7 @@ struct AccountPage: View {
                     if account.isSignedIn, account.capabilities.blocking {
                         blockedSection(account)
                     }
-                    if account.network == .matrix {
+                    if model.cloud.isActive {
                         CloudSection(account: account)
                     }
                     AccountAboutSection(account: account)
@@ -199,7 +213,8 @@ struct AccountPage: View {
     }
 }
 
-/// How an account looks wherever it's named: its name, color, symbol and category.
+/// How an account looks in Xenia, which only you see: its description, color, symbol and
+/// category.
 struct AccountLookSection: View {
     let account: AccountInfo
 
@@ -208,9 +223,10 @@ struct AccountLookSection: View {
     @FocusState private var naming: Bool
 
     var body: some View {
+        let symbol = Binding(get: { account.symbolName }, set: { save(symbol: $0) })
         Section {
-            LabeledContent(AccountsCopy.name) {
-                TextField(AccountsCopy.name, text: $name, prompt: Text(account.displayName ?? account.address ?? ""))
+            LabeledContent(AccountsCopy.accountDescription) {
+                TextField(AccountsCopy.accountDescription, text: $name, prompt: Text(account.displayName ?? account.address ?? ""))
                     .labelsHidden()
                     .multilineTextAlignment(.trailing)
                     .focused($naming)
@@ -220,14 +236,18 @@ struct AccountLookSection: View {
             LabeledContent(AccountsCopy.color) {
                 ColorChoices(selection: Binding(get: { account.color }, set: { save(color: $0) }))
             }
-            SymbolChoices(
-                symbols: AccountStyle.accountSymbols,
-                tint: account.tint,
-                selection: Binding(get: { account.symbolName }, set: { save(symbol: $0) })
-            )
+            #if os(macOS)
+            LabeledContent(AccountsCopy.symbol) {
+                SymbolMenu(symbols: AccountStyle.accountSymbols, tint: account.tint, selection: symbol)
+            }
+            #else
+            SymbolChoices(symbols: AccountStyle.accountSymbols, tint: account.tint, selection: symbol)
+            #endif
             CategoryPicker(account: account)
         } header: {
-            Text(AccountsCopy.account)
+            Text(AccountsCopy.inXenia)
+        } footer: {
+            Text(AccountsCopy.inXeniaFooter)
         }
         .onAppear { name = account.name }
         .onChange(of: naming) { _, isNaming in if !isNaming { saveName() } }
@@ -257,8 +277,17 @@ struct ColorChoices: View {
     @Binding var selection: UInt32
     @State private var picks = 0
 
+    /// The Mac's swatches are the size of System Settings' accent colors.
+    #if os(macOS)
+    private static let side: CGFloat = 16
+    private static let spacing: CGFloat = Theme.Spacing.xs
+    #else
+    private static let side: CGFloat = 22
+    private static let spacing: CGFloat = Theme.Spacing.xs + 2
+    #endif
+
     var body: some View {
-        HStack(spacing: Theme.Spacing.xs + 2) {
+        HStack(spacing: Self.spacing) {
             ForEach(0..<Theme.personColors.count, id: \.self) { index in
                 let value = UInt32(index)
                 Button {
@@ -267,7 +296,7 @@ struct ColorChoices: View {
                 } label: {
                     Circle()
                         .fill(Theme.personColors[index].gradient)
-                        .frame(width: 22, height: 22)
+                        .frame(width: Self.side, height: Self.side)
                         .padding(3)
                         .overlay {
                             if selection == value {
@@ -325,6 +354,63 @@ struct SymbolChoices: View {
     }
 }
 
+#if os(macOS)
+/// The chosen symbol on its color, as a pop-up: every symbol waits in a grid in a popover, so
+/// the row stays one control wide.
+struct SymbolMenu: View {
+    let symbols: [String]
+    let tint: Color
+    @Binding var selection: String
+    @State private var choosing = false
+
+    private static let cell: CGFloat = 30
+
+    var body: some View {
+        Button {
+            choosing.toggle()
+        } label: {
+            HStack(spacing: Theme.Spacing.xs) {
+                Image(systemName: selection)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 16, height: 16)
+                    .background(tint.gradient, in: .circle)
+                    .contentTransition(.symbolEffect(.replace))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityLabel(Text(AccountsCopy.symbol))
+        .popover(isPresented: $choosing, arrowEdge: .bottom) {
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.fixed(Self.cell), spacing: Theme.Spacing.xs), count: symbols.count > 12 ? 8 : 6),
+                spacing: Theme.Spacing.xs
+            ) {
+                ForEach(symbols, id: \.self) { symbol in
+                    let isSelected = selection == symbol
+                    Button {
+                        selection = symbol
+                        choosing = false
+                    } label: {
+                        Image(systemName: symbol)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(tint))
+                            .frame(width: Self.cell, height: Self.cell)
+                            .background(isSelected ? AnyShapeStyle(tint.gradient) : AnyShapeStyle(.fill.tertiary), in: .circle)
+                            .contentShape(.circle)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(AccountsCopy.symbol))
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(Theme.Spacing.m)
+        }
+    }
+}
+#endif
+
 /// The category an account is in, or none, with New Category… at the end.
 struct CategoryPicker: View {
     let account: AccountInfo
@@ -336,24 +422,64 @@ struct CategoryPicker: View {
     @State private var newName = ""
 
     var body: some View {
-        Menu {
-            Picker(AccountsCopy.category, selection: Binding(
-                get: { account.categoryId },
-                set: { model.setCategory($0, for: account.id) }
-            )) {
-                Text(AccountsCopy.noCategory).tag(String?.none)
-                ForEach(model.organize.categories) { category in
-                    Label(category.name, systemImage: category.symbolName).tag(String?.some(category.id))
+        picker.alert(OrganizeCopy.newCategoryTitle, isPresented: $naming) {
+            TextField(OrganizeCopy.categoryName, text: $newName)
+            Button(OrganizeCopy.cancel, role: .cancel) { newName = "" }
+            Button(AccountsCopy.addCategory) { add() }
+        }
+    }
+
+    private var current: String {
+        model.category(account.categoryId)?.name ?? AccountsCopy.noCategory
+    }
+
+    @ViewBuilder
+    private var choices: some View {
+        Picker(AccountsCopy.category, selection: Binding(
+            get: { account.categoryId },
+            set: { model.setCategory($0, for: account.id) }
+        )) {
+            Text(AccountsCopy.noCategory).tag(String?.none)
+            ForEach(model.organize.categories) { category in
+                Label(category.name, systemImage: category.symbolName).tag(String?.some(category.id))
+            }
+        }
+        .pickerStyle(.inline)
+        Section {
+            Button(AccountsCopy.newCategory, systemImage: "plus") { naming = true }
+        }
+    }
+
+    /// A pop-up button on the Mac, as a form's other choices are; on iPhone the row itself opens
+    /// the menu.
+    @ViewBuilder
+    private var picker: some View {
+        #if os(macOS)
+        // A pop-up button, with New Category… at its foot as Calendar puts Custom….
+        Picker(title ?? AccountsCopy.category, selection: Binding<CategoryChoice>(
+            get: { .category(account.categoryId) },
+            set: { choice in
+                switch choice {
+                case .category(let id): model.setCategory(id, for: account.id)
+                case .new: naming = true
                 }
             }
-            .pickerStyle(.inline)
-            Section {
-                Button(AccountsCopy.newCategory, systemImage: "plus") { naming = true }
+        )) {
+            Text(AccountsCopy.noCategory).tag(CategoryChoice.category(nil))
+            ForEach(model.organize.categories) { category in
+                Label(category.name, systemImage: category.symbolName).tag(CategoryChoice.category(category.id))
             }
+            Divider()
+            Text(AccountsCopy.newCategory).tag(CategoryChoice.new)
+        }
+        .pickerStyle(.menu)
+        #else
+        Menu {
+            choices
         } label: {
             LabeledContent(title ?? AccountsCopy.category) {
                 HStack(spacing: Theme.Spacing.xs) {
-                    Text(model.category(account.categoryId)?.name ?? AccountsCopy.noCategory)
+                    Text(current)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.caption2.weight(.semibold))
                 }
@@ -362,11 +488,12 @@ struct CategoryPicker: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .alert(OrganizeCopy.newCategoryTitle, isPresented: $naming) {
-            TextField(OrganizeCopy.categoryName, text: $newName)
-            Button(OrganizeCopy.cancel, role: .cancel) { newName = "" }
-            Button(AccountsCopy.addCategory) { add() }
-        }
+        #endif
+    }
+
+    private enum CategoryChoice: Hashable {
+        case category(String?)
+        case new
     }
 
     private func add() {
@@ -466,20 +593,18 @@ struct OrganizeSections: View {
                 SettingsIconTile(systemImage: category.symbolName, color: category.tint)
             }
             Spacer()
-            Button(OrganizeCopy.edit) { editing = category }
+            Button(OrganizeCopy.editEllipsis) { editing = category }
         }
         .sheet(item: $editing) { category in
-            VStack(spacing: 0) {
+            MacSheet(width: 420, followsForm: true) {
+                MacSheetHeader(model.category(category.id)?.name ?? category.name)
                 CategoryEditor(categoryID: category.id)
-                Divider()
-                HStack {
-                    Spacer()
-                    Button(OrganizeCopy.done) { editing = nil }
-                        .keyboardShortcut(.defaultAction)
-                }
-                .padding(Theme.Spacing.l)
+                    .macSheetForm()
+            } actions: {
+                Button(OrganizeCopy.done) { editing = nil }
+                    .sheetPrimaryAction()
             }
-            .frame(width: 420, height: 380)
+            .onExitCommand { editing = nil }
         }
         #endif
     }
@@ -532,20 +657,25 @@ struct OrganizeSections: View {
     }
 }
 
-/// Together or By Account, each a small picture of the list it makes.
+/// Together or By Account, each a small picture of the layout it makes. Chosen, a ring follows
+/// the picture's corners an even gap outside it, as System Settings marks its Appearance.
 private struct ModeCard: View {
     let mode: OrganizeMode
     let isSelected: Bool
     let action: () -> Void
 
+    private static let gap: CGFloat = 3
+    private static let ring: CGFloat = 2.5
+
     var body: some View {
         Button(action: action) {
             VStack(spacing: Theme.Spacing.s) {
                 ModePreview(mode: mode)
-                    .frame(width: 78, height: 120)
+                    .padding(Self.gap + Self.ring)
                     .overlay {
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.separator), lineWidth: isSelected ? 2.5 : 1)
+                        RoundedRectangle(cornerRadius: ModePreview.cornerRadius + Self.gap + Self.ring, style: .continuous)
+                            .strokeBorder(.tint, lineWidth: Self.ring)
+                            .opacity(isSelected ? 1 : 0)
                     }
                 Text(AccountsCopy.modeName(mode))
                     .font(.subheadline.weight(isSelected ? .semibold : .regular))
@@ -557,60 +687,176 @@ private struct ModeCard: View {
             }
             .frame(maxWidth: .infinity)
             .contentShape(.rect)
+            .animation(Theme.Motion.flip, value: isSelected)
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
+        // Labeled on the button itself, so VoiceOver and Accessibility Keyboard press it.
         .accessibilityLabel(Text(AccountsCopy.modeName(mode)))
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         #if os(iOS)
         .sensoryFeedback(.selection, trigger: isSelected)
         #endif
     }
 }
 
-/// A list in miniature: rows of faces and lines, wearing account badges when together, under a
-/// row of tabs when by account.
+/// The layout in miniature. On iPhone, a phone: one list wearing account badges, or a page under
+/// the floating account tabs. On the Mac, a window: the sidebar beside the list, or the list
+/// alone with the account tabs at its foot.
 private struct ModePreview: View {
     let mode: OrganizeMode
+
+    #if os(macOS)
+    static let cornerRadius: CGFloat = 9
+    private static let size = CGSize(width: 124, height: 80)
+    #else
+    static let cornerRadius: CGFloat = 14
+    private static let size = CGSize(width: 78, height: 120)
+    #endif
 
     private static let badgeColors: [Color] = [.indigo, .teal, .green, .indigo, .teal]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Capsule().fill(.primary.opacity(0.7)).frame(width: 30, height: 4)
-            ForEach(0..<5, id: \.self) { index in
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(.fill.secondary)
-                        .frame(width: 11, height: 11)
-                        .overlay(alignment: .bottomTrailing) {
-                            if mode == .together {
-                                Circle().fill(Self.badgeColors[index]).frame(width: 5, height: 5)
-                            }
-                        }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Capsule().fill(.fill.secondary).frame(width: 30, height: 3)
-                        Capsule().fill(.fill.tertiary).frame(width: 40, height: 3)
-                    }
+        content
+            .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)
+            .background(.background)
+            .clipShape(.rect(cornerRadius: Self.cornerRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                    .strokeBorder(.separator, lineWidth: 1)
+            }
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        #if os(macOS)
+        HStack(spacing: 0) {
+            if mode == .together {
+                sidebar
+                    .frame(width: 30)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .background(.fill.tertiary)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                if mode == .byAccount { trafficLights.padding(.bottom, 8) } else { Color.clear.frame(height: 11) }
+                rows(4, avatar: 7, spacing: 6, badges: mode == .together)
+                Spacer(minLength: 0)
+                if mode == .byAccount {
+                    tabs(width: 36, height: 7)
+                        .frame(maxWidth: .infinity)
                 }
             }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 5)
+            .frame(width: mode == .together ? 46 : 52)
+            .frame(maxHeight: .infinity)
+            Rectangle().fill(.separator).frame(width: 0.5)
+            conversation
+        }
+        #else
+        VStack(alignment: .leading, spacing: 7) {
+            Capsule().fill(.primary.opacity(0.7)).frame(width: 30, height: 4)
+            rows(mode == .together ? 5 : 4, avatar: 11, spacing: 7, badges: mode == .together)
             Spacer(minLength: 0)
             if mode == .byAccount {
-                HStack(spacing: 4) {
-                    ForEach(0..<3, id: \.self) { index in
-                        Circle().fill(index == 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.fill.secondary)).frame(width: 5, height: 5)
-                    }
+                HStack(spacing: 3) {
+                    tabs(width: 44, height: 11)
+                    Circle().fill(.fill.secondary).frame(width: 11, height: 11)
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(.fill.tertiary, in: .capsule)
                 .frame(maxWidth: .infinity)
             }
         }
         .padding(8)
-        .background(.background, in: .rect(cornerRadius: 14, style: .continuous))
-        .accessibilityHidden(true)
+        #endif
     }
+
+    private func rows(_ count: Int, avatar: CGFloat, spacing: CGFloat, badges: Bool) -> some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            ForEach(0..<count, id: \.self) { index in
+                HStack(spacing: avatar * 0.45) {
+                    Circle()
+                        .fill(.fill.secondary)
+                        .frame(width: avatar, height: avatar)
+                        .overlay(alignment: .bottomTrailing) {
+                            if badges {
+                                Circle().fill(Self.badgeColors[index]).frame(width: avatar * 0.45, height: avatar * 0.45)
+                            }
+                        }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Capsule().fill(.fill.secondary).frame(width: avatar * 2.6, height: max(2, avatar * 0.27))
+                        Capsule().fill(.fill.tertiary).frame(width: avatar * 3.4, height: max(2, avatar * 0.27))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The floating account tabs, the first chosen.
+    private func tabs(width: CGFloat, height: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            ForEach(0..<3, id: \.self) { index in
+                Circle()
+                    .fill(Self.badgeColors[index])
+                    .frame(width: height * 0.4, height: height * 0.4)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background {
+                        if index == 0 { Capsule().fill(.fill.secondary) }
+                    }
+            }
+        }
+        .padding(1.5)
+        .frame(width: width, height: height)
+        .background(.fill.quaternary, in: .capsule)
+        .overlay { Capsule().strokeBorder(.separator, lineWidth: 0.5) }
+    }
+
+    #if os(macOS)
+    private var trafficLights: some View {
+        HStack(spacing: 2.5) {
+            ForEach([Color.red, .yellow, .green], id: \.self) { color in
+                Circle().fill(color.opacity(0.8)).frame(width: 4, height: 4)
+            }
+        }
+    }
+
+    /// All Messages, then an account per row in its color.
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            trafficLights.padding(.bottom, 2)
+            ForEach(0..<4, id: \.self) { index in
+                HStack(spacing: 3) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(index == 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(Self.badgeColors[index]))
+                        .frame(width: 5, height: 5)
+                    Capsule().fill(.fill.secondary).frame(width: 14, height: 2.5)
+                }
+                .padding(.horizontal, 2)
+                .padding(.vertical, 1.5)
+                .background {
+                    if index == 0 { RoundedRectangle(cornerRadius: 2).fill(.fill.secondary) }
+                }
+            }
+        }
+        .padding(5)
+    }
+
+    /// The open conversation: a few bubbles, the last one sent.
+    private var conversation: some View {
+        VStack(spacing: 5) {
+            Spacer(minLength: 0)
+            Capsule().fill(.fill.secondary).frame(width: 26, height: 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Capsule().fill(.fill.secondary).frame(width: 18, height: 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Capsule().fill(.tint).frame(width: 24, height: 6)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            Capsule().fill(.fill.tertiary).frame(height: 7)
+                .padding(.top, 2)
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    #endif
 }
 
 /// A category: its name, color and symbol, and deleting it.
@@ -633,12 +879,19 @@ struct CategoryEditor: View {
                             model.updateCategory(XeniaCore.Category(id: category.id, name: category.name, color: color, symbol: category.symbol))
                         }))
                     }
-                    SymbolChoices(symbols: AccountStyle.categorySymbols, tint: category.tint, selection: Binding(
+                    let symbol = Binding(
                         get: { category.symbolName },
                         set: { symbol in
                             model.updateCategory(XeniaCore.Category(id: category.id, name: category.name, color: category.color, symbol: symbol))
                         }
-                    ))
+                    )
+                    #if os(macOS)
+                    LabeledContent(AccountsCopy.symbol) {
+                        SymbolMenu(symbols: AccountStyle.categorySymbols, tint: category.tint, selection: symbol)
+                    }
+                    #else
+                    SymbolChoices(symbols: AccountStyle.categorySymbols, tint: category.tint, selection: symbol)
+                    #endif
                 }
                 Section {
                     Button(AccountsCopy.deleteCategory, role: .destructive) { confirmingDelete = true }

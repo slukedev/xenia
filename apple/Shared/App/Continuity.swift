@@ -145,36 +145,68 @@ extension SpokenPerson {
     }
 }
 
-/// Tells the system who you write to, so the share sheet and Siri suggest Xenia conversations.
-/// Built as the communication notifications build theirs (the room as the conversation, people
-/// by their Matrix IDs), so incoming and outgoing line up. Names and IDs only, never the words.
+/// Tells the system who you write to, so the share sheet and Siri suggest Xenia conversations,
+/// with their faces when they're on this device. Built as the communication notifications build
+/// theirs (the room as the conversation, people by their Matrix IDs), so incoming and outgoing
+/// line up. Names, IDs and faces only, never the words.
 enum MessageDonation {
     private static let log = Logger(subsystem: "dev.xenia.matrix", category: "donations")
+    private static let imagePixels: UInt32 = 360
     /// Enough people to draw a group; its name says the rest.
     private static let groupRecipients = 8
 
     static func donate(sendingTo room: ConversationSummary, members: [Member]) {
-        guard !room.isInvite else { return }
-        let recipients: [INPerson] = if room.isDirect {
-            [person(id: room.dmUserId ?? room.id, name: room.name)]
-        } else {
-            members.filter { !$0.isYou && !$0.isInvited }.prefix(groupRecipients).map { person(id: $0.userId, name: $0.name) }
-        }
-        let intent = INSendMessageIntent(
-            recipients: recipients,
-            outgoingMessageType: .outgoingMessageText,
-            content: nil,
-            speakableGroupName: room.isDirect ? nil : INSpeakableString(spokenPhrase: room.name),
-            conversationIdentifier: room.ref.key,
-            serviceName: nil,
-            sender: nil,
-            attachments: nil
-        )
-        let interaction = INInteraction(intent: intent, response: nil)
-        interaction.direction = .outgoing
-        // So leaving the conversation can take its suggestions away.
-        interaction.groupIdentifier = room.ref.key
+        guard !room.isInvite, !AppGroup.isAppLockOn else { return }
+        let indexedFace = ConversationIndex.faces[room.ref.key]
+        let roomAvatar = room.avatarUrl
+        let isDirect = room.isDirect
+        let others = members.filter { !$0.isYou && !$0.isInvited }.prefix(groupRecipients).map { ($0.userId, $0.name) }
+        let dmID = room.dmUserId ?? room.id
+        let roomName = room.name
+        let groupName = isDirect ? nil : INSpeakableString(spokenPhrase: room.name)
+        let key = room.ref.key
+        let account = XeniaAppDelegate.model?.account(room.accountId)
+        let messenger = XeniaAppDelegate.model?.messenger
         Task {
+            // Sent as the account the conversation is in, with that account's own photo.
+            var photo: Data?
+            if let account, let url = account.avatarUrl, let messenger {
+                photo = try? await messenger.loadAvatar(accountId: account.id, url: url, sizePx: Self.imagePixels)
+            }
+            // The share sheet's suggestion wants a sharp face: 360 px, as Apple asks.
+            var faceData = indexedFace
+            if let url = roomAvatar, let messenger, let account {
+                faceData = (try? await messenger.loadAvatar(accountId: account.id, url: url, sizePx: Self.imagePixels)) ?? indexedFace
+            }
+            let face = faceData.map { INImage(imageData: $0) }
+            let recipients: [INPerson] = isDirect
+                ? [person(id: dmID, name: roomName, image: face)]
+                : others.map { person(id: $0.0, name: $0.1) }
+            let me = INPerson(
+                personHandle: INPersonHandle(value: account?.address, type: .unknown),
+                nameComponents: nil, displayName: account?.displayName, image: photo.map { INImage(imageData: $0) },
+                contactIdentifier: nil, customIdentifier: nil, isMe: true, suggestionType: .none
+            )
+            let intent = INSendMessageIntent(
+                recipients: recipients,
+                outgoingMessageType: .outgoingMessageText,
+                content: nil,
+                speakableGroupName: groupName,
+                conversationIdentifier: key,
+                serviceName: nil,
+                sender: me,
+                attachments: nil
+            )
+            #if os(iOS)
+            // The share sheet's suggestions show the room's own photo, not a grid of its members.
+            if !isDirect, let face {
+                intent.setImage(face, forParameterNamed: \.speakableGroupName)
+            }
+            #endif
+            let interaction = INInteraction(intent: intent, response: nil)
+            interaction.direction = .outgoing
+            // So leaving the conversation can take its suggestions away.
+            interaction.groupIdentifier = key
             do {
                 try await interaction.donate()
             } catch {
@@ -195,12 +227,12 @@ enum MessageDonation {
         try? await INInteraction.deleteAll()
     }
 
-    private static func person(id: String, name: String) -> INPerson {
+    private static func person(id: String, name: String, image: INImage? = nil) -> INPerson {
         INPerson(
             personHandle: INPersonHandle(value: id, type: .unknown),
             nameComponents: nil,
             displayName: name,
-            image: nil,
+            image: image,
             contactIdentifier: nil,
             customIdentifier: id
         )

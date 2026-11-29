@@ -300,6 +300,9 @@ test('the endpoint takes only JSON, and a broken body is a bad request', async (
     assert.equal((await call(broken)).code, 400);
     assert.equal((await call({ body: '{"notification":' })).code, 400);
     assert.equal((await call({ body: push([null]) })).code, 400);
+    const huge = push([device()], { padding: 'x'.repeat(70 * 1024) });
+    assert.equal((await call({ body: JSON.stringify(huge) })).code, 413);
+    assert.equal((await call({ headers: { 'content-type': 'application/json', 'content-length': '70000' }, body: push([device()]) })).code, 413);
   } finally {
     process.env = saved;
   }

@@ -10,6 +10,7 @@ use std::{
 use async_trait::async_trait;
 
 use super::*;
+use crate::lists::ListState;
 use crate::{
     accounts::{registry::REGISTRY_KEY, tests::Secrets},
     content::Body,
@@ -231,7 +232,7 @@ impl NetworkAccount for Fake {
         self.record(format!("load_avatar {url}"));
         Ok(self.id.as_str().as_bytes().to_vec())
     }
-    async fn load_thumbnail(&self, _: String, _: u32, _: u32) -> Result<Vec<u8>> {
+    async fn load_thumbnail(&self, _: String, _: u32, _: u32, _: bool) -> Result<Vec<u8>> {
         Ok(Vec::new())
     }
     async fn load_media(&self, _: String) -> Result<Vec<u8>> {
@@ -318,6 +319,8 @@ impl SearchEngine for FakeSearch {
             text: self.query.clone(),
             // The second account's hit is newer.
             timestamp_ms: i64::from(self.account.as_str().as_bytes()[35]),
+            score: 0,
+            snippet: Vec::new(),
         }]))
     }
     fn cancel(&self) {}
@@ -332,13 +335,15 @@ impl SearchEngine for FakeSearch {
 struct Heard {
     accounts: Mutex<Vec<Vec<AccountInfo>>>,
     lists: Mutex<Vec<ListState>>,
+    mirror: Mutex<crate::lists::ListMirror>,
 }
 
 impl MessengerListener for Heard {
     fn on_accounts_changed(&self, accounts: Vec<AccountInfo>) {
         self.accounts.lock().unwrap().push(accounts);
     }
-    fn on_list_changed(&self, state: ListState) {
+    fn on_lists_changed(&self, change: crate::lists::ListChange) {
+        let state = self.mirror.lock().unwrap().apply(change);
         self.lists.lock().unwrap().push(state);
     }
     fn on_incoming_message(&self, _: IncomingMessage) {}
@@ -414,6 +419,7 @@ impl Device {
             user_agent: String::new(),
             default_server: "example.org".into(),
             srv_resolver: None,
+            index_dir: None,
         };
         let fakes = Arc::clone(&self.fakes);
         let factory: EngineFactory = Arc::new(move |record, cx| {
@@ -846,4 +852,39 @@ async fn pausing_holds_for_every_account() {
     messenger.resume().await;
     assert_eq!(device.fake(2).calls(), ["pause", "restore", "resume"]);
     assert!(device.secrets.get(REGISTRY_KEY).is_some());
+}
+
+#[tokio::test]
+async fn an_xmpp_accounts_password_is_offered_by_account_not_by_key() {
+    let device = Device::with_accounts(&[1]);
+    let jid = xenia_xmpp::BareJid::new("sam@example.org").expect("jid");
+    let stored = crate::networks::xmpp::session::StoredXmpp::new(&jid);
+    crate::networks::xmpp::session::save(device.secrets.as_ref(), &id(2), &stored).expect("saved");
+    device.secrets.save(xenia_xmpp::AccountConfig::password_key_for(&jid), "hunter2".into());
+    let messenger = device.messenger();
+    assert_eq!(messenger.xmpp_password(id(2)).await.as_deref(), Some("hunter2"));
+    assert_eq!(messenger.xmpp_password(id(1)).await, None, "a Matrix account has none");
+}
+
+#[tokio::test]
+async fn new_message_opens_a_chat_for_one_person_and_a_group_for_several() {
+    let device = Device::with_accounts(&[1]);
+    let messenger = device.messenger();
+    messenger.clone().start().await;
+    let hello = || Some(crate::text::compose_message("hi".into(), Vec::new()));
+
+    let chat = messenger.start_conversation(id(1), vec!["@sam:x".into()], None, hello()).await.expect("a chat");
+    assert_eq!(chat.conversation.id, "!dm-@sam:x");
+    assert!(chat.sent);
+
+    let group = messenger
+        .start_conversation(id(1), vec!["@sam:x".into(), "@maya:x".into()], Some("Trip".into()), hello())
+        .await
+        .expect("a group");
+    assert_eq!(group.conversation.id, "!group-Trip");
+    let sends: Vec<String> = device.fake(1).calls().into_iter().filter(|c| c.starts_with("send_message")).collect();
+    assert_eq!(sends, vec!["send_message !dm-@sam:x", "send_message !group-Trip"]);
+
+    let nobody = messenger.start_conversation(id(1), Vec::new(), None, hello()).await;
+    assert_eq!(nobody, Err(XeniaError::NotFound));
 }

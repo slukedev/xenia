@@ -121,7 +121,8 @@ struct EverythingResultsTests {
     private static func hit(_ eventID: String, _ text: String) -> MessageHit {
         MessageHit(
             accountId: "a", roomId: "!room:localhost", eventId: eventID, senderId: "@maya:localhost", senderName: "Maya",
-            senderAvatarUrl: nil, isOwn: false, body: .text(text: text), text: text, timestampMs: 0
+            senderAvatarUrl: nil, isOwn: false, body: .text(text: text), text: text, timestampMs: 0,
+            score: 0, snippet: [TextMark(text: text, isMatch: false)]
         )
     }
 }

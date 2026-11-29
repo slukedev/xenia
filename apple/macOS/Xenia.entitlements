@@ -25,6 +25,7 @@
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)dev.xenia.shared</string>
+		<string>$(AppIdentifierPrefix)dev.xenia.accounts</string>
 	</array>
 </dict>
 </plist>

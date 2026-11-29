@@ -92,6 +92,10 @@ pub struct AccountCapabilities {
     /// matrix.to and matrix: links.
     pub matrix_links: bool,
     pub push: bool,
+    /// The server can host new groups (XMPP: it has a group chat service), so New Group can say
+    /// so before anything is sent.
+    #[uniffi(default = true)]
+    pub group_service_available: bool,
 }
 
 /// A device or key of someone in an encrypted conversation, for checking who can read it.
@@ -191,6 +195,10 @@ pub(crate) trait NetworkAccount: Send + Sync {
     fn conversations(&self) -> Arc<Vec<ConversationSummary>>;
     /// Media and saved files this account keeps on the device, in bytes.
     async fn storage_bytes(&self) -> u64;
+    /// The largest file the server takes, in bytes, when it says.
+    async fn upload_limit(&self) -> Option<u64> {
+        None
+    }
     async fn clear_media_cache(&self) -> Result<()>;
 
     // MARK: Conversations
@@ -215,6 +223,11 @@ pub(crate) trait NetworkAccount: Send + Sync {
     async fn set_name(&self, id: String, name: String) -> Result<()>;
     async fn set_topic(&self, id: String, topic: String) -> Result<()>;
     async fn members(&self, id: String) -> Result<Vec<Member>>;
+    /// Joined and invited members as this device already knows them, without asking the
+    /// server; `None` when it doesn't know them yet.
+    async fn known_members(&self, _id: String) -> Option<Vec<Member>> {
+        None
+    }
     async fn load_draft(&self, id: String, thread_root: Option<String>) -> Option<String>;
     async fn save_draft(&self, id: String, thread_root: Option<String>, text: String);
     /// Sends without opening the conversation (a reply from a notification).
@@ -271,7 +284,8 @@ pub(crate) trait NetworkAccount: Send + Sync {
     // MARK: Media
 
     async fn load_avatar(&self, url: String, size_px: u32) -> Result<Vec<u8>>;
-    async fn load_thumbnail(&self, source: String, width_px: u32, height_px: u32) -> Result<Vec<u8>>;
+    /// `force`: the person asked for it, so it loads even when it wouldn't by itself.
+    async fn load_thumbnail(&self, source: String, width_px: u32, height_px: u32, force: bool) -> Result<Vec<u8>>;
     async fn load_media(&self, source: String) -> Result<Vec<u8>>;
     async fn save_media(&self, source: String, filename: String) -> Result<String>;
     async fn link_preview(&self, _url: String) -> Result<Option<LinkPreview>> {

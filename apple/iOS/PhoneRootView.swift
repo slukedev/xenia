@@ -31,28 +31,40 @@ struct PhoneRootView: View {
         let source = source
         NavigationStack(path: $navigation.path) {
             Group {
-                if !search.trimmed.isEmpty {
-                    SearchResultsList(search: search) { ref, eventID in
-                        navigation.path.append(eventID.map { .message(ref, eventID: $0) } ?? .conversation(ref))
-                    }
-                } else if isPaged {
+                if isPaged {
+                    // The tab bar's button is the way in: scrolling the pages never pulls a field
+                    // down, and the pages keep their places under the results.
                     AccountPager(pager: pager, isSearching: $isSearching)
+                        .overlay {
+                            if isSearching {
+                                ZStack {
+                                    Color.clear.allowsHitTesting(false)
+                                    if !search.trimmed.isEmpty { searchResults }
+                                }
+                                .searchable(text: $search.query, isPresented: $isSearching, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search")
+                            }
+                        }
+                } else if !search.trimmed.isEmpty {
+                    searchResults
                 } else {
                     ConversationListView(source: source) {
-                        VStack(spacing: Theme.Spacing.m) {
-                            if !model.organize.categories.isEmpty {
-                                CategoryBar()
+                        // Only with something in it: an empty row would still take a row's height.
+                        if !model.organize.categories.isEmpty || model.query.filter != .all || model.query.kind != nil {
+                            VStack(spacing: Theme.Spacing.m) {
+                                if !model.organize.categories.isEmpty {
+                                    CategoryBar()
+                                }
+                                FilterChips()
                             }
-                            FilterChips()
+                            .animation(Theme.Motion.row, value: model.query)
                         }
-                        .animation(Theme.Motion.row, value: model.query)
                     }
                 }
             }
             .navigationTitle(title)
             .navigationSubtitle(subtitle(for: source) ?? "")
             .toolbarTitleDisplayMode(isPaged && search.trimmed.isEmpty ? .inline : .automatic)
-            .searchable(text: $search.query, isPresented: $isSearching, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search")
+            .modifier(ScrollRevealedSearch(isOn: !isPaged, query: $search.query, isPresented: $isSearching))
             .task(id: search.query) { await search.run(model: model) }
             .toolbar { ListToolbar(source: source, isPaged: isPaged && search.trimmed.isEmpty, pager: pager) }
             .navigationDestination(for: Route.self) { route in
@@ -77,6 +89,10 @@ struct PhoneRootView: View {
             if !query.isEmpty { search.query = query }
             isSearching = true
         }
+        // Off to a conversation with nothing typed: the field has done its job.
+        .onChange(of: navigation.path.isEmpty) { _, isEmpty in
+            if !isEmpty, search.trimmed.isEmpty { isSearching = false }
+        }
         .onChange(of: model.navigation.page) { _, page in savedPage = page ?? "" }
         .onChange(of: model.navigation.category) { _, category in savedCategory = category ?? "" }
         .onAppear {
@@ -97,6 +113,12 @@ struct PhoneRootView: View {
         }
     }
 
+    private var searchResults: some View {
+        SearchResultsList(search: search) { ref, eventID in
+            model.navigation.path.append(eventID.map { .message(ref, eventID: $0) } ?? .conversation(ref))
+        }
+    }
+
     private var title: String {
         if isPaged, let account = model.account(model.navigation.page) ?? model.accounts.first {
             return account.displayTitle
@@ -107,6 +129,21 @@ struct PhoneRootView: View {
     private func subtitle(for source: ListSource) -> String? {
         guard let notice = model.connectionNotice(for: source) else { return nil }
         return AccountsCopy.connection(notice.state, account: notice.account?.displayTitle)
+    }
+}
+
+/// Together, where there's no search button: the field waits above the list, as in Messages.
+private struct ScrollRevealedSearch: ViewModifier {
+    let isOn: Bool
+    @Binding var query: String
+    @Binding var isPresented: Bool
+
+    func body(content: Content) -> some View {
+        if isOn {
+            content.searchable(text: $query, isPresented: $isPresented, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search")
+        } else {
+            content
+        }
     }
 }
 
@@ -133,7 +170,8 @@ private struct ListToolbar: ToolbarContent {
             Button {
                 model.navigation.sheet = .settings
             } label: {
-                if let account = model.accounts.first {
+                // Each account has its own photo: the page's account, or the only one.
+                if let account = source.accountID.flatMap(model.account) ?? (model.hasSeveralAccounts ? nil : model.accounts.first) {
                     AvatarView(name: account.displayName ?? account.displayTitle, seed: account.seed, url: account.avatarUrl, size: 30, account: account.id)
                         .overlay(alignment: .bottomTrailing) {
                             if needsAttention {
@@ -143,6 +181,12 @@ private struct ListToolbar: ToolbarContent {
                         }
                 } else {
                     Image(systemName: "person.crop.circle")
+                        .overlay(alignment: .bottomTrailing) {
+                            if needsAttention {
+                                Circle().fill(.orange).frame(width: 9, height: 9)
+                                    .overlay { Circle().strokeBorder(.background, lineWidth: 1.5) }
+                            }
+                        }
                 }
             }
             .accessibilityLabel(Text("Settings"))
@@ -182,7 +226,12 @@ private struct RouteView: View {
                     if navigation.path.last == .info(ref) { navigation.path.removeLast() }
                     navigation.threadsConversation = ref
                 },
-                openSearch: { model.navigation.path.append(.search(ref)) }
+                openSearch: { model.navigation.path.append(.search(ref)) },
+                openMentions: {
+                    let navigation = model.navigation
+                    if navigation.path.last == .info(ref) { navigation.path.removeLast() }
+                    navigation.mentionsConversation = ref
+                }
             )
             .environment(\.accountID, ref.accountId)
         case .search(let ref):
@@ -232,7 +281,7 @@ private struct PhoneConversationScreen: View {
                 }
             }
             if room?.isInvite != true {
-                if account?.capabilities.threads == true {
+                if account?.capabilities.threads == true, room?.hasThreads == true, model.preferences.showsThreadsButton {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("Threads", systemImage: "bubble.left.and.text.bubble.right") {
                             model.navigation.threadsConversation = ref
@@ -240,8 +289,7 @@ private struct PhoneConversationScreen: View {
                         .accessibilityLabel(Text("Show All Threads"))
                     }
                 }
-                // In a chat with one person, every message is to you: nothing to list.
-                if room?.isDm != true, account?.capabilities.mentionsList == true {
+                if room?.hasMentionsList == true, account?.capabilities.mentionsList == true, model.preferences.showsMentionsButton {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { showingMentions = true } label: {
                             MentionsButtonLabel(unread: room?.mentionCount ?? 0)
@@ -282,6 +330,12 @@ private struct PhoneConversationScreen: View {
             EncryptionSummary(ref: ref)
                 .presentationDetents([.medium, .large])
         }
+        // Mentions chosen in Details, once it has gone back here.
+        .onChange(of: model.navigation.mentionsConversation, initial: true) { _, chosen in
+            guard chosen == ref else { return }
+            model.navigation.mentionsConversation = nil
+            showingMentions = true
+        }
         .continuesOnOtherDevices(room)
         .onAppear { model.pushNotificationContext() }
     }
@@ -301,6 +355,11 @@ private struct PhoneConversationScreen: View {
 /// As in Messages: the photo, and under it the name on a little glass pill, so it reads over
 /// bubbles scrolling beneath. The photo and name open Details; the lock on the pill, closed or
 /// open, opens the conversation's encryption.
+///
+/// It stays 41 points tall at every text size, clear of the bar's 44-point edges: the bar clips
+/// its title during pushes and swipes back, and a photo touching its top loses its top edge. The
+/// name is a fixed size, as bar titles are; larger text sizes read it through the large content
+/// viewer.
 private struct ConversationHeader: View {
     let room: ConversationSummary?
     let encryption: EncryptionState?
@@ -309,17 +368,13 @@ private struct ConversationHeader: View {
 
     @Environment(AppModel.self) private var model
 
+    private static let avatar: CGFloat = 28
+    private static let pill: CGFloat = 17
+    private static let overlap: CGFloat = 4
+
     var body: some View {
-        VStack(spacing: -4) {
-            if let room {
-                Button(action: openDetails) {
-                    ConversationAvatar(room: room, size: Theme.Metrics.headerAvatar + 8)
-                        .environment(\.showsAccountBadges, model.hasSeveralAccounts)
-                }
-                .buttonStyle(.plain)
-                .accessibilityHidden(true)
-                .zIndex(1)
-            }
+        // The pill first and the photo over it, so the photo's account badge covers the pill.
+        ZStack(alignment: .top) {
             HStack(spacing: 0) {
                 if let lock = EncryptionLock(encryption) {
                     Button(action: openEncryption) {
@@ -328,17 +383,18 @@ private struct ConversationHeader: View {
                             .foregroundStyle(lock.tint)
                             .padding(.leading, 8)
                             .padding(.trailing, 3)
-                            .padding(.vertical, 3)
+                            .frame(maxHeight: .infinity)
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(Text(lock.label))
                     .accessibilityHint(Text(EncryptionCopy.title))
+                    .accessibilityShowsLargeContentViewer()
                 }
                 Button(action: openDetails) {
                     HStack(spacing: 3) {
                         Text(room?.name ?? "")
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .lineLimit(1)
                         Image(systemName: "chevron.forward")
                             .font(.system(size: 8, weight: .bold))
@@ -346,15 +402,29 @@ private struct ConversationHeader: View {
                     }
                     .padding(.leading, EncryptionLock(encryption) == nil ? 8 : 0)
                     .padding(.trailing, 8)
-                    .padding(.vertical, 3)
+                    .frame(maxHeight: .infinity)
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("\(room?.name ?? ""), Details"))
+                .accessibilityShowsLargeContentViewer {
+                    Text(room?.name ?? "")
+                }
             }
+            .frame(height: Self.pill)
             .foregroundStyle(.primary)
             .glassEffect(.regular, in: .capsule)
+            .padding(.top, room == nil ? 0 : Self.avatar - Self.overlap)
+            if let room {
+                Button(action: openDetails) {
+                    ConversationAvatar(room: room, size: Self.avatar)
+                        .environment(\.showsAccountBadges, model.hasSeveralAccounts)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHidden(true)
+            }
         }
         .frame(maxWidth: 220)
+        .dynamicTypeSize(...DynamicTypeSize.large)
     }
 }

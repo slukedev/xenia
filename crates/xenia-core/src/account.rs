@@ -152,6 +152,12 @@ impl MatrixAccount {
 }
 
 impl MatrixAccount {
+    /// The largest file the server takes, in bytes, when it says.
+    pub(crate) async fn upload_limit(&self) -> Option<u64> {
+        let core = self.core().await.ok()?;
+        run(async move { upload_limit(&core.client).await }).await
+    }
+
     // MARK: Storage
 
     /// Downloaded media in the SDK's media store, plus files saved for Quick Look and sharing.
@@ -316,6 +322,11 @@ pub(crate) async fn change_avatar(client: &Client, mimetype: &str, data: Vec<u8>
     }
     remember_avatar(client, Some(url.as_str())).await;
     Ok(url.to_string())
+}
+
+/// The server's upload limit from its media config; `None` when it can't be read or sets none.
+pub(crate) async fn upload_limit(client: &Client) -> Option<u64> {
+    client.load_or_fetch_max_upload_size().await.ok().map(u64::from)
 }
 
 /// Uploads to the media repository and returns the new `mxc://` URL.
@@ -535,6 +546,19 @@ pub(crate) mod tests {
             let url = block_on_foreign(run(async move { change_avatar(&client, "image/jpeg", vec![1, 2]).await }));
             assert_eq!(url, Ok("mxc://localhost/new".to_owned()), "{config:?}");
             assert!(server.asked(&format!("PUT {MY_AVATAR}")));
+        }
+    }
+
+    #[test]
+    fn the_upload_limit_is_the_servers_or_none() {
+        for (body, expected) in [(r#"{"m.upload.size":52428800}"#, Some(52_428_800)), ("{}", None)] {
+            let server = MockServer::start(move |method, path| match (method, path) {
+                ("GET", MEDIA_CONFIG) => (200, body.to_owned()),
+                _ => not_found(),
+            });
+            let client = signed_in(&server);
+            let limit = block_on_foreign(run(async move { upload_limit(&client).await }));
+            assert_eq!(limit, expected, "{body}");
         }
     }
 

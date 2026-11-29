@@ -156,3 +156,63 @@ async fn xenia_and_gajim_talk_omemo_2_over_a_real_server() {
         alice.wait_for_message("the refused downgrade", &gajim.jid, |m| m.encryption.is_some_and(|e| e.failed)).await;
     assert!(refused.body.is_none());
 }
+
+/// How many messages from `from` `client` has, and how many of them didn't decrypt.
+async fn counts(client: &Client, from: &BareJid) -> (usize, usize) {
+    let page = client.account.messages(from, None, 1000).await.expect("page");
+    let failed = page.messages.iter().filter(|m| m.encryption.is_some_and(|e| e.failed)).count();
+    (page.messages.len(), failed)
+}
+
+async fn wait_for_count(client: &mut Client, from: &BareJid, count: usize) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while counts(client, from).await.0 < count {
+        assert!(tokio::time::Instant::now() < deadline, "only {:?} of {count} arrived", counts(client, from).await);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), client.events.recv()).await;
+    }
+}
+
+// OMEMO 0.3 the way Conversations and Monal speak it (python-oldmemo, a separate
+// implementation), to my phone and my Mac: the phone away, its notification extension opening
+// the same store, long one-sided runs. Every message decrypts on both devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn omemo_0_3_from_another_implementation_reaches_both_my_devices_through_a_day() {
+    let server = quark_or_skip!();
+    let Some(mut gajim) = Gajim::start(&server, "gajim").await else { return };
+    server.create_user("alice").await;
+    let phone_dir = server.dir.path().join("alice-phone");
+    let mut phone = server.connect_in("alice", &phone_dir).await;
+    befriend(&mut phone, &gajim.jid).await;
+    let mut mac = server.connect_device("alice", "alice-mac").await;
+    let (alice, peer) = (phone.jid(), gajim.jid.clone());
+    let mut sent = 0;
+    for i in 0..10 {
+        gajim.send(&alice, "0.3", &format!("hi {i}")).await;
+        sent += 1;
+    }
+    wait_for_count(&mut phone, &peer, sent).await;
+    wait_for_count(&mut mac, &peer, sent).await;
+
+    phone.account.pause().await;
+    for i in 0..60 {
+        gajim.send(&alice, "0.3", &format!("while the phone sleeps {i}")).await;
+        sent += 1;
+    }
+    wait_for_count(&mut mac, &peer, sent).await;
+    let extension = server.connect_in("alice", &phone_dir).await;
+    let mut ext = Client { account: extension.account.clone(), events: extension.account.subscribe() };
+    wait_for_count(&mut ext, &peer, sent).await;
+    extension.account.disconnect().await;
+    drop((ext, extension));
+    for i in 0..5 {
+        gajim.send(&alice, "0.3", &format!("after the push {i}")).await;
+        sent += 1;
+    }
+    phone.account.resume();
+    phone.wait_connected().await;
+    for client in [&mut phone, &mut mac] {
+        wait_for_count(client, &peer, sent).await;
+        let (count, failed) = counts(client, &peer).await;
+        assert_eq!(failed, 0, "{failed} of {count} didn't decrypt");
+    }
+}

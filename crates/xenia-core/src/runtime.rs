@@ -8,15 +8,31 @@ use tokio::runtime::Runtime;
 /// which knows nothing about Tokio, so every exported async function hands its work to this
 /// runtime and awaits the result. Long-lived tasks (sync, list streams) are spawned here too.
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("xenia-core")
+        .worker_threads(worker_threads(cores))
+        .max_blocking_threads(MAX_BLOCKING_THREADS)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         // Parsing HTML from other people's messages recurses through the elements; the default
         // 2 MiB leaves little room for a hostile one. Reserved, not used, until needed.
         .thread_stack_size(8 * 1024 * 1024)
         .build()
         .expect("the Tokio runtime starts")
 });
+
+/// A messenger mostly waits on the network: a few workers keep the UI fed, and Tokio's default
+/// (one per core, 16 on a large Mac) only adds threads and wakeups.
+fn worker_threads(cores: usize) -> usize {
+    cores.clamp(2, 4)
+}
+
+/// SQLite, file and index work runs on blocking threads. Tokio allows 512, and bursts at launch
+/// (every room's stores read at once) left dozens of idle threads with 8 MiB stacks reserved.
+/// Past this, blocking work queues instead: each piece is short, and more threads than cores
+/// only take turns on them.
+const MAX_BLOCKING_THREADS: usize = 8;
 
 /// Runs `future` on Xenia's runtime and waits for it from any executor.
 pub(crate) async fn run<F, T>(future: F) -> T

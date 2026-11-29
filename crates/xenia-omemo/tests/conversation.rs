@@ -249,3 +249,35 @@ async fn own_device_list_update_adds_us_and_keeps_everyone_else() {
     let fresh = alice.own_device_list_update(None).expect("creates");
     assert_eq!(fresh.devices.len(), 1);
 }
+
+// One message that failed to decrypt rebuilt the session by deleting it: every message the
+// other device had already sent under it then failed too, each asking for another rebuild.
+#[tokio::test]
+async fn a_rebuild_keeps_reading_what_was_already_on_its_way() {
+    let directory = Directory::default();
+    let alice = device("alice@example.org", &directory).await;
+    let bob = device("bob@example.net", &directory).await;
+    read(&bob, &alice, &send(&alice, &[&bob], &[], "hello", &directory).await).await;
+    read(&alice, &bob, &send(&bob, &[&alice], &[], "hi", &directory).await).await;
+    let in_flight: Vec<_> = {
+        let mut sent = Vec::new();
+        for text in ["one", "two", "three"] {
+            sent.push(send(&alice, &[&bob], &[], text, &directory).await);
+        }
+        sent
+    };
+
+    let repair = bob
+        .rebuild_session(alice.own_jid(), alice.device_id(), &directory)
+        .await
+        .expect("rebuilds")
+        .expect("not in cooldown");
+    assert_eq!(key_for(&repair.encrypted, &alice), Some(true), "a new session, announced");
+    for (message, text) in in_flight.iter().zip(["one", "two", "three"]) {
+        assert_eq!(read(&bob, &alice, message).await, text);
+    }
+    let received = alice.decrypt(bob.own_jid(), &repair.encrypted).await.expect("alice takes the new session");
+    assert!(received.new_session);
+    assert_eq!(read(&bob, &alice, &send(&alice, &[&bob], &[], "after", &directory).await).await, "after");
+    assert_eq!(read(&alice, &bob, &send(&bob, &[&alice], &[], "and back", &directory).await).await, "and back");
+}

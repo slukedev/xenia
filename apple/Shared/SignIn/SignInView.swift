@@ -25,23 +25,114 @@ struct AddAccountSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
+    #if os(macOS)
+    @State private var network: Network?
+    #endif
+
     var body: some View {
-        NavigationStack {
-            AddAccountView(isWelcome: false) { account in
-                dismiss()
-                model.navigation.page = account.id
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel) { dismiss() }
-                }
+        #if os(macOS)
+        // Pages in place of a navigation stack, whose title band and bottom bar a Mac sheet
+        // doesn't want; Back returns to the networks.
+        Group {
+            if let network {
+                SignInForm(network: network, done: added)
+                    .environment(\.pageIsShown, Binding(get: { self.network != nil }, set: { if !$0 { self.network = nil } }))
+            } else {
+                MacNetworkChooser { network = $0 }
             }
         }
-        #if os(macOS)
-        .frame(width: 460, height: 520)
+        .environment(\.closeSheet, dismiss)
+        .macSheetSize()
+        #else
+        NavigationStack {
+            AddAccountView(isWelcome: false, added: added)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel", role: .cancel) { dismiss() }
+                    }
+                }
+        }
         #endif
     }
+
+    private func added(_ account: AccountInfo) {
+        dismiss()
+        model.navigation.page = account.id
+    }
 }
+
+/// A new account's sign-in form for its network.
+private struct SignInForm: View {
+    let network: Network
+    let done: (AccountInfo) -> Void
+
+    var body: some View {
+        switch network {
+        case .matrix: MatrixSignInForm(form: SignInModel(server: AppEnvironment.defaultServer), done: done)
+        case .xmpp: XMPPSignInForm(form: XMPPSignInModel(), done: done)
+        }
+    }
+}
+
+#if os(macOS)
+/// Add Account's first page on the Mac: the networks as rows, as Internet Accounts lists them.
+private struct MacNetworkChooser: View {
+    let choose: (Network) -> Void
+
+    @Environment(\.closeSheet) private var closeSheet
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            MacSheetHeader(AccountsCopy.addAccount)
+            VStack(spacing: 0) {
+                ForEach([Network.matrix, .xmpp], id: \.self) { network in
+                    if network != .matrix {
+                        Divider().padding(.leading, Theme.Spacing.m + 32 + Theme.Spacing.m)
+                    }
+                    NetworkRow(network: network) { choose(network) }
+                }
+            }
+            .background(.fill.quaternary, in: .rect(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, MacSheetMetrics.margin)
+            .padding(.top, Theme.Spacing.xs)
+            MacSheetBar {
+                EmptyView()
+            } actions: {
+                SheetCancelButton { closeSheet?() }
+            }
+        }
+    }
+}
+
+private struct NetworkRow: View {
+    let network: Network
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Spacing.m) {
+                NetworkGlyph(network: network, side: 32)
+                Text(AccountsCopy.networkName(network))
+                    .font(.body.weight(.medium))
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.forward")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, Theme.Spacing.m)
+            .padding(.vertical, Theme.Spacing.s)
+            .background(isHovering ? AnyShapeStyle(.fill.quaternary) : AnyShapeStyle(.clear))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(Theme.Motion.hover) { isHovering = hovering }
+        }
+    }
+}
+#endif
 
 /// The networks to add an account from, each pushing its own sign-in.
 struct AddAccountView: View {
@@ -87,10 +178,7 @@ struct AddAccountView: View {
         .navigationTitle(isWelcome ? "" : AccountsCopy.addAccount)
         .inlineTitle()
         .navigationDestination(for: Network.self) { network in
-            switch network {
-            case .matrix: MatrixSignInForm(form: SignInModel(server: AppEnvironment.defaultServer), done: added)
-            case .xmpp: XMPPSignInForm(form: XMPPSignInModel(), done: added)
-            }
+            SignInForm(network: network, done: added)
         }
     }
 }
@@ -101,36 +189,57 @@ struct SignInAgainView: View {
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    /// Signing in with the password in iCloud Keychain first; the form shows only if that can't.
+    @State private var tryingSaved = true
 
     var body: some View {
+        #if os(macOS)
+        form
+            .environment(\.closeSheet, dismiss)
+            .macSheetSize()
+            .onChange(of: model.account(accountID) == nil) { _, removed in
+                if removed { dismiss() }
+            }
+        #else
         NavigationStack {
-            Group {
-                if let account = model.account(accountID) {
-                    switch account.network {
-                    case .matrix:
-                        MatrixSignInForm(
-                            form: SignInModel(
-                                server: account.server ?? AppEnvironment.defaultServer,
-                                purpose: .again(accountID),
-                                username: account.address ?? ""
-                            )
-                        ) { _ in dismiss() }
-                    case .xmpp:
-                        XMPPSignInForm(form: XMPPSignInModel(purpose: .again(accountID), address: account.address ?? "")) { _ in dismiss() }
+            form
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel", role: .cancel) { dismiss() }
                     }
                 }
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel) { dismiss() }
-                }
-            }
         }
-        #if os(macOS)
-        .frame(width: 460, height: 520)
-        #endif
         .onChange(of: model.account(accountID) == nil) { _, removed in
             if removed { dismiss() }
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private var form: some View {
+        if tryingSaved {
+            ProgressView(AccountsCopy.signingIn)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .task {
+                    if await model.signInAgainFromCloud(accountID) {
+                        dismiss()
+                    } else {
+                        tryingSaved = false
+                    }
+                }
+        } else if let account = model.account(accountID) {
+            switch account.network {
+            case .matrix:
+                MatrixSignInForm(
+                    form: SignInModel(
+                        server: account.server ?? AppEnvironment.defaultServer,
+                        purpose: .again(accountID),
+                        username: account.address ?? ""
+                    )
+                ) { _ in dismiss() }
+            case .xmpp:
+                XMPPSignInForm(form: XMPPSignInModel(purpose: .again(accountID), address: account.address ?? "")) { _ in dismiss() }
+            }
         }
     }
 }
@@ -219,11 +328,9 @@ struct MatrixSignInForm: View {
     private func submit() {
         guard form.canSubmit else { return }
         focus = nil
-        let password = form.password
         Task {
             guard let account = await form.signIn(model: model) else { return }
             signedIn += 1
-            model.rememberAccount(account, password: password)
             done(account)
         }
     }
@@ -245,7 +352,25 @@ struct XMPPSignInForm: View {
 
     enum Field { case address, password }
 
+    #if os(macOS)
+    @Environment(\.closeSheet) private var closeSheet
+    #endif
+
     var body: some View {
+        #if os(macOS)
+        // A Mac sheet has no navigation stack: Create Account takes this page's place.
+        if let creating, closeSheet != nil {
+            CreateAccountForm(form: CreateAccountModel(prefill: creating), done: done)
+                .environment(\.pageIsShown, Binding(get: { self.creating != nil }, set: { if !$0 { self.creating = nil } }))
+        } else {
+            page
+        }
+        #else
+        page
+        #endif
+    }
+
+    private var page: some View {
         SignInPage(network: .xmpp, error: form.error, isSigningIn: form.isSigningIn, canSubmit: form.canSubmit, submit: submit) {
             FieldCard {
                 FieldRow(label: AccountsCopy.address) {
@@ -356,16 +481,23 @@ private struct XMPPOnboardingButtons: View {
     let useCode: () -> Void
 
     var body: some View {
+        #if os(iOS)
         VStack(spacing: Theme.Spacing.m) {
             Button(AccountsCopy.createAccount, action: createAccount)
-            #if os(iOS)
             Button(AccountsCopy.scanCode, systemImage: "qrcode.viewfinder", action: useCode)
-            #else
-            Button(OnboardingCopy.useInvitation, action: useCode)
-            #endif
         }
         .font(.footnote)
         .buttonStyle(.borderless)
+        #else
+        // Links, as Matrix's "Find a server" is: a borderless button on the Mac reads as text.
+        HStack(spacing: Theme.Spacing.l) {
+            Button(AccountsCopy.createAccount, action: createAccount)
+            Button(OnboardingCopy.useInvitation, action: useCode)
+        }
+        .font(.footnote)
+        .buttonStyle(.plain)
+        .foregroundStyle(.tint)
+        #endif
     }
 }
 
@@ -384,27 +516,44 @@ struct SignInPage<Fields: View, Footer: View>: View {
     @ViewBuilder let fields: Fields
     @ViewBuilder let footer: Footer
 
+    #if os(macOS)
+    @Environment(\.closeSheet) private var closeSheet
+    @Environment(\.pageIsShown) private var pageIsShown
+    #endif
+
+    private var pageTitle: String { title ?? AccountsCopy.networkName(network) }
+
     var body: some View {
+        #if os(macOS)
+        // As a Mac sheet sets it: the title and mark leading at the top, the buttons at the
+        // bottom trailing. In the welcome window the window's own toolbar goes back.
+        VStack(spacing: 0) {
+            if closeSheet != nil {
+                scroll.sheetFittedHeight()
+            } else {
+                scroll
+            }
+            MacSheetBar {
+                if let pageIsShown {
+                    Button("Back") { pageIsShown.wrappedValue = false }
+                }
+            } actions: {
+                if let closeSheet {
+                    SheetCancelButton { closeSheet() }
+                }
+                SignInButton(title: submitTitle, isSigningIn: isSigningIn, canSubmit: canSubmit, action: submit)
+            }
+        }
+        .navigationTitle("")
+        .sensoryFeedback(trigger: error) { _, new in new == nil ? nil : .error }
+        #else
         ScrollView {
             VStack(spacing: 0) {
                 NetworkGlyph(network: network, side: 64)
                     .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
                     .padding(.bottom, Theme.Spacing.xl)
                 fields
-                if let error {
-                    Label(error, systemImage: "exclamationmark.circle.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, Theme.Spacing.l)
-                        .padding(.horizontal, Theme.Spacing.l)
-                        .transition(.opacity)
-                }
-                #if os(macOS)
-                SignInButton(title: submitTitle, isSigningIn: isSigningIn, canSubmit: canSubmit, action: submit)
-                    .padding(.top, Theme.Spacing.xxl)
-                #endif
+                errorLabel
                 footer
                     .padding(.top, Theme.Spacing.l)
             }
@@ -417,16 +566,51 @@ struct SignInPage<Fields: View, Footer: View>: View {
         .scrollDismissesKeyboard(.interactively)
         .scrollBounceBehavior(.basedOnSize)
         .background(Color.groupedBackground)
-        .navigationTitle(title ?? AccountsCopy.networkName(network))
+        .navigationTitle(pageTitle)
         .inlineTitle()
         .sensoryFeedback(trigger: error) { _, new in new == nil ? nil : .error }
-        #if os(iOS)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 SignInButton(title: submitTitle, isSigningIn: isSigningIn, canSubmit: canSubmit, action: submit)
             }
         }
         #endif
+    }
+
+    #if os(macOS)
+    private var scroll: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                MacSheetHeader(title: pageTitle) {
+                    NetworkGlyph(network: network, side: 40)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    fields
+                    errorLabel
+                    footer
+                        .padding(.top, Theme.Spacing.l)
+                }
+                .padding(.horizontal, MacSheetMetrics.margin)
+                .padding(.top, Theme.Spacing.s)
+            }
+            .animation(Theme.Motion.contentFade, value: error)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+    }
+    #endif
+
+    @ViewBuilder
+    private var errorLabel: some View {
+        if let error {
+            Label(error, systemImage: "exclamationmark.circle.fill")
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, Theme.Spacing.l)
+                .padding(.horizontal, Theme.Spacing.l)
+                .transition(.opacity)
+        }
     }
 }
 
@@ -435,7 +619,17 @@ struct FieldCard<Content: View>: View {
 
     var body: some View {
         VStack(spacing: 0) { content }
-            .background(Color.groupedCell, in: .rect(cornerRadius: cardRadius, style: .continuous))
+            .background(cardFill, in: .rect(cornerRadius: cardRadius, style: .continuous))
+    }
+
+    /// On the Mac the sheet is the window's own color, so a cell color vanishes into it: a
+    /// quiet fill groups the fields as System Settings does.
+    private var cardFill: AnyShapeStyle {
+        #if os(macOS)
+        AnyShapeStyle(.fill.quaternary)
+        #else
+        AnyShapeStyle(Color.groupedCell)
+        #endif
     }
 
     private var cardRadius: CGFloat {
@@ -579,16 +773,12 @@ private struct SignInButton: View {
                         .controlSize(.small)
                 }
             }
-            #if os(macOS)
-            .frame(maxWidth: .infinity)
-            #endif
             .animation(Theme.Motion.contentFade, value: isSigningIn)
         }
         #if os(iOS)
         .buttonStyle(.glassProminent)
         #else
         .buttonStyle(.borderedProminent)
-        .controlSize(.large)
         #endif
         .disabled(!canSubmit)
         .keyboardShortcut(.defaultAction)

@@ -1,7 +1,7 @@
 import XeniaCore
 import SwiftUI
 
-/// iPhone Settings: you, your accounts, then a page for each area, each row saying where it
+/// iPhone Settings: your accounts (or, with one, you), then a page for each area, each row saying where it
 /// stands before you open it. What only one account has (its devices, its chat backup) is on
 /// that account's page.
 struct SettingsView: View {
@@ -11,18 +11,34 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if let me = model.accounts.first {
-                    Section { PersonHero(account: me) }
+                if model.hasSeveralAccounts {
+                    // Each account has its own photo and name, so no one of them heads the page.
+                    AccountsSection()
+                } else if let me = model.accounts.first {
+                    // One account reads as the app's own: you at the top, opening your account.
+                    Section {
+                        NavigationLink {
+                            AccountPage(accountID: me.id)
+                        } label: {
+                            OnlyAccountRow(account: me)
+                        }
+                    }
+                    Section {
+                        Button(AccountsCopy.addAccount) { model.navigation.sheet = .addAccount }
+                    }
+                } else {
+                    AccountsSection()
                 }
-                AccountsSection()
                 Section {
-                    NavigationLink {
-                        OrganizePage()
-                    } label: {
-                        SettingsRowLabel(
-                            title: "Organize", systemImage: "square.grid.2x2.fill", tint: .blue,
-                            value: OrganizeCopy.value(model.organize)
-                        )
+                    if model.showsOrganize {
+                        NavigationLink {
+                            OrganizePage()
+                        } label: {
+                            SettingsRowLabel(
+                                title: "Organize", systemImage: "square.grid.2x2.fill", tint: .blue,
+                                value: OrganizeCopy.value(model.organize)
+                            )
+                        }
                     }
                     NavigationLink {
                         NotificationsPage()
@@ -45,9 +61,8 @@ struct SettingsView: View {
                     } label: {
                         SettingsRowLabel(title: "Conversations", systemImage: "bubble.left.and.bubble.right.fill", tint: .green, value: nil)
                     }
-                } footer: {
-                    Text(SettingsCopy.cloudSettingsFooter(isAvailable: model.cloudPreferences != nil))
                 }
+                CloudSyncSection()
                 Section {
                     NavigationLink {
                         StoragePage()
@@ -76,19 +91,32 @@ struct SettingsView: View {
     }
 }
 
-/// You at the top of Settings: your photo and name as your first account has them.
-private struct PersonHero: View {
+/// The only account, as Settings' first row: your photo, name and address.
+private struct OnlyAccountRow: View {
     let account: AccountInfo
 
     var body: some View {
-        VStack(spacing: Theme.Spacing.s) {
-            AvatarView(name: account.displayName ?? account.displayTitle, seed: account.seed, url: account.avatarUrl, size: 76, account: account.id)
-            Text(account.displayName ?? account.displayTitle)
-                .font(.title2.bold())
-                .multilineTextAlignment(.center)
+        let name = account.displayName ?? account.displayTitle
+        HStack(spacing: Theme.Spacing.m) {
+            AvatarView(name: name, seed: account.seed, url: account.avatarUrl, size: 60, account: account.id)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.title3.weight(.semibold))
+                    .lineLimit(2)
+                if let status = AccountsCopy.status(account) {
+                    Text(status)
+                        .font(.subheadline)
+                        .foregroundStyle(.ink(.orange))
+                } else if let address = account.address, address != name {
+                    Text(address)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
         }
-        .frame(maxWidth: .infinity)
-        .listRowBackground(Color.clear)
+        .padding(.vertical, Theme.Spacing.xxs)
         .accessibilityElement(children: .combine)
     }
 }

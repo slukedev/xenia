@@ -17,18 +17,15 @@ struct ReadReceiptsSheet: View {
 
     var body: some View {
         #if os(macOS)
-        VStack(spacing: 0) {
+        MacSheet(width: MacSheetMetrics.listWidth, dividesBar: true) {
+            MacSheetHeader("Read Receipts")
             content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
-            HStack {
-                Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(Theme.Spacing.l)
+                .frame(height: MacSheetMetrics.listHeight)
+        } actions: {
+            Button("Done") { dismiss() }
+                .sheetPrimaryAction()
         }
-        .frame(width: 400, height: 520)
+        .onExitCommand { dismiss() }
         .task(id: readCount) { await load() }
         #else
         NavigationStack {
@@ -105,7 +102,16 @@ struct ReadReceiptsSheet: View {
         .listStyle(.inset)
         #endif
         if receipts.read.count + receipts.unread.count >= Self.searchFrom {
+            #if os(macOS)
+            // In a Mac sheet, .searchable would put the field in the window behind.
+            VStack(spacing: Theme.Spacing.s) {
+                SearchField(text: $query, prompt: "Search People")
+                    .padding(.horizontal, MacSheetMetrics.margin)
+                list
+            }
+            #else
             list.searchable(text: $query, prompt: Text("Search People"))
+            #endif
         } else {
             list
         }

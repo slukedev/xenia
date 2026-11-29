@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use matrix_sdk::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk::{
-    Client, ThreadingSupport,
+    Client, SqliteStoreConfig, ThreadingSupport,
     authentication::matrix::MatrixSession,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     search_index::SearchIndexStoreKind,
@@ -49,18 +49,102 @@ pub(crate) struct StorePaths {
 pub(crate) fn store_paths(config: &ClientConfig, folder: &str) -> StorePaths {
     let data = Path::new(&config.data_dir).join("sessions").join(folder);
     let cache = Path::new(&config.cache_dir).join("sessions").join(folder);
-    StorePaths { search: data.join("search"), data, cache }
+    let search = match &config.index_dir {
+        Some(dir) => Path::new(dir).join(folder),
+        None => legacy_search_path(&data),
+    };
+    StorePaths { search, data, cache }
 }
+
+/// Where the search index lived before it left the shared container: beside the stores.
+fn legacy_search_path(data: &Path) -> PathBuf {
+    data.join("search")
+}
+
+/// Brings an index from beside the stores to its own folder, once. The same volume makes it a
+/// rename; if that fails the old one goes, and the index fills again as messages arrive (the
+/// server's search still finds older ones).
+async fn move_search_index(data: &Path, search: &Path) {
+    let old = legacy_search_path(data);
+    if old == search || !tokio::fs::try_exists(&old).await.unwrap_or(false) {
+        return;
+    }
+    if !tokio::fs::try_exists(search).await.unwrap_or(false) {
+        if let Some(parent) = search.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        match tokio::fs::rename(&old, search).await {
+            Ok(()) => return,
+            Err(error) => tracing::warn!("Couldn't move the search index: {error}"),
+        }
+    }
+    if let Err(error) = tokio::fs::remove_dir_all(&old).await {
+        tracing::warn!("Couldn't remove the old search index: {error}");
+    }
+}
+
+/// Whether a saved session's encryption keys are here and still its device's. The Keychain
+/// outlives the app's container (deleted and installed again), and other copies of the app share
+/// it but not the container: a session opened over a fresh store would make new keys for a
+/// device the server and the account's other devices know by its old ones, and nothing could
+/// verify it again (every emoji comparison fails) or decrypt for it. Keys found not to match
+/// (`mark_keys_changed`) count as gone too. A store that can't be checked counts as there.
+pub(crate) async fn has_crypto_store(config: &ClientConfig, folder: &str) -> bool {
+    let changed = tokio::fs::try_exists(store_paths(config, folder).data.join(KEYS_CHANGED)).await.unwrap_or(false);
+    crypto_store_is_here(config, folder).await && !changed
+}
+
+/// Whether this container holds the session's stores at all, so its device is this copy's.
+pub(crate) async fn crypto_store_is_here(config: &ClientConfig, folder: &str) -> bool {
+    let data = store_paths(config, folder).data;
+    tokio::fs::try_exists(data.join(CRYPTO_DATABASE)).await.unwrap_or(true)
+}
+
+/// Remembers that this session's keys aren't its device's on the server, so it's never opened
+/// again; signing in again removes it with the stores.
+pub(crate) async fn mark_keys_changed(config: &ClientConfig, folder: &str) {
+    let path = store_paths(config, folder).data.join(KEYS_CHANGED);
+    if let Err(error) = tokio::fs::write(path, b"").await {
+        tracing::warn!("Couldn't mark the session's keys as changed: {error}");
+    }
+}
+
+/// matrix-sdk-sqlite's name for the crypto store's database.
+const CRYPTO_DATABASE: &str = "matrix-sdk-crypto.sqlite3";
+const KEYS_CHANGED: &str = "keys-changed";
 
 /// Removes an account's stores. Missing folders are fine.
 pub(crate) async fn remove_stores(config: &ClientConfig, folder: &str) {
     let paths = store_paths(config, folder);
-    for dir in [paths.data, paths.cache] {
+    for dir in [paths.data, paths.cache, paths.search] {
         if let Err(error) = tokio::fs::remove_dir_all(&dir).await
             && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!("Couldn't remove {}: {error}", dir.display());
         }
+    }
+}
+
+/// Keeps the search index shut while the app is in the background: indexing waits, so no write
+/// (and no lock on the index's files) is in flight when iOS suspends the app. Dropping it lets
+/// indexing go on.
+pub(crate) struct ParkedIndex {
+    _release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl ParkedIndex {
+    /// Waits for a write in progress to finish, then holds the index until dropped.
+    pub(crate) async fn park(client: Client) -> Self {
+        let (held, is_held) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        crate::runtime::spawn(async move {
+            let _guard = client.search_index().lock().await;
+            let _ = held.send(());
+            // Also ends when the sender is dropped, with the account's session.
+            let _ = released.await;
+        });
+        let _ = is_held.await;
+        Self { _release: release }
     }
 }
 
@@ -106,8 +190,12 @@ pub(crate) async fn build_client(
     process: Process,
 ) -> Result<Client> {
     let paths = store_paths(config, folder);
-    for dir in [&paths.data, &paths.cache, &paths.search] {
+    for dir in [&paths.data, &paths.cache] {
         tokio::fs::create_dir_all(dir).await?;
+    }
+    if process == Process::App {
+        move_search_index(&paths.data, &paths.search).await;
+        tokio::fs::create_dir_all(&paths.search).await?;
     }
     let builder = Client::builder();
     // Signing in discovers sliding sync from the server. Restoring doesn't ask the network at
@@ -126,7 +214,7 @@ pub(crate) async fn build_client(
         }
     };
     let client = builder
-        .sqlite_store_with_cache_path(&paths.data, &paths.cache, Some(passphrase))
+        .sqlite_store_with_config_and_cache_path(store_config(&paths.data, passphrase, process), Some(&paths.cache))
         .cross_process_store_config(CrossProcessLockConfig::multi_process(process.lock_holder()))
         .search_index_store(search)
         // Thread replies stay out of the main timeline and live in their own.
@@ -182,6 +270,23 @@ pub(crate) async fn lock_crypto_store(client: &Client, process: Process) -> Resu
         Err(error) => Err(crate::error::XeniaError::generic(error)),
     }
 }
+
+/// The SDK opens up to four connections per physical core for each of an account's four
+/// databases, each with its own files: with a few accounts on a Mac that ran past the 256 files
+/// a process may have open, and system frameworks then failed to load their resources. Reads are
+/// short, so a few connections serve them; the extensions also keep SQLite's caches small.
+fn store_config(data: &Path, passphrase: &str, process: Process) -> SqliteStoreConfig {
+    let config = match process {
+        Process::App => SqliteStoreConfig::new(data).pool_max_size(APP_POOL_SIZE),
+        Process::NotificationExtension | Process::NotificationContent | Process::ShareExtension => {
+            SqliteStoreConfig::with_low_memory_config(data).pool_max_size(EXTENSION_POOL_SIZE)
+        }
+    };
+    config.passphrase(Some(passphrase))
+}
+
+const APP_POOL_SIZE: usize = 6;
+const EXTENSION_POOL_SIZE: usize = 3;
 
 /// "https://matrix.org/" and " matrix.org " are the same server; "localhost:8008" gets http,
 /// since a server on this machine rarely has a certificate.

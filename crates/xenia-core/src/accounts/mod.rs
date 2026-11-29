@@ -35,6 +35,9 @@ pub struct AccountLabel {
     pub symbol: String,
     /// "@luke:example.org", "luke@example.org", once known.
     pub address: Option<String>,
+    /// The account's own photo, as last seen: load it with the account's `load_avatar`.
+    #[uniffi(default = None)]
+    pub avatar_url: Option<String>,
 }
 
 /// What the person chooses about an account: how it's named and drawn.
@@ -97,6 +100,7 @@ impl AccountInfo {
             color: self.color,
             symbol: self.symbol.clone(),
             address: self.address.clone(),
+            avatar_url: self.avatar_url.clone(),
         }
     }
 }

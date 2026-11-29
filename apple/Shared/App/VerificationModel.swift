@@ -30,6 +30,8 @@ final class VerificationModel: Identifiable {
     private(set) var peer: VerificationPeer?
     private(set) var isWorking = false
     var errorMessage: String?
+    /// Why it couldn't start, said on the sheet in place of the generic ending.
+    private(set) var startFailure: String?
 
     @ObservationIgnored private var verification: Verification?
     /// Cancelled before the core handed back the verification: cancel it as soon as it does.
@@ -94,26 +96,71 @@ final class VerificationModel: Identifiable {
             if peer == nil || peer?.deviceName == nil { peer = started.peer() }
             if state == nil { state = .requested }
         } catch {
+            // Already left for the recovery key, or cancelled: that screen stays.
+            guard !isUsingRecoveryKey, !cancelRequested else { return }
+            startFailure = Copy.error(error)
             state = .ended(reason: .other)
-            errorMessage = Copy.error(error)
         }
     }
 
     func apply(_ new: VerificationState) {
-        // The first ending stands: a cancel here is reported back by the core afterwards.
-        guard !isFinished else { return }
+        // The first ending stands: a cancel here is reported back by the core afterwards. The
+        // emoji request a recovery key replaced ends quietly too.
+        guard !isFinished, !isUsingRecoveryKey else { return }
         state = new
         // Either side's badge in the device list changes.
         if case .done = new { model?.refreshDevices(for: accountID) }
     }
 
-    func accept() { act { try await $0.accept() } }
-    func confirm() { act { try await $0.confirm() } }
+    // Each step shows at once; the core's report confirms it a moment later.
+    func accept() { act(showing: .starting) { try await $0.accept() } }
+
+    func confirm() { act(showing: .confirmed) { try await $0.confirm() } }
+
     func mismatch() { act { try await $0.mismatch() } }
+
+    // MARK: Recovery key
+
+    /// Verifying this device with the recovery key instead of another device.
+    private(set) var isUsingRecoveryKey = false
+
+    var offersRecoveryKey: Bool {
+        guard case .thisDevice = kind, !isUsingRecoveryKey else { return false }
+        switch state {
+        case nil, .requested?, .ended?: return true
+        default: return false
+        }
+    }
+
+    /// Stops asking other devices and asks for the recovery key instead.
+    func useRecoveryKey() {
+        if !isFinished {
+            if let verification { Task { await verification.cancel() } } else { cancelRequested = true }
+        }
+        errorMessage = nil
+        startFailure = nil
+        isUsingRecoveryKey = true
+        state = nil
+    }
+
+    func unlock(with key: String) {
+        guard !isWorking, let matrix = model?.matrix(accountID) else { return }
+        isWorking = true
+        Task {
+            defer { isWorking = false }
+            do {
+                try await matrix.recover(recoveryKey: key)
+                state = .done
+                model?.refreshDevices(for: accountID)
+            } catch {
+                errorMessage = Copy.error(error)
+            }
+        }
+    }
 
     /// Stops a verification still in progress (closing the sheet does this too).
     func cancel() {
-        guard !isFinished else { return }
+        guard !isFinished, !isUsingRecoveryKey else { return }
         state = .ended(reason: .cancelledHere)
         guard let verification else {
             cancelRequested = true
@@ -122,12 +169,20 @@ final class VerificationModel: Identifiable {
         Task { await verification.cancel() }
     }
 
-    private func act(_ work: @escaping (Verification) async throws -> Void) {
+    /// `showing` appears at once and goes back if the step fails, unless the core moved on.
+    private func act(showing optimistic: VerificationState? = nil, _ work: @escaping (Verification) async throws -> Void) {
         guard let verification, !isWorking else { return }
+        let before = state
+        if let optimistic { state = optimistic }
         isWorking = true
         Task {
             defer { isWorking = false }
-            do { try await work(verification) } catch { errorMessage = Copy.error(error) }
+            do {
+                try await work(verification)
+            } catch {
+                errorMessage = Copy.error(error)
+                if let optimistic, state == optimistic { state = before }
+            }
         }
     }
 }

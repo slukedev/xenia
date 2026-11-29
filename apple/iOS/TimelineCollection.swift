@@ -388,7 +388,7 @@ struct TimelineCollection: UIViewControllerRepresentable {
             collectionView.layoutIfNeeded()
             // The composer and keyboard push the conversation up, as in Messages.
             let target = isPinnedToBottom ? maxOffset : maxOffset - fromBottom
-            collectionView.contentOffset.y = max(minOffset, min(maxOffset, target))
+            layout.withoutSprings { collectionView.contentOffset.y = max(minOffset, min(maxOffset, target)) }
         }
 
         // MARK: Positions
@@ -520,6 +520,9 @@ struct TimelineCollection: UIViewControllerRepresentable {
         // MARK: Times
 
         private weak var revealPan: UIPanGestureRecognizer?
+        /// Where the finger came down, in the window: a pan's own translation starts again from
+        /// zero as it begins, so it can't tell the drag's direction then.
+        private var revealStart = CGPoint.zero
 
         /// Swiping the conversation left brings every message's time in from the trailing edge;
         /// letting go springs it back, as in Messages.
@@ -542,8 +545,14 @@ struct TimelineCollection: UIViewControllerRepresentable {
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard recognizer === revealPan, let pan = recognizer as? UIPanGestureRecognizer else { return true }
             // Mostly sideways and to the left; a swipe right on a bubble replies instead.
-            let velocity = pan.velocity(in: pan.view)
-            return velocity.x < 0 && abs(velocity.x) > abs(velocity.y) * 1.4
+            let now = pan.location(in: nil)
+            let moved = CGPoint(x: now.x - revealStart.x, y: now.y - revealStart.y)
+            return moved.x < 0 && abs(moved.x) > abs(moved.y) * 1.4
+        }
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if recognizer === revealPan { revealStart = touch.location(in: nil) }
+            return true
         }
 
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
@@ -705,5 +714,6 @@ private extension ConversationContext {
     /// Whether rows would draw the same in either context. The closures are the same actions.
     func sameLayout(as other: ConversationContext) -> Bool {
         isGroup == other.isGroup && isThread == other.isThread && bubbleMaxWidth == other.bubbleMaxWidth
+            && ownBubble == other.ownBubble
     }
 }

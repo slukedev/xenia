@@ -30,6 +30,9 @@ export const MAX_SEEN = 50_000;
 /** Shared secrets shorter than this are too easy to guess. */
 const MIN_SECRET_LENGTH = 32;
 
+/** Checked against when the relay is unknown, so that answer takes as long as a bad signature. */
+const NO_SECRET = 'x'.repeat(MIN_SECRET_LENGTH);
+
 const KEY_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const REQUEST_ID = /^[0-9a-f]{32}$/;
 const APNS_TOKEN = /^[0-9a-f]{32,200}$/;
@@ -158,8 +161,9 @@ export async function relay(request, { relays, seen, throttle, send, now = Date.
   if (isObject(body) && body.v !== 1) return { status: 501, body: { error: 'Unsupported wake-up version' } };
   if (!wellFormed(body)) return { status: 400, body: { error: 'Malformed wake-up' } };
   const secret = relays.get(body.key);
-  // One answer for an unknown relay and a bad signature, so neither can be probed for.
-  if (!secret || !sameSignature(request.signature, sign(body, secret))) {
+  // One answer, in the same time, for an unknown relay and a bad signature, so neither can be probed for.
+  const verified = sameSignature(request.signature, sign(body, secret ?? NO_SECRET));
+  if (!secret || !verified) {
     log.warn(`Refused a wake-up with a bad signature (relay ${KEY_ID.test(body.key) ? body.key : '?'})`);
     return { status: 401, body: { error: 'Bad signature' } };
   }

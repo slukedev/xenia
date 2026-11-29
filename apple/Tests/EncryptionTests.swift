@@ -64,3 +64,58 @@ struct EncryptionTests {
         #expect(EncryptionLock(nil) == nil)
     }
 }
+
+@Suite("Verification")
+@MainActor
+struct VerificationTests {
+    @Test("The Verify card shows only while this device is unverified and a backup holds older messages")
+    func card() {
+        #expect(VerifyDeviceBanner.wouldShow(EncryptionStatus(backup: .needsKey, isDeviceVerified: false)))
+        #expect(VerifyDeviceBanner.wouldShow(EncryptionStatus(backup: .on, isDeviceVerified: false)))
+        #expect(!VerifyDeviceBanner.wouldShow(EncryptionStatus(backup: .on, isDeviceVerified: true)))
+        #expect(!VerifyDeviceBanner.wouldShow(EncryptionStatus(backup: .off, isDeviceVerified: false)))
+        #expect(!VerifyDeviceBanner.wouldShow(EncryptionStatus(backup: .checking, isDeviceVerified: false)))
+    }
+
+    @Test("Verifying this device offers the recovery key while waiting or after it stopped, never mid-comparison")
+    func recoveryKeyOffer() {
+        let waiting = VerificationModel(kind: .thisDevice, accountID: "a")
+        #expect(waiting.offersRecoveryKey)
+        waiting.apply(.compare(emojis: [], decimals: [1, 2, 3]))
+        #expect(!waiting.offersRecoveryKey)
+
+        let stopped = VerificationModel(kind: .thisDevice, accountID: "a")
+        stopped.apply(.ended(reason: .timedOut))
+        #expect(stopped.offersRecoveryKey)
+
+        let person = VerificationModel(kind: .person(userID: "@m:x", name: "Maya"), accountID: "a")
+        #expect(!person.offersRecoveryKey)
+    }
+
+    @Test("Switching to the recovery key stops the emoji request quietly: its ending doesn't replace the key step")
+    func recoveryKeySwitch() {
+        let verification = VerificationModel(kind: .thisDevice, accountID: "a")
+        verification.apply(.requested)
+        verification.useRecoveryKey()
+        #expect(verification.isUsingRecoveryKey)
+        #expect(verification.state == nil)
+        verification.apply(.ended(reason: .cancelledHere))
+        #expect(verification.state == nil)
+        verification.cancel()
+        #expect(verification.state == nil)
+    }
+
+    @Test("The first ending stands")
+    func firstEnding() {
+        let verification = VerificationModel(kind: .thisDevice, accountID: "a")
+        verification.cancel()
+        verification.apply(.ended(reason: .declined))
+        #expect(verification.state == .ended(reason: .cancelledHere))
+    }
+
+    @Test("A request the other device withdrew reads as cancelled there, one I asked for as declined")
+    func endedWords() {
+        #expect(SettingsCopy.ended(.declined, isIncoming: true) == String(localized: "It was cancelled on the other device."))
+        #expect(SettingsCopy.ended(.declined) == String(localized: "It was declined on the other device."))
+    }
+}

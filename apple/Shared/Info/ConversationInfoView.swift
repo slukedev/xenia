@@ -7,6 +7,8 @@ struct ConversationInfoView: View {
     var openThreads: () -> Void = {}
     /// Opens search within this conversation.
     var openSearch: () -> Void = {}
+    /// Lists my mentions here, when the conversation's own Mentions button is turned off.
+    var openMentions: () -> Void = {}
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -48,7 +50,7 @@ struct ConversationInfoView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .textSelection(.enabled)
-                    QuickActions(room: room, search: openSearch, threads: openThreads)
+                    QuickActions(room: room, search: openSearch, threads: openThreads, mentions: openMentions)
                         .padding(.top, Theme.Spacing.s)
                 }
                 .frame(maxWidth: .infinity)
@@ -330,11 +332,12 @@ private struct TrustRow: View {
 }
 
 /// The row of quick actions under a conversation's name, as Contacts and Messages set them:
-/// Search, Threads, Mute and Pin, each a symbol over a word.
+/// Search, Threads, Mute and Pin (and Mentions, when its button is off), each a symbol over a word.
 private struct QuickActions: View {
     let room: ConversationSummary
     let search: () -> Void
     let threads: () -> Void
+    let mentions: () -> Void
     @Environment(AppModel.self) private var model
 
     var body: some View {
@@ -347,6 +350,10 @@ private struct QuickActions: View {
             }
             if can?.threads == true {
                 QuickActionButton(title: "Threads", systemImage: "bubble.left.and.text.bubble.right", action: threads)
+            }
+            // Here only when the conversation's own button is off, so it's always reachable.
+            if can?.mentionsList == true, room.hasMentionsList, !model.preferences.showsMentionsButton {
+                QuickActionButton(title: "Mentions", systemImage: "at", action: mentions)
             }
             if can?.notificationModes == true {
                 QuickActionButton(

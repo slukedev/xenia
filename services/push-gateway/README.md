@@ -96,8 +96,8 @@ The endpoint takes anyone's requests, as the Matrix spec has it, so it guards Xe
 - Only `Content-Type: application/json` (415 otherwise), so a web page elsewhere can't make a
   visitor's browser send pushes. A body that isn't JSON, or a device that isn't an object, is a
   400.
-- At most 10 devices per request, each sent once however often it is named, and unread counts
-  between 0 and 99,999.
+- At most 64 KB a request (413 otherwise) and 10 devices, each sent once however often it is
+  named, and unread counts between 0 and 99,999.
 - At most 100 pushes a minute to one device token per function instance. A device over that
   misses the push, but the answer is still 200 without it in `rejected`, so it keeps its pusher.
 
@@ -165,7 +165,7 @@ HMAC-SHA256 in `X-Quark-Signature` (the format is in Quark's docs/config.md, "Pu
 Every request is checked before Apple is asked:
 
 - The signature, compared in constant time, with the relay's own secret. An unknown relay and a
-  wrong signature get the same 401.
+  wrong signature get the same 401, in the same time.
 - The time: more than 5 minutes off is refused, and a request ID already handled within the
   window gets 409. The IDs are remembered per function instance, up to 50,000 at once (about
   40 wake-ups a second per instance); an ID is never forgotten before its window is over, so

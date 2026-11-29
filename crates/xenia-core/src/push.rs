@@ -222,6 +222,10 @@ pub async fn open_push_decoder(
             return Ok(opened.map(|xmpp| Arc::new(PushDecoder { account, backend: Backend::Xmpp(xmpp) })));
         }
         let Some(stored) = saved_session(secrets.as_ref(), &account.id) else { return Ok(None) };
+        // Never makes keys for a session whose store is gone; the app signs it out.
+        if !crate::session::has_crypto_store(&config, &stored.folder).await {
+            return Ok(None);
+        }
         let client =
             build_client(&config, Server::Url(&stored.homeserver_url), &stored.folder, &stored.passphrase, process)
                 .await?;
@@ -372,12 +376,22 @@ impl PushDecoder {
         u32::try_from(flagged.count()).unwrap_or(u32::MAX)
     }
 
-    /// A square avatar, `size_px` on a side.
-    pub async fn load_avatar(self: Arc<Self>, mxc_url: String, size_px: u32) -> Result<Vec<u8>> {
+    /// A square avatar, `size_px` on a side. With `max_bytes`, anything larger fails with
+    /// `TooLarge` before it's all downloaded.
+    #[uniffi::method(default(max_bytes = None))]
+    pub async fn load_avatar(
+        self: Arc<Self>,
+        mxc_url: String,
+        size_px: u32,
+        max_bytes: Option<u64>,
+    ) -> Result<Vec<u8>> {
         let this = Arc::clone(&self);
         run(async move {
             match &this.backend {
-                Backend::Matrix(m) => crate::media::avatar_bytes(&m.client, mxc_url, size_px).await,
+                Backend::Matrix(m) => match max_bytes {
+                    Some(max) => crate::media::capped_avatar_bytes(&m.client, mxc_url, size_px, max).await,
+                    None => crate::media::avatar_bytes(&m.client, mxc_url, size_px).await,
+                },
                 Backend::Xmpp(x) => x.load(&mxc_url).await,
             }
         })
@@ -385,11 +399,25 @@ impl PushDecoder {
     }
 
     /// A photo scaled to fit (encrypted Matrix ones come whole; XMPP ones are scaled here).
-    pub async fn load_thumbnail(self: Arc<Self>, source: String, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+    /// With `max_bytes`, a Matrix photo larger than that fails with `TooLarge` before it's all
+    /// downloaded.
+    #[uniffi::method(default(max_bytes = None))]
+    pub async fn load_thumbnail(
+        self: Arc<Self>,
+        source: String,
+        width_px: u32,
+        height_px: u32,
+        max_bytes: Option<u64>,
+    ) -> Result<Vec<u8>> {
         let this = Arc::clone(&self);
         run(async move {
             match &this.backend {
-                Backend::Matrix(m) => crate::media::thumbnail_bytes(&m.client, source, width_px, height_px).await,
+                Backend::Matrix(m) => match max_bytes {
+                    Some(max) => {
+                        crate::media::capped_thumbnail_bytes(&m.client, source, width_px, height_px, max).await
+                    }
+                    None => crate::media::thumbnail_bytes(&m.client, source, width_px, height_px).await,
+                },
                 Backend::Xmpp(x) => x.thumbnail(&source, width_px, height_px).await,
             }
         })

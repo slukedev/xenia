@@ -36,27 +36,17 @@ struct NewPollSheet: View {
 
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: 0) {
-            Text("New Poll")
-                .font(.title2.bold())
-                .padding([.horizontal, .top], Theme.Spacing.xl)
-                .padding(.bottom, Theme.Spacing.s)
+        MacSheet(followsForm: true) {
+            MacSheetHeader("New Poll")
             form
                 .formStyle(.grouped)
-                .frame(minHeight: 320, maxHeight: 460)
-            Divider()
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Send", action: send)
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!canSend)
-            }
-            .padding(Theme.Spacing.xl)
+                .macSheetForm()
+        } actions: {
+            SheetCancelButton { dismiss() }
+            Button("Send", action: send)
+                .sheetPrimaryAction()
+                .disabled(!canSend)
         }
-        .frame(width: 440)
         .errorAlert("Couldn’t Send the Poll", message: $error)
         #else
         NavigationStack {

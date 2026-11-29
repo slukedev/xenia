@@ -36,6 +36,9 @@ struct RootView: View {
         // Initially too: a scene connected in the background never changes phase to get there.
         .onChange(of: scenePhase, initial: true) { old, phase in
             if phase != old || phase != .inactive { model.setScenePhase(phase) }
+            #if os(iOS)
+            if phase == .active { Task { await AppGroup.markDeviceUnlocked() } }
+            #endif
         }
         #if os(iOS)
         .onAppear { AppLock.shared.start() }

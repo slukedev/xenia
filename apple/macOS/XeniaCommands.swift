@@ -1,3 +1,4 @@
+import AppKit
 import XeniaCore
 import SwiftUI
 
@@ -94,18 +95,31 @@ struct XeniaCommands: Commands {
         }
         // Xenia has no help book; the menu shouldn't promise one.
         CommandGroup(replacing: .help) {}
-        // ⌘1 to ⌘9 go to the sidebar's lists in order, as in Mail.
-        CommandGroup(after: .sidebar) {
-            let items = Array(MacSidebarItems.all(model).prefix(9))
-            ForEach(Array(items.enumerated()), id: \.element.key) { index, item in
-                Button(MacSidebarItems.title(item, model: model)) {
-                    model.showMainWindow()
-                    model.navigation.sidebar = item
+        // View > Show Sidebar (⌃⌘S), as SidebarCommands has it, but By Account has no sidebar to show.
+        CommandGroup(replacing: .sidebar) {
+            if !model.pagesAccounts {
+                Button(model.navigation.sidebarShown ? OrganizeCopy.hideSidebar : OrganizeCopy.showSidebar) {
+                    NSApp.sendAction(#selector(NSSplitViewController.toggleSidebar(_:)), to: nil, from: nil)
                 }
-                .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
-                .disabled(!ready)
+                .keyboardShortcut("s", modifiers: [.command, .control])
             }
-            if !items.isEmpty { Divider() }
+        }
+        // ⌘1 to ⌘9 go to the sidebar's lists in order, as in Mail; By Account, to the pages.
+        CommandGroup(after: .sidebar) {
+            if model.pagesAccounts {
+                AccountPageCommands(model: model)
+            } else {
+                let items = Array(MacSidebarItems.all(model).prefix(9))
+                ForEach(Array(items.enumerated()), id: \.element.key) { index, item in
+                    Button(MacSidebarItems.title(item, model: model)) {
+                        model.showMainWindow()
+                        model.navigation.sidebar = item
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character(String(index + 1))))
+                    .disabled(!ready)
+                }
+                if !items.isEmpty { Divider() }
+            }
         }
     }
 
@@ -149,7 +163,7 @@ struct XeniaCommands: Commands {
             navigation.mentionsConversation = navigation.mentionsConversation == nil ? joined.ref : nil
         }
         .keyboardShortcut("m", modifiers: [.command, .shift])
-        .disabled(joined == nil || joined?.isDm == true || can?.mentionsList != true)
+        .disabled(joined?.hasMentionsList != true || can?.mentionsList != true)
         Button("Jump to Latest") { request(.jumpToLatest) }
             // ⌘↓ belongs to the message field (end of the text).
             .keyboardShortcut(.downArrow, modifiers: [.command, .option])

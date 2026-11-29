@@ -23,7 +23,7 @@ use crate::{
     ids::{AccountId, ConversationRef, Network},
     lists::ListState,
     messenger::{AccountCredentials, Messenger, MessengerListener},
-    models::{ConversationSummary, EncryptionProtocol, EncryptionState, RoomPreview},
+    models::{ConversationSummary, EncryptionProtocol, EncryptionState, RoomPreview, SendState},
     network::IdentityTrust,
     notifications::IncomingMessage,
     platform::{ClientConfig, SecretStore},
@@ -50,11 +50,14 @@ macro_rules! quark_or_skip {
 #[derive(Default)]
 struct Heard {
     incoming: Mutex<Vec<IncomingMessage>>,
+    accounts: Mutex<Vec<AccountInfo>>,
 }
 
 impl MessengerListener for Heard {
-    fn on_accounts_changed(&self, _: Vec<AccountInfo>) {}
-    fn on_list_changed(&self, _: ListState) {}
+    fn on_accounts_changed(&self, accounts: Vec<AccountInfo>) {
+        *self.accounts.lock().expect("lock") = accounts;
+    }
+    fn on_lists_changed(&self, _: crate::lists::ListChange) {}
     fn on_incoming_message(&self, message: IncomingMessage) {
         self.incoming.lock().expect("lock").push(message);
     }
@@ -100,6 +103,7 @@ impl App {
             user_agent: "Xenia/test".into(),
             default_server: "matrix.org".into(),
             srv_resolver: None,
+            index_dir: None,
         };
         let secrets = Secrets::with(&[]);
         let heard = Arc::new(Heard::default());
@@ -941,10 +945,11 @@ async fn photos_get_small_thumbnails_the_server_searches_and_avatars_go() {
     let received = bob_rows.message_until("the photo", |m| matches!(m.content, MessageContent::Image { .. })).await;
     let MessageContent::Image { media, .. } = &received.content else { panic!("a photo") };
     let thumbnail =
-        app.messenger.load_thumbnail(bob.id.clone(), media.source.clone(), 300, 300).await.expect("a thumbnail");
+        app.messenger.load_thumbnail(bob.id.clone(), media.source.clone(), 300, 300, true).await.expect("a thumbnail");
     let small = image::load_from_memory(&thumbnail).expect("decodes");
     assert_eq!((small.width(), small.height()), (320, 180));
-    let again = app.messenger.load_thumbnail(bob.id.clone(), media.source.clone(), 300, 300).await.expect("cached");
+    let again =
+        app.messenger.load_thumbnail(bob.id.clone(), media.source.clone(), 300, 300, true).await.expect("cached");
     assert_eq!(again, thumbnail);
 
     // Words the server can read: found there and here, shown once.
@@ -978,4 +983,198 @@ async fn photos_get_small_thumbnails_the_server_searches_and_avatars_go() {
     app.messenger.remove_avatar(alice.id.clone()).await.expect("removes");
     eventually("no avatar", || !has_avatar(&app)).await;
     drop(alice_view);
+}
+
+#[test]
+fn an_invite_page_speaks_only_for_its_own_server() {
+    assert!(super::page_vouches_for("example.org", "example.org"));
+    assert!(super::page_vouches_for("example.org", "chat.example.org"));
+    assert!(super::page_vouches_for("invite.example.org", "example.org"));
+    assert!(!super::page_vouches_for("evil.example", "example.org"));
+    assert!(!super::page_vouches_for("example.org", "notexample.org"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_become_available_once_the_server_says_it_takes_them() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    let app = App::start(&server).await;
+    let alice = app.sign_in("alice").await;
+    let files = |app: &App| {
+        let heard =
+            app.heard.accounts.lock().expect("lock").iter().any(|a| a.id == alice.id && a.capabilities.attachments);
+        heard && app.messenger.accounts().iter().any(|a| a.id == alice.id && a.capabilities.attachments)
+    };
+    eventually("the upload service, told to the app", || files(&app)).await;
+    let app = app.relaunch().await;
+    eventually("the upload service after a relaunch", || files(&app)).await;
+}
+
+/// Turns the test server's file sharing on or off, with a size limit in megabytes.
+async fn file_sharing(server: &TestServer, on: bool, max_mb: u32) {
+    let mut settings = server.ctl("settings.get", serde_json::json!({ "host": DOMAIN })).await;
+    settings["files"]["on"] = on.into();
+    settings["files"]["maxMb"] = max_mb.into();
+    server.ctl("settings.set", serde_json::json!({ "host": DOMAIN, "settings": settings })).await;
+}
+
+fn file(dir: &std::path::Path, name: &str, mime: &str, bytes: &[u8]) -> crate::timeline::Attachment {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).expect("writes");
+    crate::timeline::Attachment {
+        path: path.to_string_lossy().into_owned(),
+        filename: name.into(),
+        mimetype: mime.into(),
+        size: Some(bytes.len() as u64),
+        width: None,
+        height: None,
+        duration_ms: None,
+        blurhash: None,
+        caption: None,
+        thumbnail_path: None,
+    }
+}
+
+fn uploading(update: &TimelineUpdate) -> Vec<&TimelineMessage> {
+    messages(update).filter(|m| m.id.starts_with('u')).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_show_while_they_upload_and_go_again_after_failing() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let app = App::start(&server).await;
+    let alice = app.sign_in("alice").await;
+    let bob = app.sign_in("bob").await;
+    contacts(&app, &alice, &bob).await;
+    let alice_rows = Arc::new(Rows::default());
+    let alice_view = app
+        .messenger
+        .timeline(chat(&alice, "bob"), TimelineFocus::Live, Arc::clone(&alice_rows) as Arc<dyn TimelineListener>)
+        .await
+        .expect("opens");
+    let bob_rows = Arc::new(Rows::default());
+    let _bob_view = app
+        .messenger
+        .timeline(chat(&bob, "alice"), TimelineFocus::Live, Arc::clone(&bob_rows) as Arc<dyn TimelineListener>)
+        .await
+        .expect("opens");
+    alice_rows.until("encrypted", |u| u.encryption == OMEMO).await;
+    let dir = app._dir.path();
+
+    // Encrypted: the photo goes, and shows as mine from the copy here, with nothing left uploading.
+    let photo = file(dir, "photo.png", "image/png", &png(1200, 800));
+    alice_view.send_attachment(photo.clone(), None).await.expect("sends the photo");
+    std::fs::remove_file(&photo.path).expect("the app removes its file");
+    let sent = alice_rows
+        .message_until("my photo", |m| m.id.starts_with('m') && matches!(m.content, MessageContent::Image { .. }))
+        .await;
+    assert!(uploading(&alice_rows.last.lock().expect("lock").clone().expect("rows")).is_empty());
+    let MessageContent::Image { media, .. } = &sent.content else { panic!("a photo") };
+    let mine = app.messenger.load_media(alice.id.clone(), media.source.clone()).await.expect("my copy");
+    assert_eq!(mine, png(1200, 800));
+    let received = bob_rows.message_until("the photo", |m| matches!(m.content, MessageContent::Image { .. })).await;
+    let MessageContent::Image { media, .. } = &received.content else { panic!("a photo") };
+    let thumbnail = app.messenger.load_thumbnail(bob.id.clone(), media.source.clone(), 300, 300, true).await;
+    assert!(thumbnail.is_ok_and(|t| !t.is_empty()), "a thumbnail of the decrypted photo");
+
+    // The server stops taking files: the row stays, failed, showing from its copy, until it's
+    // sent again or deleted.
+    file_sharing(&server, false, 100).await;
+    let notes = file(dir, "notes.txt", "text/plain", b"the plan");
+    alice_view.send_attachment(notes, None).await.expect("kept to try again");
+    let failed = alice_rows
+        .message_until("the failed file", |m| m.id.starts_with('u') && m.send_state == SendState::Failed)
+        .await;
+    let MessageContent::File { source, .. } = &failed.content else { panic!("a file: {:?}", failed.content) };
+    assert_eq!(app.messenger.load_media(alice.id.clone(), source.clone()).await.expect("the copy"), b"the plan");
+    let extra = file(dir, "extra.txt", "text/plain", b"not this one");
+    alice_view.send_attachment(extra, None).await.expect("kept to try again");
+    let both = alice_rows
+        .until("two failed", |u| uploading(u).iter().filter(|m| m.send_state == SendState::Failed).count() == 2)
+        .await;
+    let extra_row = uploading(&both).into_iter().find(|m| m.id != failed.id).expect("the second").id.clone();
+    alice_view.delete(extra_row.clone()).await.expect("deletes");
+    alice_rows.until("one left", |u| uploading(u).len() == 1).await;
+
+    file_sharing(&server, true, 100).await;
+    alice_view.retry(failed.id.clone()).await.expect("tries again");
+    alice_rows
+        .until("sent at last", |u| {
+            uploading(u).is_empty()
+                && messages(u)
+                    .any(|m| matches!(&m.content, MessageContent::File { filename, .. } if filename == "notes.txt"))
+        })
+        .await;
+    bob_rows
+        .message_until(
+            "the file",
+            |m| matches!(&m.content, MessageContent::File { filename, .. } if filename == "notes.txt"),
+        )
+        .await;
+
+    // Over the server's limit: refused with the limit, and nothing stays behind.
+    file_sharing(&server, true, 1).await;
+    let big = file(dir, "big.bin", "application/octet-stream", &vec![7u8; 2 * 1024 * 1024]);
+    let refused = alice_view.send_attachment(big, None).await;
+    assert!(matches!(refused, Err(XeniaError::FileTooLarge { max_bytes }) if max_bytes <= 1024 * 1024), "{refused:?}");
+    alice_rows.until("nothing uploading", |u| uploading(u).is_empty()).await;
+}
+
+// Files that hadn't gone when the conversation closed vanished from it, and their copies stayed
+// in the media folder for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_had_not_gone_shows_again_after_a_relaunch() {
+    let server = quark_or_skip!(Options::default());
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let app = App::start(&server).await;
+    let alice = app.sign_in("alice").await;
+    let bob = app.sign_in("bob").await;
+    contacts(&app, &alice, &bob).await;
+    let rows = Arc::new(Rows::default());
+    let listener = Arc::clone(&rows) as Arc<dyn TimelineListener>;
+    let view = app.messenger.timeline(chat(&alice, "bob"), TimelineFocus::Live, listener).await.expect("opens");
+    rows.until("encrypted", |u| u.encryption == OMEMO).await;
+
+    file_sharing(&server, false, 100).await;
+    let notes = file(app._dir.path(), "notes.txt", "text/plain", b"the plan");
+    view.send_attachment(notes, None).await.expect("kept to try again");
+    rows.message_until("the failed file", |m| m.id.starts_with('u') && m.send_state == SendState::Failed).await;
+    drop(view);
+
+    let uploads = super::session::media_folder(&app.config, &alice.id).join("uploads");
+    let orphan = uploads.join("0123456789abcdef0123456789abcdef");
+    let lost = uploads.join("fedcba9876543210fedcba9876543210.json");
+    std::fs::write(&orphan, b"left by a crash").expect("writes");
+    std::fs::write(&lost, b"{}").expect("writes");
+
+    file_sharing(&server, true, 100).await;
+    let app = app.relaunch().await;
+    let rows = Arc::new(Rows::default());
+    let listener = Arc::clone(&rows) as Arc<dyn TimelineListener>;
+    let view = app.messenger.timeline(chat(&alice, "bob"), TimelineFocus::Live, listener).await.expect("opens");
+    let failed = rows
+        .message_until("the file again", |m| {
+            m.id.starts_with('u')
+                && m.send_state == SendState::Failed
+                && matches!(&m.content, MessageContent::File { filename, .. } if filename == "notes.txt")
+        })
+        .await;
+    assert!(!orphan.exists() && !lost.exists(), "what no file on its way owns is gone");
+    // Tried again until the server has said it takes files: until then the file stays, failed.
+    let sent = |u: &TimelineUpdate| {
+        uploading(u).is_empty()
+            && messages(u)
+                .any(|m| matches!(&m.content, MessageContent::File { filename, .. } if filename == "notes.txt"))
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !rows.last.lock().expect("lock").as_ref().is_some_and(sent) {
+        assert!(tokio::time::Instant::now() < deadline, "never sent");
+        view.retry(failed.id.clone()).await.expect("kept to try again");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let left: Vec<_> = std::fs::read_dir(&uploads).expect("reads").flatten().map(|e| e.file_name()).collect();
+    assert!(left.is_empty(), "nothing left on its way: {left:?}");
 }

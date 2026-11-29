@@ -248,18 +248,34 @@ impl xmpp_parsers::iq::IqSetPayload for Command {}
 impl xmpp_parsers::iq::IqResultPayload for Command {}
 
 /// Removes the code point ranges a fallback marks from a body (XEP-0428), such as the quoted
-/// lines before a reply. Out-of-range or inverted ranges are ignored.
+/// lines before a reply. Out-of-range or inverted ranges are ignored, and only the first
+/// `MAX_FALLBACK_RANGES` count: a message is free to list any number of them.
 pub fn strip_fallback(body: &str, ranges: &[(usize, usize)]) -> String {
     let len = body.chars().count();
     let mut valid: Vec<(usize, usize)> =
-        ranges.iter().copied().filter(|&(start, end)| start < end && end <= len).collect();
+        ranges.iter().copied().filter(|&(start, end)| start < end && end <= len).take(MAX_FALLBACK_RANGES).collect();
     valid.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(valid.len());
+    for (start, end) in valid {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    let mut cuts = merged.into_iter().peekable();
     body.chars()
         .enumerate()
-        .filter(|(i, _)| !valid.iter().any(|&(start, end)| (start..end).contains(i)))
+        .filter(|&(i, _)| {
+            while cuts.peek().is_some_and(|&(_, end)| end <= i) {
+                cuts.next();
+            }
+            !cuts.peek().is_some_and(|&(start, _)| start <= i)
+        })
         .map(|(_, c)| c)
         .collect()
 }
+
+const MAX_FALLBACK_RANGES: usize = 8;
 
 #[cfg(test)]
 mod tests {
@@ -284,6 +300,15 @@ mod tests {
         assert_eq!(retract.id, "sid1");
         assert_eq!(retract.reason.as_deref(), Some("spam"));
         assert_eq!(retract.moderated.and_then(|m| m.occupant_id).map(|o| o.id).as_deref(), Some("oid"));
+    }
+
+    #[test]
+    fn fallback_ranges_strip_in_one_pass_merged_and_capped() {
+        assert_eq!(strip_fallback("> hi\nhello", &[(0, 5)]), "hello");
+        assert_eq!(strip_fallback("abcdefgh", &[(4, 6), (0, 2), (1, 3)]), "dgh", "overlapping, out of order");
+        assert_eq!(strip_fallback("abc", &[(2, 1), (0, 9)]), "abc", "inverted and out of range");
+        let many: Vec<(usize, usize)> = (0..20).map(|i| (i, i + 1)).collect();
+        assert_eq!(strip_fallback("abcdefghijklmnopqrst", &many), "ijklmnopqrst", "only the first eight count");
     }
 
     #[test]

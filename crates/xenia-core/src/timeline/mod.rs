@@ -168,6 +168,8 @@ pub enum MessageContent {
     Deleted,
     /// Couldn't be decrypted (yet): the key may still arrive from backup or another device.
     Encrypted,
+    /// Can never be decrypted on this device: it wasn't encrypted for it, or its keys are gone.
+    Undecryptable,
     Unsupported,
 }
 
@@ -272,6 +274,9 @@ pub enum SenderTrust {
     Untrusted,
     /// Encrypted, but the sending device can't be identified (deleted, or never seen).
     Unknown,
+    /// Someone else's message that came unencrypted into an encrypted conversation: the server,
+    /// or anyone on the way, could have written it.
+    NotEncrypted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -440,7 +445,7 @@ struct State {
     /// The first page has loaded (or wasn't needed): the read marker, if any, is in place.
     settled: bool,
     /// What cached rows were built against; when it changes, they're rebuilt.
-    cache_context: (Vec<String>, String),
+    cache_context: (Vec<String>, String, bool),
     /// When loading history last failed: asking again at once would fail the same way.
     history_failed_at: Option<std::time::Instant>,
     /// Each thread's unread state, by root, with the key it was worked out for (its latest
@@ -461,13 +466,18 @@ struct Shared {
     can_redact_others: bool,
     state: Mutex<State>,
     dirty: Notify,
-    /// A request for older (or newer) messages is in flight. Separate from `is_loading_older`,
-    /// which the SDK's own status also writes, so two requests can never overlap.
-    paginating_back: AtomicBool,
+    /// Held while older messages load. Separate from `is_loading_older`, which the SDK's own
+    /// status also writes, so two requests can never overlap.
+    paginating_back: tokio::sync::Mutex<()>,
+    /// A request for newer messages is in flight.
     paginating_forward: AtomicBool,
     /// The newest event this timeline last marked read, so scrolling near the bottom again
     /// doesn't send the same receipts again.
     last_marked: Mutex<Option<OwnedEventId>>,
+}
+
+fn leads_thread(row: &TimelineRow) -> bool {
+    matches!(row, TimelineRow::Message { message } if message.thread.is_some())
 }
 
 /// The Matrix engine's open conversation, behind a `TimelineController`.
@@ -490,8 +500,10 @@ impl Shared {
             let pinned: Vec<String> =
                 self.room.pinned_event_ids().unwrap_or_default().iter().map(|e| e.to_string()).collect();
             let my_name = self.core.my_name();
-            // Pins and my name aren't part of an item, so a change to either rebuilds every row.
-            let context = (pinned.clone(), my_name.clone());
+            let room_encrypted = self.room.encryption_state().is_encrypted();
+            // Pins, my name and encryption aren't part of an item, so a change to any rebuilds
+            // every row.
+            let context = (pinned.clone(), my_name.clone(), room_encrypted);
             if state.cache_context != context {
                 state.cache.clear();
                 state.cache_context = context;
@@ -502,6 +514,7 @@ impl Shared {
                 people: &state.people,
                 pinned: &pinned,
                 can_redact_others: self.can_redact_others,
+                room_encrypted,
                 thread_unread: &state.thread_unread,
             };
             let shows_membership = self.core.shows_membership();
@@ -622,6 +635,11 @@ impl Shared {
                 encryption: crate::rooms::summary::encryption_state(self.room.encryption_state()),
             }
         };
+        let room_id = self.room.room_id().as_str();
+        if !self.core.threaded.contains(room_id) && update.rows.iter().any(leads_thread) {
+            let (hub, room_id) = (Arc::clone(&self.hub), room_id.to_owned());
+            crate::runtime::spawn(async move { hub.learn_threads(&room_id).await });
+        }
         self.listener.on_update(update);
     }
 
@@ -696,9 +714,12 @@ impl Shared {
     }
 
     async fn paginate_backwards(self: Arc<Self>, count: u16) {
-        if self.paginating_back.swap(true, Ordering::AcqRel) {
+        // The page already loading is what the caller asks for: answering at once would leave it
+        // asking again and again until the rows arrive.
+        let Ok(_paging) = self.paginating_back.try_lock() else {
+            let _ = self.paginating_back.lock().await;
             return;
-        }
+        };
         let blocked = {
             let state = self.state.locked();
             state.is_at_start
@@ -706,7 +727,6 @@ impl Shared {
                 || state.history_failed_at.is_some_and(|at| at.elapsed() < HISTORY_RETRY)
         };
         if blocked {
-            self.paginating_back.store(false, Ordering::Release);
             return;
         }
         self.state.locked().is_loading_older = true;
@@ -761,7 +781,6 @@ impl Shared {
             // again with, so it asks again itself once the wait is over.
             state.history_failed_at.is_some() && visible(&state) == 0
         };
-        self.paginating_back.store(false, Ordering::Release);
         self.dirty.notify_one();
         if retry {
             self.retry_history_later(count);
@@ -779,6 +798,13 @@ impl Shared {
             }
         });
     }
+}
+
+/// Events to ask for when scrolling up: a screenful near the bottom, where it arrives soonest,
+/// and twice that once someone is reading far back, for half the round trips and redraws. Not
+/// more: a server takes about as long per event, so a bigger page only shows its rows later.
+fn older_page_size(loaded_items: usize) -> u16 {
+    if loaded_items < 200 { 30 } else { 60 }
 }
 
 /// The oldest event loaded, to tell whether a page of history added anything.
@@ -931,7 +957,8 @@ impl crate::network::TimelineEngine for MatrixTimeline {
     /// Loads older messages.
     async fn load_older(&self) {
         let shared = Arc::clone(&self.shared);
-        run(shared.paginate_backwards(30)).await
+        let count = older_page_size(shared.state.locked().items.len());
+        run(shared.paginate_backwards(count)).await
     }
 
     /// Loads newer messages (after jumping to a message in the past).
@@ -1308,7 +1335,7 @@ impl MatrixAccount {
                 }),
                 focus,
                 dirty: Notify::new(),
-                paginating_back: AtomicBool::new(false),
+                paginating_back: tokio::sync::Mutex::new(()),
                 paginating_forward: AtomicBool::new(false),
                 last_marked: Mutex::new(None),
             });

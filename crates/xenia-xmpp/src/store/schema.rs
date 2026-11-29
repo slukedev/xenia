@@ -157,6 +157,16 @@ const MIGRATIONS: &[&str] = &[
         devices TEXT NOT NULL,
         updated_ms INTEGER NOT NULL
     );",
+    // 6: a message that failed to decrypt but may still (its session can arrive after it)
+    // keeps its stanza until it's tried again, at most a few times.
+    "ALTER TABLE messages ADD COLUMN decryption_retry TEXT;
+    ALTER TABLE messages ADD COLUMN decryption_attempts INTEGER NOT NULL DEFAULT 0;",
+    // 7: messages that can never be read here because they were sent before this device's
+    // OMEMO identity existed. They stay stored (a later fix needs no refetch) but aren't shown.
+    "ALTER TABLE messages ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;",
+    // 8: whether a message kept to decrypt again came from a room's archive: only there does
+    // the room vouch for the sender's account in the stanza. Rows kept before count as live.
+    "ALTER TABLE messages ADD COLUMN decryption_retry_archived INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The newest schema version this build knows.

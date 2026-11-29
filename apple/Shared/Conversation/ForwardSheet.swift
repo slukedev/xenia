@@ -19,26 +19,19 @@ struct ForwardSheet: View {
 
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                Text("Forward")
-                    .font(.title2.bold())
+        MacSheet(width: MacSheetMetrics.listWidth, dividesBar: true) {
+            MacSheetHeader("Forward")
+            VStack(alignment: .leading, spacing: Theme.Spacing.m) {
                 quote
                 SearchField(text: $query, prompt: "Search Conversations")
             }
-            .padding([.horizontal, .top], Theme.Spacing.xl)
+            .padding(.horizontal, MacSheetMetrics.margin)
             .padding(.bottom, Theme.Spacing.m)
             list
-                .frame(minHeight: 280, maxHeight: 380)
-            Divider()
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(Theme.Spacing.xl)
+                .frame(height: MacSheetMetrics.listHeight)
+        } actions: {
+            SheetCancelButton { dismiss() }
         }
-        .frame(width: 440)
         .errorAlert("Couldn’t Forward the Message", message: $error)
         #else
         NavigationStack {

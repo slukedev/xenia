@@ -33,18 +33,17 @@ struct ShareContactRow: View {
             Button(OnboardingCopy.showCode) { isShowing = true }
         }
         .sheet(isPresented: $isShowing) {
-            VStack(spacing: 0) {
+            MacSheet(width: 380) {
+                MacSheetHeader(OnboardingCopy.shareContact)
                 ContactCodeView(account: account)
-                    .padding(Theme.Spacing.xxl)
-                Divider()
-                HStack {
-                    Spacer()
-                    Button("Done") { isShowing = false }
-                        .keyboardShortcut(.defaultAction)
-                }
-                .padding(Theme.Spacing.l)
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, MacSheetMetrics.margin)
+                    .padding(.top, Theme.Spacing.s)
+            } actions: {
+                Button(OrganizeCopy.done) { isShowing = false }
+                    .sheetPrimaryAction()
             }
-            .frame(width: 360)
+            .onExitCommand { isShowing = false }
         }
         #endif
     }

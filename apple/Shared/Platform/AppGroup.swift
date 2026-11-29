@@ -92,7 +92,37 @@ nonisolated enum AppGroup {
     /// The same group on both platforms, for what iCloud Keychain carries between them: an item
     /// saved on the iPhone is readable on the Mac only when both put it in one group.
     static var sharedKeychainGroup: String? {
-        let group = Bundle.main.object(forInfoDictionaryKey: "XeniaKeychainGroup") as? String
+        group(named: "XeniaKeychainGroup")
+    }
+
+    /// The app's own group, which no extension has: what only the app reads (the synced
+    /// password and recovery key) stays out of the extensions' reach.
+    static var accountsKeychainGroup: String? {
+        group(named: "XeniaAccountsKeychainGroup")
+    }
+
+    private static func group(named key: String) -> String? {
+        let group = Bundle.main.object(forInfoDictionaryKey: key) as? String
         return group.flatMap { $0.isEmpty || $0.hasPrefix("$(") ? nil : $0 }
     }
+    #if os(iOS)
+    /// A file only readable while the iPhone is unlocked (complete protection), which the app
+    /// writes whenever it's in front. The expanded notification reads it to tell a locked
+    /// iPhone from an unlocked one.
+    private static var unlockedFlag: URL? {
+        containerURL?.appending(path: "unlocked.flag")
+    }
+
+    @concurrent
+    static func markDeviceUnlocked() async {
+        guard let unlockedFlag else { return }
+        try? Data([1]).write(to: unlockedFlag, options: [.atomic, .completeFileProtection])
+    }
+
+    /// Locked, or never unlocked since Xenia last ran: the flag can't be read either way.
+    static var isDeviceLocked: Bool {
+        guard let unlockedFlag else { return true }
+        return (try? Data(contentsOf: unlockedFlag)) == nil
+    }
+    #endif
 }

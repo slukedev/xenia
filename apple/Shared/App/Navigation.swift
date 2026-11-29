@@ -60,6 +60,11 @@ enum SidebarItem: Hashable {
 
     var accountID: AccountId? { source.accountID }
 
+    /// An account's Chats or Rooms: a page of one kind, not a filter.
+    var isKindPage: Bool {
+        if case .accountKind = self { true } else { false }
+    }
+
     var key: String {
         switch self {
         case .all: "all"
@@ -146,6 +151,8 @@ final class Navigation {
     var threadCoversConversation = true
     /// A message to scroll to and highlight in the selected conversation (Mac).
     var focusedEventID: String?
+    /// Whether the window's sidebar shows, for View > Show Sidebar's title (Mac).
+    var sidebarShown = true
     /// The conversation whose Details are showing (Mac, in a popover from the toolbar).
     var detailsConversation: ConversationRef?
     /// Carried out once by the view that owns it, then cleared. It goes through here rather
@@ -153,6 +160,11 @@ final class Navigation {
     /// field, the timeline or the sidebar.
     var menuRequest: MenuRequest?
     var droppedFiles: DroppedFiles?
+    /// Photos and files New Message had waiting, sent by the conversation it opened once it's ready.
+    @ObservationIgnored var handedAttachments: (conversation: ConversationRef, outgoing: [StagedAttachments.Outgoing])?
+    /// A conversation just started from New Message, whose message field takes the keyboard once
+    /// the sheet is gone. Taken and cleared by its composer.
+    var composerFocus: ConversationRef?
     /// Search Everything opens with these words (⌘K, or Siri and Spotlight's "Search in Xenia").
     /// Taken and cleared by the view that shows it: the palette on the Mac, the list's search on iPhone.
     var everythingQuery: String?
@@ -177,6 +189,7 @@ final class Navigation {
         // Whatever sheet or thread was up would cover the conversation.
         sheet = nil
         thread = nil
+        composerFocus = nil
         threadsConversation = nil
         mentionsConversation = nil
         detailsConversation = nil
@@ -208,11 +221,30 @@ final class Navigation {
         #endif
     }
 
+    /// By Account on the Mac: the account's page takes the list column and the conversation open
+    /// beside it stays, as an iPhone page leaves the conversation pushed over it.
+    func showPage(_ id: AccountId) {
+        if page != id { page = id }
+        let item = SidebarItem.account(id)
+        guard sidebar != item else { return }
+        let open = selected
+        let remembered = selections[item]
+        sidebar = item
+        selected = open
+        selections[item] = remembered
+    }
+
     /// The files dropped on this conversation's row, handed over once.
     func takeDroppedFiles(for ref: ConversationRef) -> [URL] {
         guard let dropped = droppedFiles, dropped.conversation == ref else { return [] }
         droppedFiles = nil
         return dropped.urls
+    }
+
+    func takeHandedAttachments(for ref: ConversationRef) -> [StagedAttachments.Outgoing] {
+        guard let handed = handedAttachments, handed.conversation == ref else { return [] }
+        handedAttachments = nil
+        return handed.outgoing
     }
 
     /// A conversation that's gone (left, deleted) leaves every remembered selection, and every

@@ -122,6 +122,195 @@ impl ListState {
     }
 }
 
+/// A conversation's summary, with the number that stands for it in a `ListShape`.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SlotSummary {
+    pub slot: u32,
+    pub summary: ConversationSummary,
+}
+
+/// A `ConversationList` whose conversations are slots: the summaries themselves arrive once,
+/// in a `ListChange`, and again only when they change.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ListShape {
+    pub fingerprint: u64,
+    pub pins: Vec<u32>,
+    pub rows: Vec<u32>,
+    pub archived: Vec<u32>,
+    pub archive: ArchiveSummary,
+    pub shows_archive_row: bool,
+    pub unread: UnreadCounts,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AccountShape {
+    pub account_id: AccountId,
+    pub is_loaded: bool,
+    pub list: ListShape,
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CategoryShape {
+    pub category_id: String,
+    pub list: ListShape,
+}
+
+/// The lists as of one moment, as what changed since the change before: a `ListState` once
+/// applied to the summaries already received (see `ListMirror`). Every change is sent, in order.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ListChange {
+    pub revision: u64,
+    pub is_loaded: bool,
+    pub query: ListQuery,
+    /// Summaries new or changed since the last change, each once however many lists show it.
+    pub summaries: Vec<SlotSummary>,
+    /// Slots no list shows any more.
+    pub removed: Vec<u32>,
+    pub together: ListShape,
+    pub accounts: Vec<AccountShape>,
+    pub categories: Vec<CategoryShape>,
+}
+
+/// The sending side of `ListChange`s: which summary each slot holds, as last sent.
+#[derive(Default)]
+pub(crate) struct Slots {
+    /// By account, then conversation.
+    sent: HashMap<AccountId, HashMap<String, Sent>>,
+    last_slot: u32,
+}
+
+struct Sent {
+    slot: u32,
+    version: Option<u64>,
+    /// The revision of the last change that showed it.
+    shown: u64,
+}
+
+impl Slots {
+    /// `state` as a change against the states sent before it.
+    pub(crate) fn change(&mut self, state: &ListState) -> ListChange {
+        let mut summaries = Vec::new();
+        let together = self.shape(&state.together, state.revision, &mut summaries);
+        let accounts = state
+            .accounts
+            .iter()
+            .map(|a| AccountShape {
+                account_id: a.account_id.clone(),
+                is_loaded: a.is_loaded,
+                list: self.shape(&a.list, state.revision, &mut summaries),
+            })
+            .collect();
+        let categories = state
+            .categories
+            .iter()
+            .map(|c| CategoryShape {
+                category_id: c.category_id.clone(),
+                list: self.shape(&c.list, state.revision, &mut summaries),
+            })
+            .collect();
+        let mut removed = Vec::new();
+        for rooms in self.sent.values_mut() {
+            rooms.retain(|_, sent| {
+                let shown = sent.shown == state.revision;
+                if !shown {
+                    removed.push(sent.slot);
+                }
+                shown
+            });
+        }
+        self.sent.retain(|_, rooms| !rooms.is_empty());
+        ListChange {
+            revision: state.revision,
+            is_loaded: state.is_loaded,
+            query: state.query.clone(),
+            summaries,
+            removed,
+            together,
+            accounts,
+            categories,
+        }
+    }
+
+    fn shape(&mut self, list: &ConversationList, revision: u64, summaries: &mut Vec<SlotSummary>) -> ListShape {
+        ListShape {
+            fingerprint: list.fingerprint,
+            pins: self.slots(&list.pins, revision, summaries),
+            rows: self.slots(&list.rows, revision, summaries),
+            archived: self.slots(&list.archived, revision, summaries),
+            archive: list.archive,
+            shows_archive_row: list.shows_archive_row,
+            unread: list.unread,
+        }
+    }
+
+    fn slots(&mut self, rows: &[ConversationSummary], revision: u64, summaries: &mut Vec<SlotSummary>) -> Vec<u32> {
+        rows.iter()
+            .map(|summary| {
+                if !self.sent.contains_key(&summary.account_id) {
+                    self.sent.insert(summary.account_id.clone(), HashMap::new());
+                }
+                let rooms = self.sent.get_mut(&summary.account_id).expect("just inserted");
+                if !rooms.contains_key(summary.id.as_str()) {
+                    self.last_slot += 1;
+                    rooms.insert(summary.id.clone(), Sent { slot: self.last_slot, version: None, shown: 0 });
+                }
+                let sent = rooms.get_mut(summary.id.as_str()).expect("just inserted");
+                if sent.version != Some(summary.version) {
+                    sent.version = Some(summary.version);
+                    summaries.push(SlotSummary { slot: sent.slot, summary: summary.clone() });
+                }
+                sent.shown = revision;
+                sent.slot
+            })
+            .collect()
+    }
+}
+
+/// The receiving side: `ListChange`s applied in order give the `ListState`s they stand for.
+#[derive(Default)]
+pub struct ListMirror {
+    summaries: HashMap<u32, ConversationSummary>,
+}
+
+impl ListMirror {
+    pub fn apply(&mut self, change: ListChange) -> ListState {
+        for removed in &change.removed {
+            self.summaries.remove(removed);
+        }
+        for SlotSummary { slot, summary } in change.summaries {
+            self.summaries.insert(slot, summary);
+        }
+        let list = |shape: ListShape| {
+            let rows = |slots: Vec<u32>| slots.iter().filter_map(|slot| self.summaries.get(slot).cloned()).collect();
+            ConversationList {
+                fingerprint: shape.fingerprint,
+                pins: rows(shape.pins),
+                rows: rows(shape.rows),
+                archived: rows(shape.archived),
+                archive: shape.archive,
+                shows_archive_row: shape.shows_archive_row,
+                unread: shape.unread,
+            }
+        };
+        ListState {
+            revision: change.revision,
+            is_loaded: change.is_loaded,
+            query: change.query,
+            together: list(change.together),
+            accounts: change
+                .accounts
+                .into_iter()
+                .map(|a| AccountList { account_id: a.account_id, is_loaded: a.is_loaded, list: list(a.list) })
+                .collect(),
+            categories: change
+                .categories
+                .into_iter()
+                .map(|c| CategoryList { category_id: c.category_id, list: list(c.list) })
+                .collect(),
+        }
+    }
+}
+
 /// Messages shows nine pins at most; more pinned conversations stay in the list.
 pub const MAX_PINS: usize = 9;
 
@@ -540,5 +729,37 @@ mod tests {
         let crowded = HashMap::from([(pin(1, "a"), 0.25), (pin(1, "b"), 0.25 + 5e-7), (pin(1, "c"), 1.0 - 5e-7)]);
         let spread = pin_places(&[pin(1, "a"), pin(1, "c"), pin(1, "b")], &crowded);
         assert_eq!(spread, [(pin(1, "c"), 0.5), (pin(1, "b"), 0.75)], "a already sits at 0.25");
+    }
+
+    #[test]
+    fn list_changes_rebuild_each_state_sending_only_what_changed() {
+        let (a, b) = (account(1), account(2));
+        let state = |first: &[ConversationSummary], second: &[ConversationSummary], revision| {
+            let sources = [source(&a, first), source(&b, second)];
+            ListState { revision, ..compute(&sources, &[], &ListQuery::default()) }
+        };
+        let mut first = vec![at(1, "!a", "Alpha", false, 30), at(1, "!b", "Beta", true, 20)];
+        let second = vec![at(2, "!c", "Gamma", false, 10)];
+        let (mut slots, mut mirror) = (Slots::default(), ListMirror::default());
+        let sent =
+            |change: &ListChange| -> Vec<String> { change.summaries.iter().map(|s| s.summary.id.clone()).collect() };
+
+        let one = state(&first, &second, 1);
+        let change = slots.change(&one);
+        assert_eq!(sent(&change), ["!a", "!b", "!c"], "once each, though two lists show them");
+        assert_eq!(mirror.apply(change), one);
+
+        first[1].name = "Beta Team".into();
+        first[1].version = next_version();
+        let two = state(&first, &second, 2);
+        let change = slots.change(&two);
+        assert_eq!(sent(&change), ["!b"]);
+        assert_eq!(mirror.apply(change), two);
+
+        let three = state(&first[..1], &second, 3);
+        let change = slots.change(&three);
+        assert!(change.summaries.is_empty());
+        assert_eq!(change.removed.len(), 1);
+        assert_eq!(mirror.apply(change), three);
     }
 }

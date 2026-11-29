@@ -28,6 +28,16 @@ use crate::{
     text::{is_jumbo_emoji, mentions_in, parse_html, plain_blocks, plain_text},
 };
 
+/// The longest name shown for a person; longer ones are someone filling the screen.
+const MAX_NAME_CHARS: usize = 64;
+
+/// A sender's name as shown: no control, reordering or invisible characters, and their user ID
+/// beside it when someone else in the room goes by the same name.
+pub(crate) fn shown_name(profile: &matrix_sdk_ui::timeline::Profile, user_id: &str) -> Option<String> {
+    let name = profile.display_name.as_deref().and_then(|n| xenia_xmpp::limits::clean_line(n, MAX_NAME_CHARS))?;
+    Some(if profile.display_name_ambiguous { format!("{name} ({user_id})") } else { name })
+}
+
 /// Who's who in this room, for read receipts, reactions and typing.
 #[derive(Default, Clone)]
 pub(crate) struct People {
@@ -50,7 +60,7 @@ impl People {
         for item in items {
             if let Some(event) = item.as_event()
                 && let TimelineDetails::Ready(profile) = event.sender_profile()
-                && let Some(name) = profile.display_name.clone().filter(|n| !n.trim().is_empty())
+                && let Some(name) = shown_name(profile, event.sender().as_str())
             {
                 self.names
                     .insert(event.sender().to_string(), (name, profile.avatar_url.as_ref().map(|a| a.to_string())));
@@ -66,6 +76,8 @@ pub(crate) struct Context<'a> {
     pub people: &'a People,
     pub pinned: &'a [String],
     pub can_redact_others: bool,
+    /// The room is end-to-end encrypted: someone's unencrypted message there stands out.
+    pub room_encrypted: bool,
 }
 
 /// The row an item becomes, before layout. `None` for items that aren't shown (date dividers,
@@ -83,7 +95,7 @@ pub(crate) fn raw_row(item: &TimelineItem, cx: &Context<'_>) -> Option<Raw> {
 fn sender_profile(event: &EventTimelineItem) -> (String, Option<String>) {
     match event.sender_profile() {
         TimelineDetails::Ready(p) => (
-            p.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| event.sender().to_string()),
+            shown_name(p, event.sender().as_str()).unwrap_or_else(|| event.sender().to_string()),
             p.avatar_url.as_ref().map(|a| a.to_string()),
         ),
         _ => (event.sender().to_string(), None),
@@ -160,10 +172,10 @@ fn event_row(id: String, event: &EventTimelineItem, cx: &Context<'_>) -> Option<
         is_edited,
         mentions_me,
         send_state,
-        sender_trust: if content.is_unable_to_decrypt() {
-            SenderTrust::NotApplicable
-        } else {
-            sender_trust(event.encryption_info().map(|info| &info.verification_state))
+        sender_trust: match event.encryption_info() {
+            _ if content.is_unable_to_decrypt() => SenderTrust::NotApplicable,
+            None if cx.room_encrypted && !event.is_own() => SenderTrust::NotEncrypted,
+            info => sender_trust(info.map(|info| &info.verification_state)),
         },
         reactions,
         reply: msg.in_reply_to.as_ref().map(|r| reply_preview(r, cx)),
@@ -400,7 +412,7 @@ fn reply_preview(reply: &InReplyToDetails, cx: &Context<'_>) -> ReplyPreview {
     match &reply.event {
         TimelineDetails::Ready(embedded) => {
             let name = match &embedded.sender_profile {
-                TimelineDetails::Ready(p) => p.display_name.clone().filter(|n| !n.trim().is_empty()),
+                TimelineDetails::Ready(p) => shown_name(p, embedded.sender.as_str()),
                 _ => None,
             }
             .unwrap_or_else(|| cx.people.name(embedded.sender.as_str()));
@@ -447,9 +459,7 @@ fn thread_summary(msg: &MsgLikeContent, root: Option<&str>, cx: &Context<'_>) ->
         _ => None,
     };
     let latest_name = latest.map(|e| match &e.sender_profile {
-        TimelineDetails::Ready(p) => {
-            p.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| e.sender.to_string())
-        }
+        TimelineDetails::Ready(p) => shown_name(p, e.sender.as_str()).unwrap_or_else(|| e.sender.to_string()),
         _ => cx.people.name(e.sender.as_str()),
     });
     let latest_body = latest.and_then(|e| {
@@ -484,6 +494,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn profile(name: &str, ambiguous: bool) -> matrix_sdk_ui::timeline::Profile {
+        matrix_sdk_ui::timeline::Profile {
+            display_name: Some(name.to_owned()),
+            display_name_ambiguous: ambiguous,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_name_loses_its_reordering_and_invisible_characters() {
+        assert_eq!(shown_name(&profile("Al\u{202E}ice\u{200B}", false), "@a:x").as_deref(), Some("Alice"));
+        assert_eq!(shown_name(&profile("\u{200B} ", false), "@a:x"), None);
+    }
+
+    #[test]
+    fn a_name_someone_else_shares_shows_the_user_id() {
+        assert_eq!(
+            shown_name(&profile("Alice", true), "@alice:evil.example").as_deref(),
+            Some("Alice (@alice:evil.example)")
+        );
+    }
 
     #[test]
     fn bridged_gifs_play_as_gifs_and_other_videos_do_not() {

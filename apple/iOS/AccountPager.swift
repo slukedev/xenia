@@ -38,6 +38,9 @@ struct AccountPager: View {
         }
         .scrollTargetBehavior(.paging)
         .scrollIndicators(.hidden)
+        // Each page's list draws its own soft edge under the bar; the pager's own would be a
+        // hard edge with a hairline across the top.
+        .scrollEdgeEffectHidden(true, for: .top)
         .scrollPosition(id: $position)
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             guard geometry.containerSize.width > 0 else { return 0 }
@@ -249,11 +252,12 @@ private struct AccountTab: View {
                         }
                     }
                 if showsLabel {
-                    Text(account.displayTitle)
+                    let name = account.listName(among: model.accounts)
+                    Text(name)
                         .font(.caption2.weight(isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? AnyShapeStyle(account.tint) : AnyShapeStyle(.primary))
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .truncationMode(name == account.address ? .middle : .tail)
                         .padding(.horizontal, Theme.Spacing.xs)
                 }
             }

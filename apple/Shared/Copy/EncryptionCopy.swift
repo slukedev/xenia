@@ -21,6 +21,8 @@ enum EncryptionCopy {
     static let turnOff = String(localized: "Turn Off")
     static let loadFailed = String(localized: "Couldn’t Load Devices")
     static let newDevicesFooter = String(localized: "Your message sends once you’ve decided.")
+    static let waitingToUnlockHelp = String(localized: "This device doesn’t have this message’s key yet. It unlocks when the key arrives.")
+    static let undecryptableHelp = String(localized: "This message wasn’t encrypted for this device. Read it on the device it was sent to.")
 
     static func devicesOf(_ name: String) -> String {
         String(localized: "\(name)’s Devices", comment: "A person's encryption devices")
@@ -66,6 +68,7 @@ enum EncryptionCopy {
         case .unverified: String(localized: "Sent from an unverified device")
         case .untrusted: String(localized: "Sent from an untrusted device")
         case .unknown: String(localized: "Sent from an unknown device")
+        case .notEncrypted: String(localized: "Not encrypted")
         case .notApplicable, .verified, .trusted: nil
         }
     }

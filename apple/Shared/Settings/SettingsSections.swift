@@ -68,9 +68,9 @@ struct DisplayNameRow: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        LabeledContent("Your Name") {
+        LabeledContent(AccountsCopy.name) {
             HStack {
-                TextField("Your Name", text: $name, prompt: Text("Your Name"))
+                TextField(AccountsCopy.name, text: $name, prompt: Text(AccountsCopy.name))
                     .labelsHidden()
                     .multilineTextAlignment(.trailing)
                     .focused($focused)
@@ -221,28 +221,30 @@ struct PrivacySettingsSections: View {
 
     var body: some View {
         @Bindable var preferences = model.preferences
-        SettingsToggleSection(
-            title: "Send Read Receipts",
-            detail: SettingsCopy.readReceiptsFooter(preferences.sendReadReceipts),
-            isOn: $preferences.sendReadReceipts
-        )
-        SettingsToggleSection(
-            title: "Share Typing Status",
-            detail: SettingsCopy.typingFooter(preferences.sendTypingNotifications),
-            isOn: $preferences.sendTypingNotifications
-        )
-        SettingsToggleSection(
-            title: "Show Link Previews",
-            detail: SettingsCopy.linkPreviewsFooter(preferences.linkPreviews),
-            isOn: $preferences.linkPreviews
-        )
-        if preferences.linkPreviews {
-            SettingsToggleSection(
+        let toggles = [
+            SettingsToggle(
+                title: "Send Read Receipts",
+                detail: SettingsCopy.readReceiptsFooter(preferences.sendReadReceipts),
+                isOn: $preferences.sendReadReceipts
+            ),
+            SettingsToggle(
+                title: "Share Typing Status",
+                detail: SettingsCopy.typingFooter(preferences.sendTypingNotifications),
+                isOn: $preferences.sendTypingNotifications
+            ),
+            SettingsToggle(
+                title: "Show Link Previews",
+                detail: SettingsCopy.linkPreviewsFooter(preferences.linkPreviews),
+                isOn: $preferences.linkPreviews
+            ),
+        ] + (preferences.linkPreviews ? [
+            SettingsToggle(
                 title: "Previews in Encrypted Conversations",
                 detail: SettingsCopy.encryptedLinkPreviewsFooter(preferences.linkPreviewsEncrypted),
                 isOn: $preferences.linkPreviewsEncrypted
-            )
-        }
+            ),
+        ] : [])
+        SettingsToggleGroup(toggles: toggles)
         #if os(iOS)
         AppLockSection()
         #endif
@@ -255,22 +257,76 @@ struct ConversationSettingsSections: View {
 
     var body: some View {
         @Bindable var preferences = model.preferences
-        SettingsToggleSection(
-            title: "Show Joins and Leaves",
-            detail: SettingsCopy.membershipFooter(preferences.showMembershipChanges),
-            isOn: $preferences.showMembershipChanges,
-            header: Self.togglesHeader
+        SettingsToggleGroup(header: Self.togglesHeader, toggles: [
+            SettingsToggle(
+                title: "Show Joins and Leaves",
+                detail: SettingsCopy.membershipFooter(preferences.showMembershipChanges),
+                isOn: $preferences.showMembershipChanges
+            ),
+            SettingsToggle(
+                title: "Color-Code People",
+                detail: SettingsCopy.colorCodeFooter(preferences.colorCodePeople),
+                isOn: $preferences.colorCodePeople
+            ),
+            SettingsToggle(
+                title: "Sync Drafts with iCloud",
+                detail: SettingsCopy.syncDraftsFooter(preferences.syncDrafts),
+                isOn: $preferences.syncDrafts
+            ),
+        ])
+        BubbleColorSection(preferences: preferences)
+        SettingsToggleGroup(header: "Buttons", toggles: [
+            SettingsToggle(
+                title: "Threads",
+                detail: SettingsCopy.threadsButtonFooter(preferences.showsThreadsButton),
+                isOn: $preferences.showsThreadsButton
+            ),
+            SettingsToggle(
+                title: "Mentions",
+                detail: SettingsCopy.mentionsButtonFooter(preferences.showsMentionsButton),
+                isOn: $preferences.showsMentionsButton
+            ),
+        ])
+    }
+}
+
+/// My bubbles' color: each account's own, or one for every conversation.
+struct BubbleColorSection: View {
+    @Bindable var preferences: Preferences
+
+    var body: some View {
+        let matches = $preferences.bubblesMatchAccount.animation(Theme.Motion.row)
+        let color = Binding(
+            get: { UInt32(preferences.bubbleColor) },
+            set: { preferences.bubbleColor = Int($0) }
         )
-        SettingsToggleSection(
-            title: "Color-Code People",
-            detail: SettingsCopy.colorCodeFooter(preferences.colorCodePeople),
-            isOn: $preferences.colorCodePeople
-        )
-        SettingsToggleSection(
-            title: "Sync Drafts with iCloud",
-            detail: SettingsCopy.syncDraftsFooter(preferences.syncDrafts),
-            isOn: $preferences.syncDrafts
-        )
+        let footer = SettingsCopy.bubblesFooter(matchAccount: preferences.bubblesMatchAccount)
+        Section {
+            #if os(macOS)
+            SettingsDetailRow(title: Text("Match Account Color"), detail: Text(footer)) {
+                Toggle("Match Account Color", isOn: matches)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+            if !preferences.bubblesMatchAccount {
+                LabeledContent("Color") {
+                    ColorChoices(selection: color)
+                }
+            }
+            #else
+            Toggle("Match Account Color", isOn: matches)
+            if !preferences.bubblesMatchAccount {
+                ColorChoices(selection: color)
+                    .frame(maxWidth: .infinity)
+            }
+            #endif
+        } header: {
+            Text("Bubbles")
+        } footer: {
+            #if os(iOS)
+            Text(footer)
+            #endif
+        }
     }
 }
 
@@ -357,7 +413,6 @@ struct RemoveAccountSection: View {
     @Environment(AppModel.self) private var model
     @State private var confirming = false
     @State private var removing = false
-    @State private var error: String?
 
     var body: some View {
         Section {
@@ -365,7 +420,7 @@ struct RemoveAccountSection: View {
             // The Mac puts the account's action at the trailing edge, as System Settings does.
             SettingsDetailRow(
                 title: Text(AccountsCopy.removeAccount),
-                detail: Text(AccountsCopy.removeMessage)
+                detail: Text(AccountsCopy.removeMessage(isOnly: !model.hasSeveralAccounts))
             ) {
                 HStack(spacing: Theme.Spacing.s) {
                     if removing { ProgressView().controlSize(.small) }
@@ -388,15 +443,45 @@ struct RemoveAccountSection: View {
             .disabled(removing)
             #endif
         }
-        .confirmationDialog(AccountsCopy.removeTitle(account.displayTitle), isPresented: $confirming, titleVisibility: .visible) {
-            Button(AccountsCopy.remove, role: .destructive, action: remove)
-        } message: {
-            Text(SettingsCopy.removeWarning(account, backup: model.encryption[account.id]?.backup))
-        }
-        .errorAlert("Couldn’t Remove the Account", message: $error)
+        .removeAccountDialog(account, isPresented: $confirming, removing: $removing, removed: removed)
+    }
+}
+
+extension View {
+    /// Asks before removing an account, saying what it costs, then removes it.
+    func removeAccountDialog(
+        _ account: AccountInfo?, isPresented: Binding<Bool>, removing: Binding<Bool>, removed: @escaping () -> Void = {}
+    ) -> some View {
+        modifier(RemoveAccountDialog(account: account, isPresented: isPresented, removing: removing, removed: removed))
+    }
+}
+
+private struct RemoveAccountDialog: ViewModifier {
+    let account: AccountInfo?
+    @Binding var isPresented: Bool
+    @Binding var removing: Bool
+    let removed: () -> Void
+
+    @Environment(AppModel.self) private var model
+    @State private var error: String?
+
+    func body(content: Content) -> some View {
+        let everywhere = account.map(model.removesEverywhere) ?? false
+        content
+            .confirmationDialog(
+                AccountsCopy.removeTitle(account?.displayTitle ?? ""), isPresented: $isPresented,
+                titleVisibility: .visible, presenting: account
+            ) { account in
+                Button(everywhere ? AccountsCopy.removeEverywhere : AccountsCopy.remove, role: .destructive) { remove(account) }
+            } message: { account in
+                Text(SettingsCopy.removeWarning(
+                    account, backup: model.encryption[account.id]?.backup, isOnly: !model.hasSeveralAccounts, everywhere: everywhere
+                ))
+            }
+            .errorAlert("Couldn’t Remove the Account", message: $error)
     }
 
-    private func remove() {
+    private func remove(_ account: AccountInfo) {
         removing = true
         let id = account.id
         Task {
@@ -411,7 +496,74 @@ struct RemoveAccountSection: View {
     }
 }
 
-/// A Matrix account in iCloud Keychain, so your other devices sign in to it by themselves.
+/// Sync with iCloud: this device's one switch for everything that follows you between devices.
+struct CloudSyncSection: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        CloudSyncSwitch(
+            isOn: Binding(get: { model.cloud.isActive }, set: { model.setSyncsWithICloud($0) }),
+            isAvailable: model.cloud.isAvailable
+        )
+    }
+}
+
+struct CloudSyncSwitch: View {
+    @Binding var isOn: Bool
+    let isAvailable: Bool
+
+    var body: some View {
+        let footer = SettingsCopy.cloudSyncFooter(isAvailable: isAvailable, isOn: isOn)
+        Section {
+            #if os(macOS)
+            SettingsDetailRow(title: Text(SettingsCopy.syncWithICloud), detail: Text(footer), systemImage: "icloud.fill", tint: .blue) {
+                Toggle(SettingsCopy.syncWithICloud, isOn: $isOn)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .disabled(!isAvailable)
+            }
+            #else
+            Toggle(isOn: $isOn) {
+                Label {
+                    Text(SettingsCopy.syncWithICloud)
+                } icon: {
+                    SettingsIconTile(systemImage: "icloud.fill", color: .blue)
+                }
+            }
+            .disabled(!isAvailable)
+            #endif
+        } footer: {
+            #if os(iOS)
+            Text(footer)
+            #endif
+        }
+    }
+}
+
+#Preview("Bubbles, Match Account") {
+    Form { BubbleColorSection(preferences: Preferences(defaults: UserDefaults(suiteName: "xenia.preview.bubbles.on")!, legacy: nil)) }
+}
+
+#Preview("Bubbles, Chosen Color") {
+    let preferences = Preferences(defaults: UserDefaults(suiteName: "xenia.preview.bubbles.off")!, legacy: nil)
+    preferences.bubblesMatchAccount = false
+    preferences.bubbleColor = 6
+    return Form { BubbleColorSection(preferences: preferences) }
+}
+
+#Preview("Sync with iCloud") {
+    @Previewable @State var on = true
+    @Previewable @State var off = false
+    Form {
+        CloudSyncSwitch(isOn: $on, isAvailable: true)
+        CloudSyncSwitch(isOn: $off, isAvailable: true)
+        CloudSyncSwitch(isOn: .constant(false), isAvailable: false)
+    }
+    .formStyle(.grouped)
+    .frame(minWidth: 320, idealWidth: 520)
+}
+
+/// An account in iCloud Keychain, so your other devices sign in to it by themselves.
 struct CloudSection: View {
     let account: AccountInfo
 
@@ -431,18 +583,18 @@ struct CloudSection: View {
         let isOn = Binding(
             get: { isInCloud },
             set: { on in
-                if on { askingPassword = true } else { model.forgetCloudAccount(account.id) }
+                if on { turnOn() } else { model.forgetCloudAccount(account.id) }
             }
         )
         Section {
             #if os(macOS)
             SettingsDetailRow(
-                title: Text("Sign In on Your Other Devices"),
+                title: Text(SettingsCopy.cloudSignInTitle),
                 detail: Text(SettingsCopy.cloudSignInFooter(isInCloud)),
                 systemImage: "icloud.fill",
                 tint: .blue
             ) {
-                Toggle("Sign In on Your Other Devices", isOn: isOn)
+                Toggle(SettingsCopy.cloudSignInTitle, isOn: isOn)
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .disabled(checking)
@@ -450,7 +602,7 @@ struct CloudSection: View {
             #else
             Toggle(isOn: isOn) {
                 Label {
-                    Text("Sign In on Your Other Devices")
+                    Text(SettingsCopy.cloudSignInTitle)
                 } icon: {
                     SettingsIconTile(systemImage: "icloud.fill", color: .blue)
                 }
@@ -464,42 +616,66 @@ struct CloudSection: View {
             Text(SettingsCopy.cloudSignInFooter(isInCloud))
             #endif
         }
-        .alert("Sign In on Your Other Devices", isPresented: $askingPassword) {
+        .alert(SettingsCopy.cloudSignInTitle, isPresented: $askingPassword) {
             SecureField("Password", text: $password)
             Button("Cancel", role: .cancel) { password = "" }
-            Button("Turn On") { turnOn() }
+            Button("Turn On") { submitPassword() }
         } message: {
-            Text("Your password is saved in iCloud Keychain so your other devices can sign in.")
+            Text(SettingsCopy.cloudPasswordMessage)
         }
         .errorAlert(problemIsPassword ? "Incorrect Password" : "Couldn’t Turn On Signing In", message: $problem)
         .sensoryFeedback(.success, trigger: turnedOn)
     }
 
-    /// Checks the password with the server first: a typo kept in iCloud would leave every new
-    /// device failing to sign in, with the toggle saying all is well.
+    /// XMPP keeps its password on this device, so it needn't be asked for; Matrix keeps a
+    /// session instead, so it is.
     private func turnOn() {
+        guard account.network == .xmpp else {
+            askingPassword = true
+            return
+        }
+        checking = true
+        Task {
+            defer { checking = false }
+            guard let stored = await model.storedXMPPPassword(account.id) else {
+                askingPassword = true
+                return
+            }
+            await keep(stored)
+        }
+    }
+
+    private func submitPassword() {
         let typed = password
         password = ""
-        guard !typed.isEmpty, let matrix = model.matrix(account.id) else { return }
+        guard !typed.isEmpty else { return }
         checking = true
         Task {
             defer { checking = false }
             do {
-                try await matrix.checkPassword(password: typed)
-                model.rememberAccount(account, password: typed, turningOn: true)
-                if isInCloud {
-                    turnedOn += 1
-                } else {
-                    problemIsPassword = false
-                    problem = String(localized: "Turn on iCloud Keychain in \(SettingsCopy.systemSettingsName), then try again.")
+                // Checked with the server first: a typo kept in iCloud would leave every new
+                // device failing to sign in, with the switch saying all is well.
+                if account.network == .matrix {
+                    guard let matrix = model.matrix(account.id) else { return }
+                    try await matrix.checkPassword(password: typed)
                 }
+                await keep(typed)
             } catch XeniaError.InvalidCredentials {
                 problemIsPassword = true
-                problem = String(localized: "Try again with your account password.")
+                problem = SettingsCopy.cloudWrongPassword
             } catch {
                 problemIsPassword = false
                 problem = Copy.error(error)
             }
+        }
+    }
+
+    private func keep(_ password: String) async {
+        if await model.rememberAccount(account, password: password) {
+            turnedOn += 1
+        } else {
+            problemIsPassword = false
+            problem = SettingsCopy.cloudKeychainOff
         }
     }
 }

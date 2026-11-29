@@ -8,7 +8,7 @@
 
 use std::sync::{
     Arc, Mutex, Once, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use matrix_sdk::{
@@ -49,8 +49,8 @@ use crate::{
     rooms::{ARCHIVED_TAG, RoomListHub},
     runtime::{TaskGuard, run},
     session::{
-        LEGACY_SESSION_KEY, Process, Server, StoredSession, build_client, lock_crypto_store, new_passphrase,
-        remove_stores, session_key,
+        LEGACY_SESSION_KEY, ParkedIndex, Process, Server, StoredSession, build_client, lock_crypto_store,
+        new_passphrase, remove_stores, session_key,
     },
     sync::{MutexExt, RwLockExt},
 };
@@ -85,6 +85,8 @@ pub(crate) struct Core {
     notification_context: Arc<Mutex<NotificationContext>>,
     public_receipts: Arc<AtomicBool>,
     show_membership: Arc<AtomicBool>,
+    /// Rooms with threads, kept across launches.
+    pub threaded: crate::rooms::threaded::ThreadedRooms,
 }
 
 impl Core {
@@ -134,6 +136,8 @@ struct Active {
     sync: Arc<SyncService>,
     hub: Arc<RoomListHub>,
     _tasks: Vec<TaskGuard>,
+    /// Held while paused; goes with the session.
+    parked_index: Mutex<Option<ParkedIndex>>,
 }
 
 /// What a server offers, checked while someone types its address.
@@ -187,9 +191,14 @@ pub struct MatrixAccount {
     /// The app is in the background, where iOS suspends it: a session opened meanwhile waits to
     /// sync, since being suspended mid-write to the shared stores gets the app killed.
     paused: tokio::sync::Mutex<bool>,
+    /// Counts pauses, so an index parked after a resume (or a later pause) is let go.
+    pauses: AtomicU64,
 }
 
 static TRACING: Once = Once::new();
+
+/// How many times the first check of this device's keys waits for them to reach the server.
+const OWN_KEYS_RETRIES: u32 = 8;
 
 /// Sessions whose sign-out never reached the server (signed out offline, say). Their tokens
 /// still work there, and their pushers keep sending this device pushes, so the logout is tried
@@ -219,16 +228,34 @@ struct PendingLogout {
 /// elsewhere.
 const RELEASE_LOG_LIMITS: &[&str] = &["tokio_xmpp=info", "xmpp_parsers=info", "minidom=info"];
 
+/// The indicator for a Matrix account. The room list is set up once the server has answered
+/// with the first rooms; it only reaches `Running` on the answer after that, which for an
+/// account with nothing new can be a whole long poll later, so set up already counts as
+/// connected.
+fn connection_of(sync: &SyncState, list: &RoomListState) -> ConnectionState {
+    match sync {
+        SyncState::Offline => ConnectionState::Offline,
+        SyncState::Error(_) => ConnectionState::Error,
+        SyncState::Running if matches!(list, RoomListState::SettingUp | RoomListState::Running) => {
+            ConnectionState::Connected
+        }
+        _ => ConnectionState::Connecting,
+    }
+}
+
 pub(crate) fn init_tracing() {
     TRACING.call_once(|| {
-        let mut filter = tracing_subscriber::EnvFilter::try_from_env("XENIA_LOG")
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,xenia_core=info,matrix_sdk::encryption=warn"));
+        let mut filter = tracing_subscriber::EnvFilter::try_from_env("XENIA_LOG").unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new(
+                "warn,xenia_core=info,xenia_xmpp=info,xenia_omemo=info,matrix_sdk::encryption=warn",
+            )
+        });
         if !cfg!(debug_assertions) {
             for directive in RELEASE_LOG_LIMITS.iter().filter_map(|d| d.parse().ok()) {
                 filter = filter.add_directive(directive);
             }
         }
-        let _ = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(false).with_target(false).try_init();
+        crate::logging::install(filter);
     });
 }
 
@@ -295,6 +322,7 @@ impl MatrixAccount {
     async fn activate(self: &Arc<Self>, client: Client, stored: StoredSession) -> Result<Account> {
         let user_id = client.user_id().ok_or(XeniaError::NotSignedIn)?.to_string();
         lock_crypto_store(&client, Process::App).await?;
+        let threaded = crate::rooms::threaded::ThreadedRooms::load(&client).await;
         let core = Arc::new(Core {
             account_id: self.account_id.clone(),
             client: client.clone(),
@@ -305,6 +333,7 @@ impl MatrixAccount {
             notification_context: Arc::clone(&self.settings.notification_context),
             public_receipts: Arc::clone(&self.settings.public_receipts),
             show_membership: Arc::clone(&self.settings.show_membership),
+            threaded,
         });
 
         // Offline mode keeps the service alive through network drops and resumes by itself.
@@ -318,12 +347,14 @@ impl MatrixAccount {
         );
         let hub = RoomListHub::new(Arc::clone(&core));
         hub.start(sync.room_list_service());
+        hub.watch_thread_replies(&client);
         crate::verification::watch_verification_requests(&client, Arc::clone(&self.listener));
 
         let tasks = vec![
             self.watch_connection(&sync),
             self.watch_session_changes(&client, stored.folder.clone()),
             watch_encryption(&client, Arc::clone(&self.listener)),
+            self.watch_own_keys(&client, stored.folder.clone()),
         ];
 
         self.retry_pending_logouts();
@@ -337,12 +368,19 @@ impl MatrixAccount {
             homeserver: client.homeserver().to_string().trim_end_matches('/').to_owned(),
         };
 
+        let paused = self.paused.lock().await;
+        let park = paused.then(|| self.pauses.load(Ordering::Acquire));
         *self.current_hub.write_now() = Some(Arc::clone(&hub));
-        *self.active.write().await =
-            Some(Active { core: Arc::clone(&core), stored, sync: Arc::clone(&sync), hub, _tasks: tasks });
+        *self.active.write().await = Some(Active {
+            core: Arc::clone(&core),
+            stored,
+            sync: Arc::clone(&sync),
+            hub,
+            _tasks: tasks,
+            parked_index: Mutex::new(None),
+        });
         self.set_account(Some(account.clone()));
         self.listener.on_session_changed(SessionState::SignedIn { account: account.clone() });
-        let paused = self.paused.lock().await;
         if !*paused {
             sync.start().await;
             // Anything the share extension couldn't send itself goes out now. Not while paused in
@@ -355,6 +393,9 @@ impl MatrixAccount {
             ));
         }
         drop(paused);
+        if let Some(pause) = park {
+            self.park_index(&core, pause).await;
+        }
 
         // The profile arrives a moment later; the account updates when it does.
         self.load_profile_until_read();
@@ -538,12 +579,7 @@ impl MatrixAccount {
             let mut list_state = list_states.get();
             let mut last = None;
             loop {
-                let connection = match &sync_state {
-                    SyncState::Offline => ConnectionState::Offline,
-                    SyncState::Error(_) => ConnectionState::Error,
-                    SyncState::Running if matches!(list_state, RoomListState::Running) => ConnectionState::Connected,
-                    _ => ConnectionState::Connecting,
-                };
+                let connection = connection_of(&sync_state, &list_state);
                 if last != Some(connection) {
                     last = Some(connection);
                     listener.on_connection_changed(connection);
@@ -600,6 +636,54 @@ impl MatrixAccount {
         })
     }
 
+    /// Checks that the server knows this device by this store's keys, now and whenever the
+    /// account's devices change. When it doesn't (another copy of the app or a reinstall made
+    /// new keys under the same device), the device stops here before it sends anything nobody
+    /// could read, and the account asks to be signed in again.
+    fn watch_own_keys(self: &Arc<Self>, client: &Client, folder: String) -> TaskGuard {
+        let this = Arc::downgrade(self);
+        let client = client.clone();
+        TaskGuard::spawn(async move {
+            let Ok(changes) = client.encryption().devices_stream().await else { return };
+            let mut changes = std::pin::pin!(changes);
+            let me = client.user_id().map(ToOwned::to_owned);
+            let mut checks = 0u32;
+            loop {
+                match crate::encryption::own_keys_match(&client).await {
+                    Some(false) => {
+                        let Some(this) = this.upgrade() else { return };
+                        warn!("The server knows this device by other keys; it stops here");
+                        crate::session::mark_keys_changed(&this.config, &folder).await;
+                        // Ending the session drops this task: do it from a fresh one.
+                        crate::runtime::spawn(async move {
+                            let _gate = this.gate.lock().await;
+                            let running = this.active.read().await.as_ref().map(|a| a.stored.folder.clone());
+                            if running.as_deref() == Some(folder.as_str()) {
+                                this.end_session(Some(SignOutReason::KeysChanged), Ending::Keep).await;
+                            }
+                        });
+                        return;
+                    }
+                    // Not uploaded yet, or the server can't be asked: again shortly, a few times.
+                    None if checks < OWN_KEYS_RETRIES => {
+                        checks += 1;
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        continue;
+                    }
+                    _ => {}
+                }
+                // Then again whenever this account's devices change.
+                loop {
+                    let Some(update) = futures_util::StreamExt::next(&mut changes).await else { return };
+                    let mine = |user: &matrix_sdk::ruma::OwnedUserId| Some(user) == me.as_ref();
+                    if update.new.keys().any(mine) || update.changed.keys().any(mine) {
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
     /// Stops the running session and reports `SignedOut`. `reason` explains it to the person
     /// when it happened by itself; `ending` says whether anything on disk goes with it.
     async fn end_session(&self, reason: Option<SignOutReason>, ending: Ending) {
@@ -633,10 +717,14 @@ impl MatrixAccount {
     }
 
     /// Ends a session saved here but not running (kept after a restore that failed): on the
-    /// server when it can be reached, and on this device now. Call with the gate held.
+    /// server when it can be reached, and on this device now. One whose stores aren't in this
+    /// container is another copy's (sharing the Keychain), and its device stays signed in.
+    /// Call with the gate held.
     async fn discard_saved_session(&self) {
         let Some(saved) = self.load_session() else { return };
-        self.add_pending_logout(saved.homeserver_url.clone(), saved.session.clone());
+        if crate::session::crypto_store_is_here(&self.config, &saved.folder).await {
+            self.add_pending_logout(saved.homeserver_url.clone(), saved.session.clone());
+        }
         remove_stores(&self.config, &saved.folder).await;
         self.forget_saved_session(&saved.folder);
         self.remove_saved_files().await;
@@ -722,6 +810,7 @@ impl MatrixAccount {
             sign_out_requested: AtomicBool::new(false),
             sign_out_wakes: tokio::sync::Notify::new(),
             paused: tokio::sync::Mutex::new(false),
+            pauses: AtomicU64::new(0),
         })
     }
 
@@ -744,6 +833,16 @@ impl MatrixAccount {
                 this.listener.on_session_changed(SessionState::SignedOut { reason: None });
                 return;
             };
+            // A session without its keys here: the app's container went while the Keychain kept
+            // the session (deleted and installed again), or this is another copy of the app that
+            // shares the Keychain but not the container. Opening it would make new keys for a
+            // device known by others, and every verification after would fail. It isn't touched
+            // (it may be another copy's); signing in here makes a new device.
+            if !crate::session::has_crypto_store(&this.config, &stored.folder).await {
+                warn!("The saved session's encryption keys aren't here; not opening it");
+                this.listener.on_session_changed(SessionState::SignedOut { reason: Some(SignOutReason::KeysChanged) });
+                return;
+            }
             let mut delay = std::time::Duration::from_secs(2);
             // Opening the stores can fail for a moment (the notification extension holding the
             // database, a busy disk): only give the session up after it keeps failing.
@@ -948,9 +1047,32 @@ impl MatrixAccount {
     pub(crate) async fn pause(&self) {
         let mut paused = self.paused.lock().await;
         *paused = true;
-        let sync = self.active.read().await.as_ref().map(|a| Arc::clone(&a.sync));
-        if let Some(sync) = sync {
-            run(async move { sync.stop().await }).await;
+        let pause = self.pauses.fetch_add(1, Ordering::AcqRel) + 1;
+        let running = self.active.read().await.as_ref().and_then(|a| {
+            let parked = a.parked_index.locked().is_some();
+            (!parked).then(|| (Arc::clone(&a.sync), Arc::clone(&a.core)))
+        });
+        let Some((sync, core)) = running else { return };
+        run(async move { sync.stop().await }).await;
+        // Parking waits for an index write to finish, which can take a while: `resume` must not
+        // wait behind it.
+        drop(paused);
+        self.park_index(&core, pause).await;
+    }
+
+    /// Holds `core`'s search index while the app stays in the pause numbered `pause`.
+    async fn park_index(&self, core: &Arc<Core>, pause: u64) {
+        let client = core.client.clone();
+        let parked = run(ParkedIndex::park(client)).await;
+        let paused = self.paused.lock().await;
+        if !*paused || self.pauses.load(Ordering::Acquire) != pause {
+            return;
+        }
+        // The same session still: one signed out meanwhile took its index with it.
+        if let Some(active) = self.active.read().await.as_ref()
+            && Arc::ptr_eq(&active.core, core)
+        {
+            *active.parked_index.locked() = Some(parked);
         }
     }
 
@@ -959,7 +1081,10 @@ impl MatrixAccount {
     pub(crate) async fn resume(&self) {
         let mut paused = self.paused.lock().await;
         *paused = false;
-        let active = self.active.read().await.as_ref().map(|a| (Arc::clone(&a.sync), Arc::clone(&a.core)));
+        let active = self.active.read().await.as_ref().map(|a| {
+            a.parked_index.locked().take();
+            (Arc::clone(&a.sync), Arc::clone(&a.core))
+        });
         if let Some((sync, core)) = active {
             let data_dir = self.config.data_dir.clone();
             run(async move {
@@ -1200,6 +1325,19 @@ impl MatrixAccount {
         .await
     }
 
+    /// Joined and invited members from the store, without loading them from the server.
+    pub(crate) async fn known_members(&self, room_id: String) -> Option<Vec<Member>> {
+        let room = self.sdk_room(&room_id).await.ok()?;
+        let me = self.core().await.ok()?.user_id.clone();
+        run(async move {
+            let members =
+                room.members_no_sync(matrix_sdk::RoomMemberships::JOIN | matrix_sdk::RoomMemberships::INVITE).await?;
+            Ok::<_, XeniaError>(members.iter().map(|m| member(m, &me)).collect::<Vec<Member>>())
+        })
+        .await
+        .ok()
+    }
+
     /// People in the server's user directory.
     pub(crate) async fn search_people(&self, query: String) -> Result<Vec<Person>> {
         let core = self.core().await?;
@@ -1409,6 +1547,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_account_is_connected_once_the_server_has_sent_its_first_rooms() {
+        assert_eq!(connection_of(&SyncState::Running, &RoomListState::Init), ConnectionState::Connecting);
+        assert_eq!(connection_of(&SyncState::Running, &RoomListState::SettingUp), ConnectionState::Connected);
+        assert_eq!(connection_of(&SyncState::Running, &RoomListState::Running), ConnectionState::Connected);
+        assert_eq!(connection_of(&SyncState::Running, &RoomListState::Recovering), ConnectionState::Connecting);
+        assert_eq!(connection_of(&SyncState::Offline, &RoomListState::Running), ConnectionState::Offline);
+    }
+
+    #[test]
     fn reading_with_receipts_off_still_tells_my_own_devices() {
         let latest = OwnedEventId::try_from("$latest:localhost").expect("event id");
         let private = read_up_to(ReceiptType::ReadPrivate, latest.clone());
@@ -1471,6 +1618,7 @@ mod tests {
             user_agent: String::new(),
             default_server: String::new(),
             srv_resolver: None,
+            index_dir: None,
         };
         MatrixAccount::new(
             account_id(),
@@ -1500,6 +1648,7 @@ mod tests {
         for path in &leftovers {
             std::fs::create_dir_all(path).expect("a folder");
         }
+        std::fs::write(leftovers[0].join("matrix-sdk-crypto.sqlite3"), b"").expect("its keys");
         (client, leftovers)
     }
 
@@ -1544,6 +1693,7 @@ mod tests {
         // Nothing listens there, as when offline.
         session.homeserver_url = "http://127.0.0.1:9".into();
         client.save_session(&session).expect("saved");
+        open_stores(&client, &session).await;
         if pause_first {
             client.pause().await;
         }
@@ -1556,12 +1706,112 @@ mod tests {
         state
     }
 
+    /// Opens a saved session's stores once, as signing in did, so its keys exist.
+    async fn open_stores(client: &MatrixAccount, session: &StoredSession) {
+        build_client(
+            &client.config,
+            Server::Url(&session.homeserver_url),
+            &session.folder,
+            &session.passphrase,
+            Process::App,
+        )
+        .await
+        .expect("stores open");
+        assert!(crate::session::has_crypto_store(&client.config, &session.folder).await);
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_keys_are_not_here_is_never_opened() {
+        // The Keychain has the session; this container has no keys for it (reinstalled, or
+        // another copy of the app sharing the Keychain).
+        let dir = tempfile::tempdir().expect("a folder");
+        let client = client_in(dir.path());
+        let mut session = stored("kept", "kept-token");
+        session.homeserver_url = "http://127.0.0.1:9".into();
+        client.save_session(&session).expect("saved");
+        client.clone().restore().await;
+        assert!(client.active.read().await.is_none(), "never opened over a fresh store");
+        assert!(!crate::session::has_crypto_store(&client.config, "kept").await, "no new keys for its device");
+        assert_eq!(client.load_session().map(|s| s.folder), Some("kept".to_owned()), "left for whoever has its keys");
+        assert!(client.pending_logouts().is_empty(), "its device isn't signed out");
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_never_signs_out_another_copys_device() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let client = client_in(dir.path());
+        let mut session = stored("theirs", "their-token");
+        session.homeserver_url = "http://127.0.0.1:9".into();
+        client.save_session(&session).expect("saved");
+        client.discard_saved_session().await;
+        assert!(client.pending_logouts().is_empty(), "its stores are in another container");
+        assert!(client.load_session().is_none());
+
+        let mut session = stored("mine", "my-token");
+        session.homeserver_url = "http://127.0.0.1:9".into();
+        client.save_session(&session).expect("saved");
+        open_stores(&client, &session).await;
+        crate::session::mark_keys_changed(&client.config, "mine").await;
+        client.discard_saved_session().await;
+        let pending: Vec<_> = client.pending_logouts().into_iter().map(|p| p.session.tokens.access_token).collect();
+        assert_eq!(pending, ["my-token"], "this copy's device whose keys changed is signed out");
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_keys_the_server_replaced_stays_closed() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let client = client_in(dir.path());
+        let mut session = stored("kept", "kept-token");
+        session.homeserver_url = "http://127.0.0.1:9".into();
+        client.save_session(&session).expect("saved");
+        open_stores(&client, &session).await;
+        crate::session::mark_keys_changed(&client.config, "kept").await;
+        client.clone().restore().await;
+        assert!(client.active.read().await.is_none(), "never used again");
+        assert!(client.load_session().is_some(), "kept, so signing in again ends its device on the server");
+    }
+
     #[tokio::test]
     async fn a_session_restored_in_the_background_waits_to_sync() {
         let state = restored_sync_state(true).await.expect("restored");
         assert!(matches!(state, SyncState::Idle), "not syncing while paused: {state:?}");
         let state = restored_sync_state(false).await.expect("restored");
         assert!(!matches!(state, SyncState::Idle), "syncing in front: {state:?}");
+    }
+
+    #[tokio::test]
+    async fn coming_back_never_waits_for_a_pause_parking_the_index() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let client = client_in(dir.path());
+        let mut session = stored("kept", "kept-token");
+        session.homeserver_url = "http://127.0.0.1:9".into();
+        client.save_session(&session).expect("saved");
+        open_stores(&client, &session).await;
+        client.clone().restore().await;
+        let (sync, index_client) = {
+            let active = client.active.read().await;
+            let active = active.as_ref().expect("restored");
+            (Arc::clone(&active.sync), active.core.client.clone())
+        };
+        // An index write in progress: parking waits for it.
+        let writing = index_client.search_index().lock().await;
+        let pausing = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.pause().await }
+        });
+        while client.pauses.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.resume())
+            .await
+            .expect("resumed while the pause waits for the index");
+        drop(writing);
+        pausing.await.expect("paused");
+        let active = client.active.read().await;
+        assert!(active.as_ref().is_some_and(|a| a.parked_index.locked().is_none()), "the stale park let go");
+        drop(active);
+        assert!(!matches!(sync.state().get(), SyncState::Idle), "syncing again");
+        sync.stop().await;
     }
 
     #[test]
@@ -1580,6 +1830,7 @@ mod tests {
             notification_context: Arc::default(),
             public_receipts: Arc::default(),
             show_membership: Arc::default(),
+            threaded: Default::default(),
         });
         let hub = RoomListHub::new(core);
         *account.current_hub.write_now() = Some(Arc::clone(&hub));
@@ -1600,6 +1851,7 @@ mod tests {
             user_agent: String::new(),
             default_server: String::new(),
             srv_resolver: None,
+            index_dir: None,
         };
         let secrets = Arc::new(Secrets::default());
         let mine = MatrixAccount::new(

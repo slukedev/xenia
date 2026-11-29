@@ -209,7 +209,7 @@ async fn a_session_another_process_took_over_starts_afresh_on_resume() {
     let data = server.dir.path().join("clients").join("alice-phone");
     let mut app = server.connect_in("alice", &data).await;
     // Paused: the session waits on the server to be resumed.
-    app.account.pause();
+    app.account.pause().await;
     // A notification extension on the same device (same folder, same resource) connects for a
     // moment, which ends the waiting session.
     let extension = server.connect_in("alice", &data).await;

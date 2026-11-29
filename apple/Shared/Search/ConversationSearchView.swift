@@ -170,13 +170,13 @@ struct ConversationSearchView: View {
         Button {
             if selection == hit.eventId { openMessage(hit.eventId) } else { selection = hit.eventId }
         } label: {
-            ConversationHitRow(hit: hit, query: search.trimmed)
+            ConversationHitRow(hit: hit)
         }
         .buttonStyle(.plain)
         .tag(hit.eventId)
         #else
         Button { openMessage(hit.eventId) } label: {
-            ConversationHitRow(hit: hit, query: search.trimmed)
+            ConversationHitRow(hit: hit)
         }
         .buttonStyle(.plain)
         #endif
@@ -211,14 +211,13 @@ private struct SearchKey: Equatable {
 /// file without words says what it is.
 private struct ConversationHitRow: View {
     let hit: MessageHit
-    let query: String
 
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.m) {
             AvatarView(name: hit.senderName, seed: hit.senderId, url: hit.senderAvatarUrl, size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(hit.isOwn ? String(localized: "You") : hit.senderName)
+                    Text(hit.isOwn ? SearchCopy.you : hit.senderName)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: Theme.Spacing.s)
@@ -234,7 +233,7 @@ private struct ConversationHitRow: View {
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
-                    Text(words)
+                    Text(HitText.line(hit, sender: nil))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
@@ -244,20 +243,6 @@ private struct ConversationHitRow: View {
         .padding(.vertical, 2)
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
-    }
-
-    private var words: AttributedString {
-        guard !hit.text.isEmpty else { return AttributedString(Copy.preview(of: hit.body)) }
-        var out = AttributedString()
-        for mark in markMatches(text: searchSnippet(text: hit.text, query: query), query: query) {
-            var piece = AttributedString(mark.text)
-            if mark.isMatch {
-                piece.foregroundColor = .primary
-                piece.font = .subheadline.weight(.semibold)
-            }
-            out.append(piece)
-        }
-        return out
     }
 }
 
@@ -269,7 +254,7 @@ private struct SearchStatusRow: View {
 
     var body: some View {
         HStack(spacing: Theme.Spacing.s) {
-            if search.isSearchingMessages {
+            if search.showsMessageProgress {
                 ProgressView().controlSize(.small)
             }
             Text(status)

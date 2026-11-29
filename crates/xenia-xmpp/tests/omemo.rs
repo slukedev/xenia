@@ -734,4 +734,335 @@ async fn a_room_member_s_new_device_counts_only_if_their_account_lists_it() {
     // Her listed device is fine.
     carol.account.send_message(&team, "from my own device", SendOptions::default()).await.expect("sends");
     wait_encrypted(&mut alice, &team, "from my own device").await;
+    assert!(refused.encryption.is_some_and(|e| e.retrying), "kept to try again");
+
+    // Once her account lists the device, the refused message reads, the next time alice connects.
+    publish_device_lists(&carol, &[carol.account.own_device_id(), new_id]).await;
+    alice.account.disconnect().await;
+    drop(alice);
+    let mut alice = server.connect("alice").await;
+    alice.account.join_room(&team, "alice", None).await.expect("joins");
+    alice
+        .wait_for_update("the retried message", refused.id, |m| {
+            m.body.as_deref() == Some("from a device nobody vouched for") && m.encryption.is_some_and(|e| !e.failed)
+        })
+        .await;
+}
+
+/// Every message stored in `conversation`, oldest first, and the ones that didn't decrypt.
+async fn unreadable(client: &Client, conversation: &BareJid) -> (usize, Vec<String>) {
+    let page = client.account.messages(conversation, None, 1000).await.expect("page");
+    let failed = page
+        .messages
+        .iter()
+        .filter(|m| m.encryption.is_some_and(|e| e.failed))
+        .map(|m| format!("{:?} at {}", m.id, m.timestamp_ms))
+        .collect();
+    (page.messages.len(), failed)
+}
+
+/// Waits until `client` has `count` messages from `conversation`.
+async fn wait_for_count(client: &mut Client, conversation: &BareJid, count: usize) {
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    loop {
+        let page = client.account.messages(conversation, None, 1000).await.expect("page");
+        if page.messages.len() >= count {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "only {} of {count} messages arrived", page.messages.len());
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), client.events.recv()).await;
+    }
+}
+
+// A day of real use: a contact on OMEMO 0.3 only (as Conversations and Monal are), my phone
+// and my Mac on Xenia, the phone away for a while and its notification extension opening the
+// same store to fetch, long one-sided runs on both sides. Every message stays readable everywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_of_chatting_with_a_0_3_contact_on_two_devices_stays_readable() {
+    let server = quark_or_skip!();
+    server.create_user("alice").await;
+    server.create_user("bob").await;
+    let phone_dir = server.dir.path().join("alice-phone");
+    let mut phone = server.connect_in("alice", &phone_dir).await;
+    let only_0_3 = |config: &mut xenia_xmpp::AccountConfig| config.omemo2 = false;
+    let mut bob = server.connect_with("bob", &server.dir.path().join("bob-0.3"), only_0_3).await;
+    common::befriend(&mut phone, &mut bob).await;
+    let mut mac = server.connect_device("alice", "alice-mac").await;
+    let (alice_jid, bob_jid) = (phone.jid(), bob.jid());
+    let mut sent = 0;
+    let say = |from: &Client, to: &BareJid, text: String| {
+        let (account, to) = (from.account.clone(), to.clone());
+        async move { account.send_message(&to, &text, SendOptions::default()).await.expect("sends") }
+    };
+
+    for i in 0..10 {
+        say(&bob, &alice_jid, format!("hi {i}")).await;
+        sent += 1;
+    }
+    say(&phone, &bob_jid, "hello from the phone".into()).await;
+    sent += 1;
+    wait_for_count(&mut mac, &bob_jid, sent).await;
+
+    // The phone goes away; bob keeps writing and the Mac answers.
+    phone.account.pause().await;
+    for i in 0..60 {
+        say(&bob, &alice_jid, format!("while the phone sleeps {i}")).await;
+        sent += 1;
+        if i % 20 == 19 {
+            say(&mac, &bob_jid, format!("mac answers {i}")).await;
+            sent += 1;
+        }
+    }
+    wait_for_count(&mut mac, &bob_jid, sent).await;
+
+    // A push: the extension opens the same store, catches up and goes.
+    let extension = server.connect_in("alice", &phone_dir).await;
+    wait_for_count(
+        &mut Client { account: extension.account.clone(), events: extension.account.subscribe() },
+        &bob_jid,
+        sent,
+    )
+    .await;
+    extension.account.disconnect().await;
+    drop(extension);
+
+    // More while the phone is still away, then the app comes back.
+    for i in 0..5 {
+        say(&bob, &alice_jid, format!("after the push {i}")).await;
+        sent += 1;
+    }
+    phone.account.resume();
+    phone.wait_connected().await;
+    wait_for_count(&mut phone, &bob_jid, sent).await;
+    say(&phone, &bob_jid, "back on the phone".into()).await;
+    sent += 1;
+    for i in 0..60 {
+        say(&phone, &bob_jid, format!("phone run {i}")).await;
+        sent += 1;
+    }
+    say(&bob, &alice_jid, "got them".into()).await;
+    sent += 1;
+    for client in [&mut phone, &mut mac, &mut bob] {
+        let other = if client.jid() == bob_jid { alice_jid.clone() } else { bob_jid.clone() };
+        wait_for_count(client, &other, sent).await;
+        let (count, failed) = unreadable(client, &other).await;
+        assert!(
+            failed.is_empty(),
+            "{} of {count} messages at {} didn't decrypt: {failed:?}",
+            failed.len(),
+            client.jid()
+        );
+    }
+}
+
+// Reconnecting reads the archive from the last page it caught up to, so everything that came
+// in live since is read again. Decrypting those again (a conversation's older ratchet chains
+// are gone) looked like a broken session: it was rebuilt, and what the contact had already
+// sent under the old one never decrypted.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnecting_after_a_lively_chat_breaks_no_session() {
+    let server = quark_or_skip!();
+    let (mut alice, mut bob) = pair_on_0_3(&server).await;
+    let (alice_jid, bob_jid) = (alice.jid(), bob.jid());
+    let mut count = 0;
+    for turn in 0..8 {
+        bob.account.send_message(&alice_jid, &format!("bob {turn}"), SendOptions::default()).await.expect("sends");
+        wait_encrypted(&mut alice, &bob_jid, &format!("bob {turn}")).await;
+        alice.account.send_message(&bob_jid, &format!("alice {turn}"), SendOptions::default()).await.expect("sends");
+        wait_encrypted(&mut bob, &alice_jid, &format!("alice {turn}")).await;
+        count += 2;
+    }
+    alice.account.disconnect().await;
+    drop(alice);
+    for i in 0..30 {
+        bob.account.send_message(&alice_jid, &format!("while away {i}"), SendOptions::default()).await.expect("sends");
+        count += 1;
+    }
+    let only_0_3 = |config: &mut xenia_xmpp::AccountConfig| config.omemo2 = false;
+    let mut alice = server.connect_with("alice", &server.dir.path().join("alice-0.3"), only_0_3).await;
+    for i in 0..3 {
+        bob.account.send_message(&alice_jid, &format!("after {i}"), SendOptions::default()).await.expect("sends");
+        count += 1;
+    }
+    wait_for_count(&mut alice, &bob_jid, count).await;
+    let (stored, failed) = unreadable(&alice, &bob_jid).await;
+    assert!(failed.is_empty(), "{} of {stored} didn't decrypt: {failed:?}", failed.len());
+    let page = alice.account.messages(&bob_jid, None, 1000).await.expect("page");
+    let bodies: Vec<&str> = page.messages.iter().filter_map(|m| m.body.as_deref()).collect();
+    assert!(bodies.ends_with(&["while away 29", "after 0", "after 1", "after 2"]), "{bodies:?}");
+}
+
+// A new device of mine signs in. What my other device and my contact send right after must
+// be encrypted for it too: they learn of it from the device list it publishes, not from a
+// refresh of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_sent_right_after_a_new_device_signs_in_reach_it() {
+    let server = quark_or_skip!();
+    let (mut phone, mut bob) = pair(&server).await;
+    let (alice_jid, bob_jid) = (phone.jid(), bob.jid());
+    phone.account.send_message(&bob_jid, "before the mac", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut bob, &alice_jid, "before the mac").await;
+    bob.account.send_message(&alice_jid, "hi before", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut phone, &bob_jid, "hi before").await;
+
+    let mut mac = server.connect_device("alice", "alice-mac").await;
+    phone.account.send_message(&bob_jid, "from the phone", SendOptions::default()).await.expect("sends");
+    let copy = wait_encrypted(&mut mac, &bob_jid, "from the phone").await;
+    assert!(copy.is_outgoing);
+    bob.account.send_message(&alice_jid, "from bob", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut mac, &bob_jid, "from bob").await;
+}
+
+// A device that signs in later finds the conversation's history in the archive, encrypted for
+// the devices that existed then. It can never read those, so it doesn't show them at all, and
+// what comes after reads as usual.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_from_before_a_device_signed_in_is_not_shown_there() {
+    let server = quark_or_skip!();
+    let (mut phone, mut bob) = pair(&server).await;
+    let (alice_jid, bob_jid) = (phone.jid(), bob.jid());
+    for i in 0..3 {
+        bob.account.send_message(&alice_jid, &format!("old {i}"), SendOptions::default()).await.expect("sends");
+        wait_encrypted(&mut phone, &bob_jid, &format!("old {i}")).await;
+        phone.account.send_message(&bob_jid, &format!("old reply {i}"), SendOptions::default()).await.expect("sends");
+        wait_encrypted(&mut bob, &alice_jid, &format!("old reply {i}")).await;
+    }
+    // Archive timestamps have second precision: keep the history clearly older.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let mut mac = server.connect_device("alice", "alice-mac").await;
+    let page = mac.account.messages(&bob_jid, None, 100).await.expect("page");
+    assert!(page.messages.is_empty(), "nothing from before is shown: {} rows", page.messages.len());
+    let conversation = mac.account.conversation(&bob_jid).await.expect("reads");
+    assert!(conversation.as_ref().is_none_or(|c| c.last_message.is_none() && c.unread_count == 0));
+
+    bob.account.send_message(&alice_jid, "new", SendOptions::default()).await.expect("sends");
+    wait_encrypted(&mut mac, &bob_jid, "new").await;
+    let page = mac.account.messages(&bob_jid, None, 100).await.expect("page");
+    let bodies: Vec<_> = page.messages.iter().map(|m| m.body.as_deref()).collect();
+    assert_eq!(bodies, vec![Some("new")]);
+    let conversation = mac.account.conversation(&bob_jid).await.expect("reads").expect("exists");
+    assert_eq!(conversation.last_message.and_then(|m| m.body).as_deref(), Some("new"));
+}
+
+/// A message from `from` encrypted only for a device of `to` that isn't the one connected.
+fn for_another_device(from: &Client, to: &Client, id: &str) -> minidom::Element {
+    format!(
+        "<message xmlns='jabber:client' to='{to}' type='chat' id='{id}'>\
+           <encrypted xmlns='urn:xmpp:omemo:2'><header sid='{sid}'><keys jid='{to}'>\
+             <key rid='{rid}'>{key}</key></keys></header><payload>{payload}</payload></encrypted>\
+           <body>encrypted</body><store xmlns='urn:xmpp:hints'/></message>",
+        to = to.jid(),
+        sid = from.account.own_device_id(),
+        rid = to.account.own_device_id().wrapping_add(1),
+        key = base64(&undecryptable_omemo_2_message()),
+        payload = base64(&[2; 16]),
+    )
+    .parse()
+    .expect("stanza")
+}
+
+/// Whether `client` hears of a new session from `jid`'s devices within a few seconds.
+async fn hears_a_new_session(client: &mut Client, jid: &BareJid) -> bool {
+    let wait = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            match client.events.recv().await {
+                Ok(XmppEvent::DevicesChanged { jid: j }) if j == *jid => return,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(_) => std::future::pending::<()>().await,
+            }
+        }
+    });
+    wait.await.is_ok()
+}
+
+// Anyone could write to my other devices to have this one introduce itself, and so learn
+// that it's online and which devices it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_contacts_get_an_introduction_from_a_device_they_missed() {
+    let server = quark_or_skip!();
+    let (mut alice, bob) = pair(&server).await;
+    server.create_user("mallory").await;
+    let mut mallory = server.connect("mallory").await;
+    while alice.events.try_recv().is_ok() {}
+    while mallory.events.try_recv().is_ok() {}
+
+    mallory.account.send_raw_for_tests(for_another_device(&mallory, &bob, "stranger-1")).await.expect("sends");
+    assert!(!hears_a_new_session(&mut mallory, &bob.jid()).await, "a stranger got an introduction");
+
+    alice.account.send_raw_for_tests(for_another_device(&alice, &bob, "contact-1")).await.expect("sends");
+    assert!(hears_a_new_session(&mut alice, &bob.jid()).await, "a contact gets one");
+}
+
+// A correction that couldn't be decrypted at first was filled in as a message of its own once
+// it could: the original never changed, and the correction showed as new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_read_on_a_second_try_corrects_its_message() {
+    let server = quark_or_skip!();
+    for user in ["alice", "carol"] {
+        server.create_user(user).await;
+    }
+    let mut alice = server.connect("alice").await;
+    let mut carol = server.connect("carol").await;
+    let carol_dir = tempfile::tempdir().expect("tempdir");
+    let mut carol_new = server.connect_in("carol", carol_dir.path()).await;
+    let team = room("second-try");
+    alice.account.create_room(&team, "alice", RoomOptions::default()).await.expect("creates");
+    alice.account.invite_to_room(&team, &carol.jid(), None, true).await.expect("invites");
+    let room_jid = team.clone();
+    carol
+        .wait_for("the invitation", |e| {
+            matches!(e, XmppEvent::RoomInvite { room, .. } if *room == room_jid).then_some(())
+        })
+        .await;
+    carol.account.join_room(&team, "carol", None).await.expect("joins");
+    carol_new.account.join_room(&team, "carol-too", None).await.expect("joins");
+    for client in [&mut alice, &mut carol_new] {
+        let account = client.account.clone();
+        let room = team.clone();
+        client
+            .wait_for("everyone in the room", |e| {
+                matches!(e, XmppEvent::OccupantsChanged { room: r } if *r == room)
+                    .then(|| account.occupants(&room))
+                    .filter(|o| o.len() == 3 && o.iter().all(|o| o.jid.is_some()))
+            })
+            .await;
+    }
+    let original = carol.account.send_message(&team, "first draft", SendOptions::default()).await.expect("sends");
+    let at_alice = wait_encrypted(&mut alice, &team, "first draft").await;
+    let wire_id = original.message_id.clone().expect("id");
+    let correction = carol_new.account.compose_for_tests(&team, "final draft", Some(&wire_id)).await.expect("composes");
+    let new_id = carol_new.account.own_device_id();
+    // Gone for good, or it would list itself again.
+    carol_new.account.disconnect().await;
+    drop(carol_new);
+    // Refused at first: carol's account doesn't list the device that wrote it.
+    publish_device_lists(&carol, &[carol.account.own_device_id()]).await;
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    while devices(&alice, &carol.jid()).await.contains(&new_id) {
+        assert!(tokio::time::Instant::now() < deadline, "alice still sees the device listed");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    carol.account.send_raw_for_tests(correction).await.expect("sends");
+    let refused =
+        alice.wait_for_message("the refused correction", &team, |m| m.encryption.is_some_and(|e| e.failed)).await;
+
+    publish_device_lists(&carol, &[carol.account.own_device_id(), new_id]).await;
+    alice.account.disconnect().await;
+    drop(alice);
+    let mut alice = server.connect("alice").await;
+    alice.account.join_room(&team, "alice", None).await.expect("joins");
+    alice
+        .wait_for_update("the corrected message", at_alice.id, |m| {
+            m.body.as_deref() == Some("final draft") && m.is_edited
+        })
+        .await;
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    while alice.account.message(refused.id).await.expect("reads").is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "the placeholder stayed");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let page = alice.account.messages(&team, None, 50).await.expect("page");
+    let bodies: Vec<_> = page.messages.iter().filter_map(|m| m.body.as_deref()).collect();
+    assert_eq!(bodies, vec!["final draft"], "one message, corrected");
 }

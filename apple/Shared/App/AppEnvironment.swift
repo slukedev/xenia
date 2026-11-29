@@ -34,11 +34,19 @@ enum AppEnvironment {
             try? files.createDirectory(at: data, withIntermediateDirectories: true)
             try? files.createDirectory(at: cache, withIntermediateDirectories: true)
         }
-        // The stores hold encryption keys: keep them out of iCloud and device backups.
-        var excluded = data
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try? excluded.setResourceValues(values)
+        // The search index stays in the app's own container: iOS kills an app suspended while it
+        // holds a lock on a file in the App Group, and the index locks its files as it writes.
+        // The extensions don't search.
+        let index = forExtension ? nil : support.appending(path: "SearchIndex", directoryHint: .isDirectory)
+        if let index { try? files.createDirectory(at: index, withIntermediateDirectories: true) }
+        // The stores hold encryption keys, the index message text: keep them out of iCloud and
+        // device backups.
+        for folder in [data, index].compactMap(\.self) {
+            var excluded = folder
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? excluded.setResourceValues(values)
+        }
 
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
         let os = ProcessInfo.processInfo.operatingSystemVersion
@@ -53,7 +61,8 @@ enum AppEnvironment {
             deviceName: deviceName,
             userAgent: "Xenia/\(version) (\(platform) \(os.majorVersion).\(os.minorVersion))",
             defaultServer: defaultServer,
-            srvResolver: srvResolver
+            srvResolver: srvResolver,
+            indexDir: index?.path(percentEncoded: false)
         )
     }
 
@@ -117,9 +126,11 @@ enum AppEnvironment {
 
     /// True while the app only hosts the unit tests: it mustn't restore the real session, sync or
     /// ask for notifications behind them.
-    static var isHostingTests: Bool {
+    nonisolated static var isHostingTests: Bool {
         #if DEBUG
-        return ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil
+            || ProcessInfo.processInfo.arguments.contains("-XeniaTesting")
         #else
         return false
         #endif

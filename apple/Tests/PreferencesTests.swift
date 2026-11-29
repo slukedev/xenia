@@ -32,4 +32,18 @@ struct PreferencesTests {
         legacy.set(false, forKey: "xenia.pref.sendReadReceipts")
         #expect(Preferences(defaults: defaults, legacy: legacy).sendReadReceipts == true)
     }
+
+    @Test("A conversation shows Mentions and not Threads until the person chooses otherwise, and keeps the choice")
+    func headerButtons() {
+        defer { cleanUp() }
+        let fresh = Preferences(defaults: defaults, legacy: nil)
+        #expect(fresh.showsThreadsButton == false)
+        #expect(fresh.showsMentionsButton == false)
+
+        fresh.showsThreadsButton = true
+        fresh.showsMentionsButton = true
+        let again = Preferences(defaults: defaults, legacy: nil)
+        #expect(again.showsThreadsButton == true)
+        #expect(again.showsMentionsButton == true)
+    }
 }

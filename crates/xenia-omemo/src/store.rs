@@ -13,7 +13,7 @@ use crate::Version;
 use crate::error::{OmemoError, Result};
 use crate::trust::Trust;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// One-time prekey ids are 24-bit in libsignal's Java and C implementations.
 const MAX_PREKEY_ID: u32 = 0x00FF_FFFF;
@@ -89,6 +89,13 @@ CREATE TABLE omemo2_devices (
     since INTEGER NOT NULL,
     PRIMARY KEY (jid, device_id)
 ) WITHOUT ROWID;
+";
+
+/// When this device was created. Older stores learn it from their first signed prekey while
+/// it's still there (ids start at 1), else it stays unknown.
+const MIGRATION_4: &str = "
+ALTER TABLE account ADD COLUMN created_at INTEGER;
+UPDATE account SET created_at = (SELECT created_at FROM signed_prekeys WHERE id = 1);
 ";
 
 /// How many devices of one account are remembered to speak OMEMO 2. Old devices that only
@@ -185,9 +192,10 @@ impl Store {
     fn migrate(&self) -> Result<()> {
         let version: i64 = self.conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
-            0 => self.upgrade(&[SCHEMA, MIGRATION_2, MIGRATION_3]),
-            1 => self.upgrade(&[MIGRATION_2, MIGRATION_3]),
-            2 => self.upgrade(&[MIGRATION_3]),
+            0 => self.upgrade(&[SCHEMA, MIGRATION_2, MIGRATION_3, MIGRATION_4]),
+            1 => self.upgrade(&[MIGRATION_2, MIGRATION_3, MIGRATION_4]),
+            2 => self.upgrade(&[MIGRATION_3, MIGRATION_4]),
+            3 => self.upgrade(&[MIGRATION_4]),
             SCHEMA_VERSION => Ok(()),
             newer => Err(OmemoError::UnsupportedSchema(newer)),
         }
@@ -253,11 +261,16 @@ impl Store {
     pub fn create_account(&self, account: &AccountRow) -> Result<()> {
         self.conn.execute(
             "INSERT INTO account (id, jid, device_id, registration_id, identity_key_pair,
-                                  next_prekey_id, next_signed_prekey_id)
-             VALUES (1, ?1, ?2, ?3, ?4, 1, 1)",
-            params![account.jid, account.device_id, account.registration_id, account.identity_key_pair],
+                                  next_prekey_id, next_signed_prekey_id, created_at)
+             VALUES (1, ?1, ?2, ?3, ?4, 1, 1, ?5)",
+            params![account.jid, account.device_id, account.registration_id, account.identity_key_pair, unix_now()],
         )?;
         Ok(())
+    }
+
+    /// When this device was created (seconds since 1970), if known.
+    pub fn created_at(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT created_at FROM account", [], |row| row.get(0)).optional()?.flatten())
     }
 
     // One-time prekeys
@@ -788,6 +801,33 @@ mod tests {
         }
         let store = Store::open(&StoreLocation::Path(path)).expect("migrates");
         assert_eq!(store.omemo2_devices("b@x").expect("reads"), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_new_store_knows_when_it_was_made_and_an_old_one_learns_it_while_it_can() {
+        assert!(store_with_account().created_at().expect("reads").is_some_and(|at| at > 0));
+        for (first_signed_prekey, expected) in [(1, Some(1_700_000_000)), (2, None)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("omemo.sqlite3");
+            {
+                let conn = Connection::open(&path).expect("opens");
+                conn.execute_batch(&format!("{SCHEMA} {MIGRATION_2} {MIGRATION_3} PRAGMA user_version = 3;"))
+                    .expect("creates version 3");
+                conn.execute(
+                    "INSERT INTO account (id, jid, device_id, registration_id, identity_key_pair, next_prekey_id,
+                        next_signed_prekey_id) VALUES (1, 'a@x', 5, 1, x'00', 1, 3)",
+                    [],
+                )
+                .expect("account");
+                conn.execute(
+                    "INSERT INTO signed_prekeys (id, record, created_at) VALUES (?1, x'00', 1700000000)",
+                    [first_signed_prekey],
+                )
+                .expect("signed prekey");
+            }
+            let store = Store::open(&StoreLocation::Path(path)).expect("migrates");
+            assert_eq!(store.created_at().expect("reads"), expected);
+        }
     }
 
     #[test]

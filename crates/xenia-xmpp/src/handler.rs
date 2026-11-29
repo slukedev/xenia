@@ -53,7 +53,7 @@ fn on_online(inner: &Arc<Inner>, bound: FullJid, features: StreamFeatures, resum
         })
         .collect();
     let inner = inner.clone();
-    tokio::spawn(async move {
+    inner.spawner().spawn(async move {
         if resumed {
             after_resume(&inner).await;
         } else {
@@ -79,7 +79,10 @@ async fn after_connect(inner: &Arc<Inner>, _bound: &FullJid, stream_features: &[
     report(inner, "roster", crate::contacts::fetch_roster(inner).await);
     crate::contacts::send_own_presence(inner);
     match disco::discover_server(inner, stream_features).await {
-        Ok(info) => inner.rt().server = info,
+        Ok(info) => {
+            inner.rt().server = info;
+            inner.emit(XmppEvent::ServerDiscovered);
+        }
         Err(error) => report(inner, "discovery", Err(error)),
     }
     if inner.rt().inactive {
@@ -95,6 +98,8 @@ async fn after_connect(inner: &Arc<Inner>, _bound: &FullJid, stream_features: &[
     report(inner, "conversation marks", crate::marks::sync(inner).await);
     crate::muc::rejoin_all(inner).await;
     crate::chat::flush_outbox(inner).await;
+    // After the archives: the sessions they brought may read what failed before.
+    crate::chat::retry_decryptions(inner).await;
 }
 
 async fn after_resume(inner: &Arc<Inner>) {

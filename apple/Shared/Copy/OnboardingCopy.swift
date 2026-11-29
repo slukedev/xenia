@@ -26,6 +26,7 @@ enum OnboardingCopy {
 
     #if os(macOS)
     static let useInvitation = String(localized: "Use Invitation…", comment: "Opens a sheet to paste or drop an XMPP invitation link or QR code")
+    static let useInvitationTitle = String(localized: "Use Invitation", comment: "Title of the sheet to paste or drop an XMPP invitation link or QR code")
     #endif
     static let dropPrompt = String(localized: "Drop a Code or Link")
     static let chooseImage = String(localized: "Choose Image…")
@@ -62,6 +63,18 @@ enum OnboardingCopy {
 
     static func openTitle(_ address: String) -> String {
         String(localized: "Open \(address)?", comment: "An XMPP address that may be a person or a group")
+    }
+
+    static let joinRoomMessage = String(localized: "You’re not in this room yet. Once you join, people in it can see you’re there.")
+
+    static func linkTitle(_ host: String) -> String {
+        String(localized: "Open \(host)?", comment: "A link that goes somewhere other than its text says")
+    }
+
+    static func startConversation(name: String, address: String) -> String {
+        name == address
+            ? String(localized: "Start a conversation with \(address).")
+            : String(localized: "Start a conversation with \(name) (\(address)).", comment: "A person's name, then their Matrix ID")
     }
 
     // MARK: Share Contact

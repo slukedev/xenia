@@ -25,7 +25,9 @@ use crate::{
     XmppAccount,
     account::{Inner, RoomState},
     error::{Result, XmppError},
-    limits::{MAX_NAME_CHARS, MAX_OCCUPANTS, MAX_SUBJECT_CHARS, clean_id, clean_line},
+    limits::{
+        MAX_JOINED_ROOMS, MAX_NAME_CHARS, MAX_OCCUPANTS, MAX_SUBJECT_CHARS, ROOM_JOIN_CONCURRENCY, clean_id, clean_line,
+    },
     models::{Availability, ConversationKind, MessageId, Occupant, RoomInvitation, XmppEvent},
     payloads::{DirectInvite, Moderate, MucOwner, NS_CONFERENCE, RetractRequest},
     store,
@@ -92,7 +94,7 @@ pub(crate) async fn handle_presence(inner: &Arc<Inner>, presence: Presence) {
             if is_self {
                 let error =
                     payload::<xmpp_parsers::stanza_error::StanzaError>(&presence.payloads, "error", ns::DEFAULT_NS)
-                        .map(|e| XmppError::from_stanza_error(&e))
+                        .map(|e| join_error(&e))
                         .unwrap_or(XmppError::Forbidden { message: String::new() });
                 fail_join(inner, &room, error);
             }
@@ -162,6 +164,60 @@ pub(crate) async fn handle_presence(inner: &Arc<Inner>, presence: Presence) {
     }
 }
 
+/// A room refusing a join: a nickname that's too long or otherwise not allowed reads as one
+/// that's taken, so another can be tried.
+fn join_error(error: &xmpp_parsers::stanza_error::StanzaError) -> XmppError {
+    match error.defined_condition {
+        xmpp_parsers::stanza_error::DefinedCondition::NotAcceptable => XmppError::NicknameConflict,
+        _ => XmppError::from_stanza_error(error),
+    }
+}
+
+fn is_nick_error(error: &XmppError) -> bool {
+    matches!(error, XmppError::NicknameConflict | XmppError::InvalidInput { .. })
+}
+
+/// Servers commonly cap nicknames near here.
+const MAX_FALLBACK_NICK_CHARS: usize = 48;
+
+/// Nicknames to try for a room, best first: the one asked for, the same without characters a
+/// nickname can't have, the account's own name, then that with a short suffix. Only ones that
+/// are valid nicknames at all.
+fn nick_candidates(preferred: &str, localpart: &str, suffix: &str) -> Vec<String> {
+    let asked = clean_line(preferred, MAX_NAME_CHARS);
+    let sanitized = asked.as_deref().and_then(|nick| {
+        let kept: String = nick.chars().filter(|c| ResourcePart::new(c.encode_utf8(&mut [0; 4])).is_ok()).collect();
+        clean_line(&kept, MAX_FALLBACK_NICK_CHARS)
+    });
+    let mut out: Vec<String> = Vec::new();
+    for nick in
+        [asked, sanitized, Some(localpart.to_owned()), Some(format!("{localpart}-{suffix}"))].into_iter().flatten()
+    {
+        if ResourcePart::new(&nick).is_ok() && !out.contains(&nick) {
+            out.push(nick);
+        }
+    }
+    out
+}
+
+/// Joins a room the account should be in, trying [`nick_candidates`] while the room refuses
+/// the nickname.
+async fn join_any_nick(inner: &Arc<Inner>, room: &BareJid, nick: &str, password: Option<&str>) -> Result<bool> {
+    let localpart = inner.me().node().map_or_else(|| "me".to_owned(), |n| n.as_str().to_owned());
+    let suffix: String = new_id().chars().filter(char::is_ascii_alphanumeric).take(4).collect();
+    let mut last = XmppError::invalid("no usable nickname");
+    for candidate in nick_candidates(nick, &localpart, &suffix) {
+        match join(inner, room, &candidate, password, None).await {
+            Err(error) if is_nick_error(&error) => {
+                tracing::debug!(%room, "the room refused a nickname; trying another");
+                last = error;
+            }
+            outcome => return outcome,
+        }
+    }
+    Err(last)
+}
+
 fn fail_join(inner: &Inner, room: &BareJid, error: XmppError) {
     let mut rt = inner.rt();
     let waiter = rt.rooms.get_mut(room).and_then(|s| s.joining.take());
@@ -220,12 +276,47 @@ pub(crate) async fn handle_invite(inner: &Arc<Inner>, message: &mut Message, ori
         if from.resource().is_some() || from.node().is_none() {
             return true;
         }
-        let Some(inviter) = invite.from.map(|j| j.to_bare()) else { return true };
+        let Some(claimed) = invite.from.map(|j| j.to_bare()) else { return true };
+        let room = from.to_bare();
         let reason = invite.reason.as_deref().and_then(|r| clean_line(r, MAX_SUBJECT_CHARS));
-        keep_invite(inner, from.to_bare(), inviter, reason, None, seen).await;
+        // Checking the service asks the network: not on the stanza loop.
+        let inner = Arc::clone(inner);
+        inner.spawner().spawn(async move {
+            let (room_key, inviter_key) = (room.to_string(), claimed.to_string());
+            let (room_domain, inviter_domain) = (room.domain().to_string(), claimed.domain().to_string());
+            let blocked = inner
+                .store
+                .call(move |c| {
+                    Ok(store::is_blocked(c, &room_key, &room_domain)?
+                        || store::is_blocked(c, &inviter_key, &inviter_domain)?)
+                })
+                .await
+                .unwrap_or(true);
+            if blocked {
+                return;
+            }
+            let verified = is_conference_service(&inner, &room).await;
+            let inviter = mediated_inviter(&room, claimed, verified);
+            keep_invite(&inner, room, inviter, reason, None, seen).await;
+        });
         return true;
     }
     is_invite
+}
+
+/// Anyone can send a message shaped like a room's invitation from their own address and name
+/// any inviter. Only a real group service vouches for who invited; otherwise the invitation is
+/// shown as coming from the address it came from.
+fn mediated_inviter(room: &BareJid, claimed: BareJid, from_conference_service: bool) -> BareJid {
+    if from_conference_service { claimed } else { room.clone() }
+}
+
+async fn is_conference_service(inner: &Inner, room: &BareJid) -> bool {
+    let Ok(service) = Jid::new(room.domain().as_str()) else { return false };
+    match crate::disco::info(inner, service, None).await {
+        Ok(info) => info.identities.iter().any(|i| i.category == "conference"),
+        Err(_) => false,
+    }
 }
 
 /// The id my archive gave a message that came live.
@@ -313,7 +404,7 @@ pub(crate) fn handle_config_change(inner: &Arc<Inner>, message: &Message) {
         return;
     }
     let inner = inner.clone();
-    tokio::spawn(async move {
+    inner.spawner().spawn(async move {
         let Ok(info) = crate::disco::info(&inner, Jid::from(room.clone()), None).await else { return };
         let name = info.identities.first().and_then(|i| i.name.as_deref()).and_then(|n| clean_line(n, MAX_NAME_CHARS));
         let key = room.to_string();
@@ -363,6 +454,7 @@ pub(crate) async fn join(
     let nick = clean_line(nick, MAX_NAME_CHARS).ok_or_else(|| XmppError::invalid("empty nickname"))?;
     let resource = ResourcePart::new(&nick).map_err(XmppError::from)?;
     if inner.rt().rooms.get(room).is_some_and(|r| r.joined) {
+        inner.rt().room_errors.remove(room);
         return Ok(false);
     }
     let info = crate::disco::info(inner, Jid::from(room.clone()), None).await;
@@ -447,12 +539,13 @@ pub(crate) async fn join(
         }
     }
     forget_invite(inner, room).await;
+    inner.rt().room_errors.remove(room);
     inner.emit(XmppEvent::RoomJoined { room: room.clone() });
     inner.emit(XmppEvent::ConversationsChanged);
     if supports_mam {
         let inner = inner.clone();
         let room = room.clone();
-        tokio::spawn(async move {
+        inner.spawner().spawn(async move {
             if let Err(error) = crate::mam::catch_up(&inner, Some(&room)).await {
                 tracing::warn!(%error, "room history catch-up failed");
             }
@@ -496,29 +589,58 @@ async fn fetch_members(inner: &Inner, room: &BareJid) -> HashSet<BareJid> {
     members
 }
 
-/// Rejoins every room we were in, and every bookmark set to autojoin, after a fresh session.
+/// Rejoins every room we were in, and every bookmark set to autojoin, after a fresh session, a
+/// few at a time. Each stays listed: one that can't be joined keeps why in `room_errors`.
 pub(crate) async fn rejoin_all(inner: &Arc<Inner>) {
-    let Ok(conversations) = inner.store.call(|c| store::conversations(c, 0, 1000)).await else { return };
+    let limit = MAX_JOINED_ROOMS + 1;
+    let Ok(joined) = inner.store.call(move |c| store::joined_rooms(c, limit)).await else { return };
     let bookmarks = inner.store.call(store::bookmarks).await.unwrap_or_default();
-    let default_nick = inner.me().node().map(|n| n.as_str().to_owned()).unwrap_or_else(|| "me".into());
-    let mut rooms: Vec<(BareJid, String)> = conversations
+    let default_nick = inner.me().node().map_or_else(|| "me".to_owned(), |n| n.as_str().to_owned());
+    let mut rooms: Vec<(BareJid, String, Option<String>)> = joined
         .into_iter()
-        .filter(|c| c.kind == ConversationKind::Group && c.joined)
-        .map(|c| (c.jid.to_bare(), c.nick.unwrap_or_else(|| default_nick.clone())))
+        .filter_map(|(jid, nick)| Some((BareJid::new(&jid).ok()?, nick.unwrap_or_else(|| default_nick.clone()), None)))
         .collect();
+    let mut seen: HashSet<BareJid> = rooms.iter().map(|(room, ..)| room.clone()).collect();
     for bookmark in bookmarks.into_iter().filter(|b| b.autojoin) {
-        if !rooms.iter().any(|(room, _)| *room == bookmark.room) {
-            rooms.push((bookmark.room, bookmark.nick.unwrap_or_else(|| default_nick.clone())));
+        if seen.insert(bookmark.room.clone()) {
+            rooms.push((bookmark.room, bookmark.nick.unwrap_or_else(|| default_nick.clone()), bookmark.name));
         }
     }
-    for (room, nick) in rooms {
-        let password = inner.rt().rooms.get(&room).and_then(|r| r.password.clone());
-        inner.rt().rooms.remove(&room);
-        if let Err(error) = join(inner, &room, &nick, password.as_deref(), None).await {
-            tracing::info!(%room, %error, "couldn't rejoin a room");
-            inner.emit(XmppEvent::RoomLeft { room, error: Some(error) });
+    let over = rooms.len().saturating_sub(MAX_JOINED_ROOMS);
+    let skipped: Vec<BareJid> = rooms.drain(rooms.len() - over..).map(|(room, ..)| room).collect();
+    {
+        let mut rt = inner.rt();
+        rt.room_errors.retain(|room, _| seen.contains(room));
+        for room in &skipped {
+            rt.room_errors.insert(room.clone(), XmppError::other("too many groups to join"));
         }
     }
+    if !skipped.is_empty() {
+        tracing::warn!(skipped = skipped.len(), "more groups than are joined at once");
+        inner.emit(XmppEvent::Error(XmppError::other(format!("only {MAX_JOINED_ROOMS} groups are joined"))));
+    }
+    let listed: Vec<(String, Option<String>)> = rooms
+        .iter()
+        .map(|(room, _, name)| (room.to_string(), name.clone()))
+        .chain(skipped.iter().map(|r| (r.to_string(), None)))
+        .collect();
+    if inner.store.transaction(move |c| store::list_rooms(c, &listed)).await.is_ok() {
+        inner.emit(XmppEvent::ConversationsChanged);
+    }
+    use futures_util::{StreamExt, stream};
+    stream::iter(rooms)
+        .for_each_concurrent(ROOM_JOIN_CONCURRENCY, |(room, nick, _)| async move {
+            let password = inner.rt().rooms.remove(&room).and_then(|r| r.password);
+            match join_any_nick(inner, &room, &nick, password.as_deref()).await {
+                Ok(_) | Err(XmppError::NotConnected) => {}
+                Err(error) => {
+                    tracing::info!(%room, %error, "couldn't rejoin a room");
+                    inner.rt().room_errors.insert(room.clone(), error.clone());
+                    inner.emit(XmppEvent::RoomLeft { room, error: Some(error) });
+                }
+            }
+        })
+        .await;
 }
 
 /// XEP-0410: are we still in each room? A room that forgot us (it restarted, or a netsplit) is
@@ -559,6 +681,11 @@ impl XmppAccount {
             }
         }
         Ok(None)
+    }
+
+    /// Why a group that should be joined isn't, after the last attempt; `None` once it is.
+    pub fn room_join_error(&self, room: &BareJid) -> Option<XmppError> {
+        self.inner.rt().room_errors.get(room).cloned()
     }
 
     /// Joins a room with `nick`, then catches up on its archive.
@@ -631,7 +758,11 @@ impl XmppAccount {
         let nick = self.inner.rt().rooms.get(room).map(|r| r.nick.clone()).ok_or(XmppError::NotFound)?;
         let resource = ResourcePart::new(&nick).map_err(XmppError::from)?;
         self.inner.link.send(Presence::unavailable().with_to(room.with_resource(&resource))).await?;
-        self.inner.rt().rooms.remove(room);
+        {
+            let mut rt = self.inner.rt();
+            rt.rooms.remove(room);
+            rt.room_errors.remove(room);
+        }
         let key = room.to_string();
         self.inner.store.call(move |c| store::set_conversation_fields(c, &key, None, None, None, Some(false))).await?;
         self.inner.emit(XmppEvent::RoomLeft { room: room.clone(), error: None });
@@ -694,5 +825,34 @@ impl XmppAccount {
         };
         let element: Element = moderate.into();
         self.inner.link.iq_set(Some(Jid::from(record.conversation.to_bare())), element).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jid(text: &str) -> BareJid {
+        BareJid::new(text).expect("jid")
+    }
+
+    #[test]
+    fn only_a_group_service_vouches_for_the_inviter() {
+        let room = jid("team@rooms.example.org");
+        let claimed = jid("boss@example.org");
+        assert_eq!(mediated_inviter(&room, claimed.clone(), true), claimed);
+        assert_eq!(mediated_inviter(&room, claimed, false), room, "a forged invitation names its sender");
+    }
+
+    #[test]
+    fn refused_nicknames_fall_back_to_ones_a_room_takes() {
+        assert_eq!(nick_candidates("Maya", "maya", "ab12"), vec!["Maya", "maya", "maya-ab12"]);
+        // Symbols newer than the nickname rules, and mixed directions, are refused as a whole.
+        assert_eq!(nick_candidates("🦄 Sparkle Unicorn", "maya", "ab12"), vec!["Sparkle Unicorn", "maya", "maya-ab12"]);
+        assert_eq!(nick_candidates("Sam سام", "maya", "ab12"), vec!["maya", "maya-ab12"]);
+        let long = "a".repeat(110);
+        let candidates = nick_candidates(&long, "maya", "ab12");
+        assert_eq!(candidates[0], long);
+        assert_eq!(candidates[1].chars().count(), MAX_FALLBACK_NICK_CHARS);
     }
 }

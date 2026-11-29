@@ -140,6 +140,9 @@ final class AppModel {
     /// With several accounts, rows wear their account's badge and composers name the account.
     var hasSeveralAccounts: Bool { accounts.count > 1 }
 
+    /// Organize lays out several accounts; with one, it's there only once it has categories.
+    var showsOrganize: Bool { hasSeveralAccounts || !organize.categories.isEmpty }
+
     var signedInAccounts: [AccountInfo] { accounts.filter(\.isSignedIn) }
 
     /// The Matrix side of an account, for what only Matrix has.
@@ -188,12 +191,17 @@ final class AppModel {
     /// Drafts between your devices; nil without iCloud (a Mac debug build, or signed out of it).
     @ObservationIgnored let draftSync: DraftSync?
     @ObservationIgnored let cloudAccounts = CloudAccountStore()
-    /// The Matrix accounts kept in iCloud Keychain, by address, so other devices sign in by themselves.
-    private(set) var cloudAddresses: Set<String> = []
+    @ObservationIgnored let cloudXMPPAccounts = CloudAccountStore.xmpp()
+    /// This device's Sync with iCloud switch.
+    let cloud: CloudSyncState
+    /// Which accounts there are and how they're organized, between your devices; nil without iCloud.
+    @ObservationIgnored let cloudLayout: CloudLayoutSync?
+    /// The accounts kept in iCloud Keychain, by address, so other devices sign in by themselves.
+    var cloudAddresses: Set<String> = []
     /// Those whose recovery key is in iCloud Keychain too, for Chat Backup to say so.
-    private(set) var cloudRecoveryKeys: Set<String> = []
+    var cloudRecoveryKeys: Set<String> = []
     /// Signing in from iCloud Keychain on launch, for the launch screen's words.
-    private(set) var isSigningInFromCloud = false
+    var isSigningInFromCloud = false
     let preferences = Preferences()
     let media: MediaLoader
     let linkPreviews: LinkPreviews
@@ -217,6 +225,8 @@ final class AppModel {
         notifier = Notifier()
         cloudPreferences = CloudPreferences.systemStore.map { [preferences] in CloudPreferences(preferences: preferences, store: $0) }
         draftSync = CloudPreferences.systemStore.map { DraftSync(store: $0) }
+        cloud = CloudSyncState(isAvailable: CloudPreferences.systemStore != nil)
+        cloudLayout = CloudPreferences.systemStore.map { CloudLayoutSync(store: $0) }
         events.model = self
         notifier.model = self
         push.model = self
@@ -226,8 +236,9 @@ final class AppModel {
         draftSync?.onReceive = { [weak self] entry in self?.receive(draft: entry) }
         preferences.onChange = { [weak self] in self?.applyPreferences() }
         applyPreferences()
-        cloudPreferences?.start()
-        refreshCloudState()
+        cloudLayout?.onChange = { [weak self] in self?.scheduleCloudApply() }
+        if cloud.isActive { cloudPreferences?.start() }
+        Task { await refreshCloudState() }
         if !saved.isEmpty {
             // Accounts saved here: open straight into the app's shell, with the lists as they last
             // looked, while the stores open.
@@ -340,6 +351,9 @@ final class AppModel {
         #endif
         let isNewDevice = AppEnvironment.launchFlag("XeniaSimulateNewDevice")
         #if os(iOS)
+        // Opening the accounts writes to the shared stores: finish before iOS suspends the app.
+        let opening = UIApplication.shared.applicationState == .background ? BackgroundWork("Open accounts") : nil
+        defer { opening?.end() }
         // Launched in the background (a push, Siri, a notification's action, prewarming): the
         // accounts open without syncing, and whatever needs them live asks for it.
         if UIApplication.shared.applicationState == .background, !isPaused {
@@ -359,14 +373,13 @@ final class AppModel {
         // The core reports accounts as they change; this settles the first frame either way.
         apply(accounts: messenger.accounts())
         apply(organize: messenger.organizeSettings())
-        if accounts.isEmpty, canSignInFromCloud {
-            await signInFromCloud()
-        }
+        // Before the welcome screen: a new device signs in to what iCloud has.
+        await startCloudSync()
         if accounts.isEmpty, let credentials = AppEnvironment.devSignIn() {
             // Development and UI automation only: `-XeniaDevSignIn user:password`.
             _ = try? await addAccount(
                 .matrix(server: messenger.defaultServer(), username: credentials.user, password: credentials.password),
-                appearance: nil
+                appearance: nil, remembers: false
             )
         }
         isSigningInFromCloud = false
@@ -375,7 +388,7 @@ final class AppModel {
     }
 
     /// The saved accounts have been opened: no accounts now means the welcome screen.
-    @ObservationIgnored private var hasStarted = false
+    @ObservationIgnored private(set) var hasStarted = false
     /// What the share sheet and notification replies leave for the app goes out as they say so.
     @ObservationIgnored private var outboxObserver: OutboxObserver?
 
@@ -464,6 +477,8 @@ final class AppModel {
     #endif
 
     func setScenePhase(_ phase: ScenePhase) {
+        // Keychain items can arrive after the layout that names them.
+        if phase == .active { scheduleCloudApply() }
         #if os(iOS)
         setActive(phase == .active)
         if phase == .active { sweepsReadNotifications = true }
@@ -476,7 +491,8 @@ final class AppModel {
         }
         if phase == .background, !isPaused {
             pauseSync()
-        } else if phase == .active, isPaused {
+        } else if phase != .background, isPaused {
+            // Back on screen, even with a system alert up (inactive until it's answered).
             isPaused = false
             // After any pause still stopping, so sync never ends up stopped while in front.
             lifecycle = Task { [previous = lifecycle, messenger] in
@@ -504,10 +520,12 @@ final class AppModel {
     /// Adds an account and signs in to it. It's saved only once signed in, so a failure leaves
     /// nothing behind; the caller shows the error.
     @discardableResult
-    func addAccount(_ credentials: AccountCredentials, appearance: AccountAppearance?) async throws -> AccountInfo {
+    func addAccount(_ credentials: AccountCredentials, appearance: AccountAppearance?, remembers: Bool = true) async throws -> AccountInfo {
         let added = try await messenger.addAccount(credentials: credentials, appearance: appearance ?? Self.appearance(for: accounts))
         apply(accounts: messenger.accounts())
         AppGroup.defaults.removeObject(forKey: Self.signedOutHereKey)
+        recordAdded(added)
+        if remembers { await rememberAccount(added, password: credentials.password) }
         return added
     }
 
@@ -520,16 +538,19 @@ final class AppModel {
     }
 
     func signInAgain(_ id: AccountId, credentials: AccountCredentials) async throws {
-        _ = try await messenger.signInAgain(accountId: id, credentials: credentials)
+        let account = try await messenger.signInAgain(accountId: id, credentials: credentials)
         apply(accounts: messenger.accounts())
+        await rememberAccount(account, password: credentials.password, onlyIfKept: true)
+        await unlockWithSavedRecoveryKey(account)
     }
 
     /// Signs the account out on its server and removes it, its stores and its files from this
     /// device. Other accounts aren't touched.
     func removeAccount(_ id: AccountId) async throws {
-        // Removed here on purpose: this device doesn't sign it back in from iCloud.
-        AppGroup.defaults.set(true, forKey: Self.signedOutHereKey)
+        let removing = account(id)
+        let everywhere = removing.map(removesEverywhere) ?? false
         try await messenger.removeAccount(accountId: id)
+        if let removing { await cloudRemoved(removing, everywhere: everywhere) }
         apply(accounts: messenger.accounts())
     }
 
@@ -537,6 +558,7 @@ final class AppModel {
         guard let current = account(id) else { return }
         // Shown at once; the core's answer replaces it.
         replaceAccount(current.with(name: appearance.name, color: appearance.color, symbol: appearance.symbol))
+        recordLook(current, appearance)
         run(for: id) { [messenger] in
             _ = try await messenger.updateAccount(accountId: id, appearance: appearance)
         } failed: { [weak self] in
@@ -547,6 +569,7 @@ final class AppModel {
     func reorderAccounts(_ ids: [AccountId]) {
         let order = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
         accounts.sort { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) }
+        recordAccountOrder()
         Task { [messenger] in await messenger.reorderAccounts(accountIds: ids) }
     }
 
@@ -562,6 +585,7 @@ final class AppModel {
         let previous = organize
         organize = OrganizeSettings(mode: mode, categories: organize.categories)
         mirrorOrganize()
+        recordMode(mode)
         Task { [messenger] in
             do {
                 apply(organize: try await messenger.setOrganizeMode(mode: mode))
@@ -575,6 +599,7 @@ final class AppModel {
     func addCategory(name: String, color: UInt32, symbol: String, for account: AccountId? = nil) async throws -> XeniaCore.Category {
         let added = try await messenger.addCategory(name: name, color: color, symbol: symbol)
         apply(organize: messenger.organizeSettings())
+        recordCategory(added)
         if let account { setCategory(added.id, for: account) }
         return added
     }
@@ -582,6 +607,7 @@ final class AppModel {
     func updateCategory(_ category: XeniaCore.Category) {
         let previous = organize
         organize = OrganizeSettings(mode: organize.mode, categories: organize.categories.map { $0.id == category.id ? category : $0 })
+        recordCategory(category)
         Task { [messenger] in
             do {
                 apply(organize: try await messenger.updateCategory(category: category))
@@ -596,6 +622,7 @@ final class AppModel {
         let previous = organize
         organize = OrganizeSettings(mode: organize.mode, categories: organize.categories.filter { $0.id != id })
         if navigation.category == id { navigation.category = nil }
+        recordCategoryRemoved(id)
         Task { [messenger] in
             do {
                 apply(organize: try await messenger.removeCategory(categoryId: id))
@@ -611,6 +638,7 @@ final class AppModel {
         let previous = organize
         let order = Dictionary(ids.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
         organize = OrganizeSettings(mode: organize.mode, categories: organize.categories.sorted { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) })
+        recordCategoryOrder(ids)
         Task { [messenger] in
             do {
                 apply(organize: try await messenger.reorderCategories(categoryIds: ids))
@@ -625,6 +653,7 @@ final class AppModel {
         guard let current = account(accountID), current.categoryId != categoryID else { return }
         replaceAccount(current.with(categoryId: categoryID))
         mirrorOrganize()
+        recordCategory(categoryID, of: current)
         run(for: nil) { [messenger] in
             try await messenger.setAccountCategory(accountId: accountID, categoryId: categoryID)
         } failed: { [weak self] in
@@ -637,7 +666,7 @@ final class AppModel {
         return organize.categories.first { $0.id == id }
     }
 
-    private func apply(organize settings: OrganizeSettings) {
+    func apply(organize settings: OrganizeSettings) {
         if organize != settings { organize = settings }
         let suggestions = messenger.suggestedCategories()
         if suggestedCategories != suggestions { suggestedCategories = suggestions }
@@ -671,111 +700,6 @@ final class AppModel {
     /// in the menu.
     @ObservationIgnored private var requestedQuery: ListQuery?
 
-    // MARK: iCloud Keychain
-
-    private static let signedOutHereKey = "xenia.cloud.signedOutHere"
-    /// Turned off in Settings: signing in with a password doesn't turn it back on.
-    private static let optedOutKey = "xenia.cloud.optedOut"
-    /// A saved password was refused: don't try it again until a sign-in saves a new one.
-    private static let refusedKey = "xenia.cloud.passwordRefused"
-
-    /// After signing in to Matrix with a password: keep the account in iCloud Keychain (end-to-end
-    /// encrypted) so your other devices sign in by themselves.
-    func rememberAccount(_ account: AccountInfo, password: String, turningOn: Bool = false) {
-        guard account.network == .matrix, let address = account.address, let server = account.server else { return }
-        AppGroup.defaults.removeObject(forKey: Self.signedOutHereKey)
-        if turningOn { AppGroup.defaults.removeObject(forKey: Self.optedOutKey) }
-        guard !AppEnvironment.launchFlag("XeniaNoCloud"), !AppGroup.defaults.bool(forKey: Self.optedOutKey) else { return }
-        AppGroup.defaults.removeObject(forKey: Self.refusedKey)
-        var saved = CloudAccount(homeserver: server, userID: address, password: password)
-        // Keep the recovery key when it's the same account signing in again.
-        if let existing = cloudAccounts.load(userID: address) {
-            saved.recoveryKey = existing.recoveryKey
-        }
-        cloudAccounts.save(saved)
-        refreshCloudState()
-    }
-
-    /// A recovery key was made or used here. One already kept in iCloud Keychain is replaced, so
-    /// your other devices never hold a key that stopped working; otherwise it goes there only if
-    /// you say so. Returns whether to ask.
-    @discardableResult
-    func rememberRecoveryKey(_ key: String, for id: AccountId) -> Bool {
-        guard let address = account(id)?.address, let saved = cloudAccounts.load(userID: address) else { return false }
-        guard saved.recoveryKey != nil else { return true }
-        cloudAccounts.update(userID: address) { $0.recoveryKey = key }
-        return false
-    }
-
-    /// Yes to keeping the recovery key in iCloud Keychain: your devices that sign in from there
-    /// unlock older messages by themselves.
-    func keepRecoveryKeyInCloud(_ key: String, for id: AccountId) {
-        guard let address = account(id)?.address else { return }
-        cloudAccounts.update(userID: address) { $0.recoveryKey = key }
-        refreshCloudState()
-    }
-
-    /// Takes the recovery key out of iCloud Keychain, on every device. The password stays, so
-    /// they still sign in by themselves, then ask for the key.
-    func removeRecoveryKeyFromCloud(for id: AccountId) {
-        guard let address = account(id)?.address else { return }
-        cloudAccounts.update(userID: address) { $0.recoveryKey = nil }
-        refreshCloudState()
-    }
-
-    /// Turns signing in on other devices off for an account: it leaves iCloud Keychain everywhere.
-    func forgetCloudAccount(_ id: AccountId) {
-        guard let address = account(id)?.address else { return }
-        cloudAccounts.delete(userID: address)
-        refreshCloudState()
-    }
-
-    private func refreshCloudState() {
-        let saved = cloudAccounts.loadAll()
-        cloudAddresses = Set(saved.map(\.userID))
-        cloudRecoveryKeys = Set(saved.filter { $0.recoveryKey != nil }.map(\.userID))
-    }
-
-    /// Signs a new device (or a new install) in from iCloud Keychain, unless it was signed out
-    /// here on purpose. Each account becomes its own session, then unlocks with its recovery key.
-    private var canSignInFromCloud: Bool {
-        !AppEnvironment.launchFlag("XeniaNoCloud") && !AppEnvironment.launchFlag("XeniaResetSession")
-            && !AppGroup.defaults.bool(forKey: Self.signedOutHereKey) && !AppGroup.defaults.bool(forKey: Self.refusedKey)
-            && !cloudAddresses.isEmpty
-    }
-
-    private func signInFromCloud() async {
-        let saved = cloudAccounts.loadAll()
-        guard !saved.isEmpty else { return }
-        isSigningInFromCloud = true
-        defer { isSigningInFromCloud = false }
-        for entry in saved {
-            Self.log.info("Signing in from iCloud Keychain as \(entry.userID, privacy: .private)")
-            let added: AccountInfo
-            do {
-                added = try await addAccount(
-                    .matrix(server: entry.homeserver, username: SignInModel.localpart(of: entry.userID), password: entry.password),
-                    appearance: nil
-                )
-            } catch XeniaError.InvalidCredentials {
-                // The password changed elsewhere: stop trying it; signing in by hand saves the new one.
-                AppGroup.defaults.set(true, forKey: Self.refusedKey)
-                continue
-            } catch {
-                // Offline or the server's down: try again next launch.
-                continue
-            }
-            guard let key = entry.recoveryKey, let matrix = matrix(added.id) else { continue }
-            do {
-                try await matrix.recover(recoveryKey: key)
-            } catch {
-                Self.log.error("Unlocking with the saved recovery key failed: \(String(describing: error), privacy: .private)")
-            }
-        }
-    }
-
-    private static let log = Logger(subsystem: "dev.xenia.matrix", category: "cloud")
-
     // MARK: Drafts
 
     /// Keeps a draft here and, with Sync Drafts on, on your other devices.
@@ -788,10 +712,10 @@ final class AppModel {
 
     /// Sync runs for the signed-in accounts with the setting on. Turning it off takes their
     /// drafts out of iCloud; each device keeps its own.
-    private func followDraftSync() {
+    func followDraftSync() {
         guard let draftSync else { return }
         let addresses = Set(signedInAccounts.compactMap(\.address))
-        if preferences.syncDrafts, !addresses.isEmpty {
+        if preferences.syncDrafts, cloud.isOn, !addresses.isEmpty {
             draftSync.start(accounts: addresses)
         } else if draftSync.isRunning {
             if !preferences.syncDrafts { draftSync.removeAll() }
@@ -848,7 +772,7 @@ final class AppModel {
         // Only when accounts come or go: most reports are a connection changing.
         if Set(new.map(\.id)) != Set(old.map(\.id)) || new.map(\.isSignedIn) != old.map(\.isSignedIn)
             || new.map(\.categoryId) != old.map(\.categoryId) {
-            refreshCloudState()
+            Task { await refreshCloudState() }
             followDraftSync()
             mirrorOrganize()
         }
@@ -871,9 +795,19 @@ final class AppModel {
         }
         if let verification, removed.contains(verification.accountID) { self.verification = nil }
         notifier.clear(accounts: removed)
+        ListSnapshotStore.forget(accounts: removed)
         var badge = BadgeLedger.load(from: AppGroup.defaults)
         badge.keep(only: Set(accounts.map(\.id)))
         badge.save(to: AppGroup.defaults)
+    }
+
+    /// Spotlight, Siri and the share sheet forget the conversations while Xenia's lock is on,
+    /// and learn them again once it's off.
+    func lockChanged() {
+        // Before the list loads there's nothing to index again, and an empty list would read as
+        // every conversation gone.
+        guard AppGroup.isAppLockOn || listsLoaded else { return }
+        spotlight.update(directory.ordered)
     }
 
     /// The last account went: back to the welcome screen with nothing of theirs left.
@@ -953,8 +887,12 @@ final class AppModel {
 
     func apply(encryption status: EncryptionStatus, account id: AccountId) {
         let wasVerified = encryption[id]?.isDeviceVerified
+        let wasShowing = encryption[id].map(VerifyDeviceBanner.wouldShow) ?? savedNeedsVerification.contains(id)
         encryption[id] = status
-        savedNeedsVerification.remove(id)
+        // Until backup is known the card keeps what the saved lists said, so nothing flickers.
+        if status.backup != .checking { savedNeedsVerification.remove(id) }
+        // The saved lists remember the card, so a verification here keeps it gone next launch.
+        if wasShowing != VerifyDeviceBanner.wouldShow(status), status.backup != .checking { saveSnapshotSoon() }
         if wasVerified == false, status.isDeviceVerified, devices[id] != nil {
             refreshDevices(for: id)
         }

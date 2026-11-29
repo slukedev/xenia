@@ -91,6 +91,26 @@ final class MediaLoader {
         }
     }
 
+    /// Thumbnails of photos a stranger sent in a chat, which load only when asked for.
+    private var fromStrangers: Set<String> = []
+
+    func isFromStranger(_ source: String, width: CGFloat) -> Bool {
+        fromStrangers.contains(Self.thumbnailKey(source, width: width))
+    }
+
+    /// Loads a stranger's photo after all, once the person asks for it.
+    func thumbnailFromStranger(_ source: String, width: CGFloat, height: CGFloat, scale: CGFloat, account: AccountId?) async -> PlatformImage? {
+        let w = UInt32((width * scale).rounded(.up))
+        let h = UInt32((height * scale).rounded(.up))
+        guard let account = account ?? fallbackAccount() else { return nil }
+        let key = Self.thumbnailKey(source, width: width)
+        failed[key] = nil
+        fromStrangers.remove(key)
+        return await image(key: key, account: account, maxPixels: CGFloat(max(w, h))) { [messenger] in
+            try await messenger.loadThumbnail(accountId: account, source: source, widthPx: w, heightPx: h, force: true)
+        }
+    }
+
     static func thumbnailKey(_ source: String, width: CGFloat) -> String {
         "thumb:\(source)@\(Int(width))"
     }
@@ -112,6 +132,7 @@ final class MediaLoader {
         inflight.values.forEach { $0.cancel() }
         inflight = [:]
         failed = [:]
+        fromStrangers = []
     }
 
     private func image(
@@ -123,11 +144,18 @@ final class MediaLoader {
         }
         if let running = inflight[key] { return await running.value }
         let started = generation
-        let task = Task<PlatformImage?, Never> { [gate] in
+        let task = Task<PlatformImage?, Never> { [gate, weak self] in
             // A photo in the saved list waits for its account rather than failing.
             await gate.wait(for: account)
-            guard !Task.isCancelled, let data = try? await load() else { return nil }
-            return await Self.decode(data, maxPixels: maxPixels)
+            guard !Task.isCancelled else { return nil }
+            do {
+                return await Self.decode(try await load(), maxPixels: maxPixels)
+            } catch XeniaError.FromStranger {
+                self?.fromStrangers.insert(key)
+                return nil
+            } catch {
+                return nil
+            }
         }
         inflight[key] = task
         let image = await task.value

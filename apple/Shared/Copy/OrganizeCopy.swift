@@ -4,6 +4,10 @@ import XeniaCore
 /// The words of the lists' organizing: empty states, the filter's titles and the Organize page.
 enum OrganizeCopy {
     static let chooseAccounts = String(localized: "Choose Accounts")
+    static let previousAccount = String(localized: "Show Previous Account", comment: "Mac menu: the page of the account before this one")
+    static let nextAccount = String(localized: "Show Next Account", comment: "Mac menu: the page of the account after this one")
+    static let showSidebar = String(localized: "Show Sidebar", comment: "Mac View menu")
+    static let hideSidebar = String(localized: "Hide Sidebar", comment: "Mac View menu")
 
     static func emptyCategoryTitle(_ name: String) -> String {
         String(localized: "No Accounts in \(name)", comment: "A category no account is in yet")
@@ -41,6 +45,7 @@ enum OrganizeCopy {
     static let categoryName = String(localized: "Category Name")
     static let newCategoryTitle = String(localized: "New Category")
     static let edit = String(localized: "Edit")
+    static let editEllipsis = String(localized: "Edit…")
     static let done = String(localized: "Done")
     static let add = String(localized: "Add")
     static let rename = String(localized: "Rename")

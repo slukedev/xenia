@@ -32,6 +32,7 @@ impl SecretStore for Memory {
 pub struct Heard {
     pub accounts: Mutex<Vec<AccountInfo>>,
     pub lists: Mutex<Option<ListState>>,
+    mirror: Mutex<ListMirror>,
 }
 
 impl MessengerListener for Heard {
@@ -41,7 +42,8 @@ impl MessengerListener for Heard {
         }
         *self.accounts.lock().unwrap() = accounts;
     }
-    fn on_list_changed(&self, state: ListState) {
+    fn on_lists_changed(&self, change: ListChange) {
+        let state = self.mirror.lock().unwrap().apply(change);
         *self.lists.lock().unwrap() = Some(state);
     }
     fn on_incoming_message(&self, _: IncomingMessage) {}
@@ -77,6 +79,7 @@ pub fn config(dir: &Path, name: &str) -> ClientConfig {
         user_agent: format!("Xenia/{name}"),
         default_server: "localhost:8008".into(),
         srv_resolver: None,
+        index_dir: None,
     }
 }
 

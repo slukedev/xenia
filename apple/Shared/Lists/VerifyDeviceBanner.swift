@@ -5,6 +5,8 @@ import SwiftUI
 /// can't read yet: one line on why, Verify, and Not Now (until the next launch).
 struct VerifyDeviceBanner: View {
     let account: AccountInfo
+    /// The list holds several accounts' conversations, so the card names whose device this is.
+    var namesAccount = false
 
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -38,10 +40,11 @@ struct VerifyDeviceBanner: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
                 Text("Verify This \(SettingsCopy.deviceKind)")
                     .font(.subheadline.weight(.semibold))
-                if model.hasSeveralAccounts {
-                    Label(account.displayTitle, systemImage: account.symbolName)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(account.tint)
+                if namesAccount {
+                    Text(account.displayTitle)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Text("Verify to read older messages here.")
                     .font(.footnote)

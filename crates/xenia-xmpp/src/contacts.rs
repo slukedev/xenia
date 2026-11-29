@@ -170,6 +170,10 @@ pub(crate) async fn handle_presence(inner: &Arc<Inner>, presence: Presence) {
         }
         PresenceType::None | PresenceType::Unavailable => {
             let Some(resource) = from.resource().map(|r| r.as_str().to_owned()) else { return };
+            let (jid, mine) = (bare.to_string(), me.to_string());
+            if !inner.store.call(move |c| keeps_presence(c, &jid, &mine)).await.unwrap_or(false) {
+                return;
+            }
             {
                 let mut rt = inner.rt();
                 let entry = rt.presence.entry(bare.clone()).or_default();
@@ -201,6 +205,12 @@ pub(crate) async fn handle_presence(inner: &Arc<Inner>, presence: Presence) {
         }
         _ => {}
     }
+}
+
+/// Presence is kept for myself and my contacts only: anyone can send it, and every sender
+/// would otherwise take memory for as long as the connection lasts.
+fn keeps_presence(c: &rusqlite::Connection, jid: &str, me: &str) -> rusqlite::Result<bool> {
+    Ok(jid == me || store::roster_subscription(c, jid)?.is_some())
 }
 
 async fn on_subscribe(inner: &Inner, from: &BareJid, presence: &Presence) {
@@ -395,5 +405,21 @@ impl XmppAccount {
         if self.inner.link.state().is_connected() {
             send_own_presence(&self.inner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_is_kept_for_me_and_my_contacts_only() {
+        let mut c = rusqlite::Connection::open_in_memory().expect("opens");
+        store::schema::open(&mut c).expect("schema");
+        c.execute("INSERT INTO roster (jid) VALUES ('ann@example.org')", []).expect("contact");
+        let me = "me@example.org";
+        assert!(keeps_presence(&c, me, me).expect("reads"));
+        assert!(keeps_presence(&c, "ann@example.org", me).expect("reads"));
+        assert!(!keeps_presence(&c, "stranger@example.org", me).expect("reads"));
     }
 }

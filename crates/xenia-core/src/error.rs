@@ -54,10 +54,20 @@ pub enum XeniaError {
     /// The server wants the account password before it does this (signing out another device).
     #[error("password required")]
     PasswordRequired,
+    /// A photo in a chat with someone who isn't a contact: it loads when the person asks for it
+    /// (`force`), not by itself.
+    #[error("from someone who isn't a contact")]
+    FromStranger,
     /// The server (or a proxy in front of it) refused something for its size (`M_TOO_LARGE`,
     /// HTTP 413).
     #[error("too large")]
     TooLarge,
+    /// A file over the limit the server named.
+    #[error("file over {max_bytes} bytes")]
+    FileTooLarge { max_bytes: u64 },
+    /// The account's server takes no files (XMPP without an upload service).
+    #[error("no file sharing")]
+    FilesUnavailable,
     /// The server doesn't let people change their name or photo.
     #[error("profile changes disabled: {message}")]
     ProfileChangeDisabled { message: String },

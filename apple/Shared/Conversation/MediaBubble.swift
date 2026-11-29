@@ -68,6 +68,12 @@ struct MediaBubble: View {
                         ProgressView()
                             .padding(Theme.Spacing.m)
                             .background(.ultraThinMaterial, in: .circle)
+                    } else if isFromStranger {
+                        Label(Copy.error(XeniaError.FromStranger), systemImage: "photo")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, Theme.Spacing.s)
+                            .padding(.vertical, Theme.Spacing.xs)
+                            .background(.ultraThinMaterial, in: .capsule)
                     } else if failed {
                         Label("Couldn’t Download", systemImage: "exclamationmark.circle.fill")
                             .font(.caption.weight(.semibold))
@@ -209,10 +215,26 @@ struct MediaBubble: View {
         image = await model.media.thumbnail(source, width: size.width, height: size.height, scale: scale, account: accountID)
     }
 
+    /// A photo a stranger sent: it loads when tapped, not by itself.
+    private var isFromStranger: Bool {
+        shown == nil && model.media.isFromStranger(media.thumbnail ?? media.source, width: size.width)
+    }
+
+    private func loadFromStranger() {
+        let source = media.thumbnail ?? media.source
+        Task {
+            image = await model.media.thumbnailFromStranger(source, width: size.width, height: size.height, scale: scale, account: accountID)
+        }
+    }
+
     private var opening: Bool { context.previewer?.openingID == message.id }
     private var failed: Bool { context.previewer?.failedIDs.contains(message.id) == true }
 
     private func open() {
+        if isFromStranger {
+            loadFromStranger()
+            return
+        }
         if isGif && !wantsToPlay {
             tappedSource = media.source
             return

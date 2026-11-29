@@ -17,28 +17,16 @@ struct BrowseRoomsView: View {
 
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                Text("Browse Rooms").font(.title2.bold())
-                Text("Public rooms on \(serverName). Join one, or enter a room’s address.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding([.horizontal, .top], Theme.Spacing.xl)
-            .padding(.bottom, Theme.Spacing.m)
+        MacSheet(width: MacSheetMetrics.listWidth, dividesBar: true) {
+            MacSheetHeader("Browse Rooms", subtitle: String(localized: "Public rooms on \(serverName). Join one, or enter a room’s address."))
             SearchField(text: $query)
-                .padding(.horizontal, Theme.Spacing.xl)
+                .padding(.horizontal, MacSheetMetrics.margin)
                 .padding(.bottom, Theme.Spacing.s)
-            list.frame(minHeight: 320, maxHeight: 420)
-            Divider()
-            HStack {
-                Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(Theme.Spacing.xl)
+            list.frame(height: MacSheetMetrics.listHeight)
+        } actions: {
+            Button("Done") { dismiss() }
+                .keyboardShortcut(.cancelAction)
         }
-        .frame(width: 480)
         .task(id: DirectoryQuery(query: query, account: from?.id)) { await load() }
         .errorAlert("Couldn’t Join", message: $starter.error)
         #else

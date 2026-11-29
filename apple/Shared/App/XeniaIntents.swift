@@ -362,6 +362,8 @@ final class ConversationIndex {
     private var faceless: Set<String> = []
     /// Bumped when the last account goes, so an update already running doesn't index after it.
     private var generation = 0
+    /// Emptied for Xenia's lock, so it isn't emptied again on every change to the list.
+    private var clearedForLock = false
 
     /// Each conversation's entry by its key, worked out off the main thread.
     @concurrent
@@ -375,6 +377,13 @@ final class ConversationIndex {
     }
 
     func update(_ rooms: [ConversationSummary]) {
+        // Xenia's lock keeps who you talk to out of Spotlight, Siri and the share sheet too.
+        if AppGroup.isAppLockOn {
+            if !indexed.isEmpty || !clearedForLock { removeAll() }
+            clearedForLock = true
+            return
+        }
+        clearedForLock = false
         task?.cancel()
         let started = generation
         task = Task {

@@ -236,6 +236,7 @@ fn push(out: &mut Vec<RichSpan>, text: &str, style: Style, link: Option<String>)
         strike: style.strike,
         code: style.code,
         link,
+        link_mismatch: false,
         mention: None,
     });
 }

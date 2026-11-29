@@ -16,6 +16,10 @@ homepage = "https://github.com/slukedev/xenia"
 # tokio-xmpp's stanza types, with one fix: `h` on a stream management `<failed/>` is optional
 # (XEP-0198), and Quark omits it. See third_party/xmpp-parsers/README.md.
 xmpp-parsers = { path = "third_party/xmpp-parsers" }
+# Search indexing off the async runtime, with fewer tantivy threads, and searches that don't
+# wait for it. See third_party/matrix-sdk/README.xenia.md.
+matrix-sdk = { path = "third_party/matrix-sdk" }
+matrix-sdk-search = { path = "third_party/matrix-sdk-search" }
 
 [workspace.dependencies]
 uniffi = { version = "0.33.0", default-features = false }

@@ -281,7 +281,7 @@ impl XmppExtension {
                 .map(|a| a.bytes)
                 .ok_or(XeniaError::NotFound);
         }
-        let path = super::download(&self.account, handle, &self.media).await?;
+        let path = super::download(&self.account, handle, &self.media, super::MAX_DOWNLOAD_BYTES).await?;
         tokio::fs::read(&path).await.map_err(XeniaError::from)
     }
 
@@ -291,7 +291,8 @@ impl XmppExtension {
         if convert::parse_avatar_handle(handle).is_some() {
             return self.load(handle).await;
         }
-        super::thumbnail(&self.account, handle, &self.media, width_px, height_px).await
+        let asked = super::Thumbnail { width_px, height_px, force: false };
+        super::thumbnail(&self.account, handle, &self.media, asked).await
     }
 
     /// Sends text, and files after it, connected for as long as it takes. The conversation stays

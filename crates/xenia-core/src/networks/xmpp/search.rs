@@ -27,8 +27,7 @@ use crate::{
     error::Result,
     ids::AccountId,
     network::SearchEngine,
-    search::{MessageHit, SearchCoverage, SearchFilters},
-    text::normalize_for_search,
+    search::{MessageHit, SearchCoverage, SearchFilters, Terms, scored},
 };
 
 /// Hits handed out per batch, from each place.
@@ -64,7 +63,7 @@ pub(crate) struct XmppSearch {
     account_id: AccountId,
     account: XmppAccount,
     query: String,
-    words: Vec<String>,
+    terms: Terms,
     filters: SearchFilters,
     walk: Mutex<Walk>,
     server: Mutex<Option<Server>>,
@@ -83,15 +82,15 @@ impl XmppSearch {
         server: Option<ServerScope>,
     ) -> Arc<Self> {
         conversations.reverse();
-        let words: Vec<String> = query.split_whitespace().map(fold).filter(|w| !w.is_empty()).collect();
+        let terms = Terms::new(&query);
         let server = server
-            .filter(|s| !s.readable.is_empty() && !words.is_empty() && account.can_search_archive())
+            .filter(|s| !s.readable.is_empty() && !terms.is_empty() && account.can_search_archive())
             .map(|scope| Server { scope, before: None, done: false, answered: false });
         Arc::new(Self {
             account_id,
             account,
             query,
-            words,
+            terms,
             filters,
             walk: Mutex::new(Walk { conversations, position: None, searched_back_to_ms: None, done: false }),
             server: Mutex::new(server),
@@ -101,10 +100,7 @@ impl XmppSearch {
     }
 
     fn matches(&self, text: &str, sender: &str, timestamp_ms: i64) -> bool {
-        let folded = fold(text);
-        !self.words.is_empty()
-            && self.words.iter().all(|w| folded.contains(w.as_str()))
-            && self.passes(sender, timestamp_ms)
+        self.terms.answer(text).is_some() && self.passes(sender, timestamp_ms)
     }
 
     fn passes(&self, sender: &str, timestamp_ms: i64) -> bool {
@@ -137,6 +133,7 @@ impl XmppSearch {
                 {
                     continue;
                 }
+                let (text, score, snippet) = scored(&self.terms, body, None);
                 hits.push(MessageHit {
                     account_id: self.account_id.clone(),
                     room_id: jid.to_string(),
@@ -150,8 +147,10 @@ impl XmppSearch {
                     sender_avatar_url: None,
                     is_own: message.is_outgoing,
                     body: convert::body_of(message),
-                    text: body.to_owned(),
+                    text,
                     timestamp_ms: message.timestamp_ms,
+                    score,
+                    snippet,
                 });
             }
             drop(seen);
@@ -200,7 +199,10 @@ impl XmppSearch {
         let mut hits = Vec::new();
         for hit in readable {
             let sender = if hit.outgoing { me.to_string() } else { hit.conversation.to_string() };
-            if !self.passes(&sender, hit.timestamp_ms) || !self.seen.lock().await.insert(hit.archive_id.clone()) {
+            // The server's own word rules are looser than the app's.
+            if !self.matches(&hit.body, &sender, hit.timestamp_ms)
+                || !self.seen.lock().await.insert(hit.archive_id.clone())
+            {
                 continue;
             }
             // This device's copy when it has one, so the hit opens the stored message.
@@ -209,6 +211,7 @@ impl XmppSearch {
                 Some(message) => (convert::row_id(message.id), convert::body_of(message)),
                 None => (convert::archive_handle(&hit.archive_id), Body::Text { text: one_line(&hit.body) }),
             };
+            let (text, score, snippet) = scored(&self.terms, &hit.body, None);
             hits.push(MessageHit {
                 account_id: self.account_id.clone(),
                 room_id: hit.conversation.to_string(),
@@ -218,17 +221,14 @@ impl XmppSearch {
                 sender_avatar_url: None,
                 is_own: hit.outgoing,
                 body,
-                text: hit.body,
+                text,
                 timestamp_ms: hit.timestamp_ms,
+                score,
+                snippet,
             });
         }
         Some(hits)
     }
-}
-
-/// Lowercased, without accents, curly apostrophes straight.
-fn fold(text: &str) -> String {
-    normalize_for_search(text).replace(['\u{2019}', '\u{2018}'], "'")
 }
 
 #[async_trait]
@@ -245,7 +245,7 @@ impl SearchEngine for XmppSearch {
         // Both found the same stored message (by its row): once.
         let mut rows = HashSet::new();
         hits.retain(|h| rows.insert(h.event_id.clone()));
-        hits.sort_by_key(|h| std::cmp::Reverse(h.timestamp_ms));
+        MessageHit::rank(&mut hits);
         let server_done = self.server.lock().await.as_ref().is_none_or(|s| s.done);
         if hits.is_empty() && local_done && server_done {
             return Ok(None);

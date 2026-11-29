@@ -9,6 +9,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     weak var model: AppModel?
 
     private let center = UNUserNotificationCenter.current()
+    /// What the sweeps read and remove: the system's notifications, or a list in tests.
+    private let shown: any DeliveredNotifications
     private static let log = Logger(subsystem: "dev.xenia.matrix", category: "notifications")
     private static let category = NotificationContent.category
     private static let replyAction = "xenia.reply"
@@ -20,7 +22,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// The badge last set, so an unchanged count isn't set again on every list.
     private var badge: Int?
 
-    override init() {
+    init(shown: any DeliveredNotifications = SystemDeliveredNotifications()) {
+        self.shown = shown
         super.init()
         center.delegate = self
         Self.registerCategories()
@@ -77,7 +80,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// this one still does.
     func post(_ message: IncomingMessage, preferences: Preferences, unlessPushed: Bool = false) {
         guard !isQuiet else {
-            Self.log.info("Quiet run: skipped a notification for \(message.roomId, privacy: .public)")
+            Self.log.info("Quiet run: skipped a notification for \(message.roomId, privacy: .private(mask: .hash))")
             return
         }
         let wording = NotificationContent.Preferences(
@@ -96,12 +99,15 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             }
         )
         let key = ConversationRef(accountId: message.accountId, id: message.roomId).key
+        let accountAvatar = model?.account(message.accountId)?.avatarUrl
         Task { [center] in
             if unlessPushed {
                 try? await Task.sleep(for: Self.pushGrace)
                 if await Self.wasPushed(message, center: center) { return }
             }
-            let content = await NotificationExtras.finish(worded, message: message, preferences: wording, media: media)
+            let content = await NotificationExtras.finish(
+                worded, message: message, preferences: wording, media: media, accountAvatarURL: accountAvatar
+            )
             // Two messages in the same millisecond keep their own notifications.
             let id = message.eventId ?? String(message.timestampMs)
             let request = UNNotificationRequest(identifier: "\(key)-\(id)", content: content, trigger: nil)
@@ -146,54 +152,41 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func clear(refs: Set<ConversationRef>) {
         guard !isQuiet, !refs.isEmpty else { return }
         let keys = Set(refs.map(\.key))
-        Task { [center] in
-            let delivered = await center.deliveredNotifications()
-            let ids = delivered.filter { keys.contains($0.request.content.threadIdentifier) }.map(\.request.identifier)
-            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
-        }
+        sweep { NotificationSweep.inConversations($0, keys: keys) }
     }
 
     /// Removes every notification of these accounts (marked all read, or removed).
     func clear(accounts: Set<AccountId>) {
         guard !isQuiet, !accounts.isEmpty else { return }
-        Task { [center] in
-            let delivered = await center.deliveredNotifications()
-            let ids = delivered.filter { notification in
-                ConversationRef(key: notification.request.content.threadIdentifier).map { accounts.contains($0.accountId) } ?? false
-            }.map(\.request.identifier)
-            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
-        }
+        sweep { NotificationSweep.inAccounts($0, accounts: accounts) }
     }
 
     /// Removes the notifications of conversations read since they arrived, here or on another
     /// device: the conversation is read and nothing newer than the notification came since.
     func clearRead(in conversations: [ConversationSummary]) {
         guard !isQuiet else { return }
-        Task { [center] in
-            let read = await Self.readSince(conversations)
-            guard !read.isEmpty else { return }
-            let delivered = await center.deliveredNotifications()
-            let ids = delivered.filter { notification in
-                guard let latest = read[notification.request.content.threadIdentifier] else { return false }
-                // A notification the extension couldn't word carries no message time, only when
-                // it arrived, a little after the message was sent.
-                if let sent = (notification.request.content.userInfo["timestampMs"] as? NSNumber)?.int64Value {
-                    return sent <= latest
-                }
-                return Int64(notification.date.timeIntervalSince1970 * 1000) - 30_000 <= latest
-            }.map(\.request.identifier)
-            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+        sweep { delivered in
+            NotificationSweep.read(delivered, readUpTo: NotificationSweep.readUpTo(conversations))
         }
     }
 
-    /// Each read conversation's latest activity, by its notifications' thread.
-    @concurrent
-    private static func readSince(_ conversations: [ConversationSummary]) async -> [String: Int64] {
-        Dictionary(
-            conversations.filter { !$0.isUnread }.map { (ConversationRef(accountId: $0.accountId, id: $0.id).key, $0.timestampMs) },
-            uniquingKeysWith: max
-        )
+    /// The sweeps queue up, so a burst of read changes never interleaves two passes over the
+    /// same notifications. The matching runs off the main actor.
+    private func sweep(_ choose: @escaping @Sendable ([DeliveredNote]) -> [String]) {
+        let previous = lastSweep
+        lastSweep = Task { [shown] in
+            await previous?.value
+            await Self.run(shown, choose)
+        }
     }
+
+    @concurrent
+    private static func run(_ shown: any DeliveredNotifications, _ choose: @Sendable ([DeliveredNote]) -> [String]) async {
+        let ids = choose(await shown.delivered())
+        shown.remove(ids)
+    }
+
+    private var lastSweep: Task<Void, Never>?
 
     func clearAll() {
         badge = 0

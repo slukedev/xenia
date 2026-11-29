@@ -257,6 +257,10 @@ pub async fn open_share_session(
                 continue;
             }
             let Some(stored) = saved_session(secrets.as_ref(), &label.id) else { continue };
+            // Never makes keys for a session whose store is gone; the app signs it out.
+            if !crate::session::has_crypto_store(&config, &stored.folder).await {
+                continue;
+            }
             let opened = async {
                 let client = build_client(
                     &config,

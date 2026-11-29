@@ -45,7 +45,7 @@ struct LinkPreviewCard: View {
                         .multilineTextAlignment(.leading)
                     Text(host)
                         .font(.footnote)
-                        .foregroundStyle(message.isOwn ? AnyShapeStyle(.white.opacity(0.8)) : AnyShapeStyle(.secondary))
+                        .foregroundStyle(message.isOwn ? AnyShapeStyle(context.ownBubble.inkColor.opacity(0.8)) : AnyShapeStyle(.secondary))
                         .lineLimit(1)
                 }
                 .padding(.horizontal, Theme.Spacing.m)
@@ -55,10 +55,10 @@ struct LinkPreviewCard: View {
             // The tail hangs into the margin, as text bubbles' tails do.
             .padding(message.isOwn ? .trailing : .leading, tailWidth)
             // The bubble's own color, as the text above it wears.
-            .background(BubbleFill(isOwn: message.isOwn, mentionsMe: message.mentionsMe))
+            .background(BubbleFill(isOwn: message.isOwn, mentionsMe: message.mentionsMe, own: context.ownBubble))
             .clipShape(BubbleShape(radius: Theme.Metrics.bubbleRadius, tail: tail, tailInside: true))
             .padding(message.isOwn ? .trailing : .leading, -tailWidth)
-            .foregroundStyle(message.isOwn ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+            .foregroundStyle(message.isOwn ? AnyShapeStyle(context.ownBubble.inkColor) : AnyShapeStyle(.primary))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)

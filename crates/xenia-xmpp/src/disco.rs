@@ -124,6 +124,14 @@ fn max_file_size(forms: &[DataForm]) -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// Whether an entity takes uploads (XEP-0363), and up to what size.
+fn upload_offer(info: &DiscoInfoResult) -> Option<Option<u64>> {
+    info.features.contains(ns::HTTP_UPLOAD).then(|| max_file_size(&info.extensions))
+}
+
+/// How many of the server's items are asked whether they take uploads.
+const MAX_COMPONENTS: usize = 32;
+
 /// Learns what the server, its components and our account offer.
 pub(crate) async fn discover_server(inner: &Inner, stream_features: &[String]) -> Result<ServerInfo> {
     let me: &BareJid = inner.me();
@@ -137,17 +145,19 @@ pub(crate) async fn discover_server(inner: &Inner, stream_features: &[String]) -
     }
     let mut upload_service = None;
     let mut upload_max_bytes = None;
-    if server.features.contains(ns::HTTP_UPLOAD) {
+    if let Some(max) = upload_offer(&server) {
         upload_service = Some(BareJid::from_parts(None, me.domain()));
-        upload_max_bytes = max_file_size(&server.extensions);
+        upload_max_bytes = max;
     } else if let Ok(found) = items(inner, domain.clone(), None).await {
-        for item in found.items.iter().take(32) {
-            let Ok(component) = info(inner, item.jid.clone(), None).await else { continue };
-            if component.features.contains(ns::HTTP_UPLOAD) {
-                upload_service = Some(item.jid.to_bare());
-                upload_max_bytes = max_file_size(&component.extensions);
-                break;
-            }
+        // Asked together: one component that never answers mustn't hold up the rest.
+        let components = found.items.iter().take(MAX_COMPONENTS).map(|item| async move {
+            let offer = info(inner, item.jid.clone(), None).await.ok().as_ref().and_then(upload_offer);
+            offer.map(|max| (item.jid.to_bare(), max))
+        });
+        let offers = futures_util::future::join_all(components).await;
+        if let Some((service, max)) = offers.into_iter().flatten().next() {
+            upload_service = Some(service);
+            upload_max_bytes = max;
         }
     }
     let supports_invites = items(inner, domain, Some(NS_COMMANDS))
@@ -163,4 +173,63 @@ pub(crate) async fn discover_server(inner: &Inner, stream_features: &[String]) -
         upload_service,
         upload_max_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disco(xml: &str) -> DiscoInfoResult {
+        DiscoInfoResult::try_from(xml.parse::<Element>().expect("XML")).expect("disco#info")
+    }
+
+    #[test]
+    fn prosody_file_share_names_its_limit_in_both_forms() {
+        let info = disco(
+            "<query xmlns='http://jabber.org/protocol/disco#info'>\
+               <identity category='store' type='file' name='HTTP File Upload'/>\
+               <feature var='urn:xmpp:http:upload:0'/>\
+               <feature var='urn:xmpp:http:upload'/>\
+               <x xmlns='jabber:x:data' type='result'>\
+                 <field var='FORM_TYPE' type='hidden'><value>urn:xmpp:http:upload</value></field>\
+                 <field var='max-file-size'><value>1</value></field>\
+               </x>\
+               <x xmlns='jabber:x:data' type='result'>\
+                 <field var='FORM_TYPE' type='hidden'><value>urn:xmpp:http:upload:0</value></field>\
+                 <field var='max-file-size'><value>104857600</value></field>\
+               </x>\
+             </query>",
+        );
+        assert_eq!(upload_offer(&info), Some(Some(104_857_600)));
+    }
+
+    #[test]
+    fn a_service_without_a_limit_still_takes_files() {
+        let info = disco(
+            "<query xmlns='http://jabber.org/protocol/disco#info'>\
+               <identity category='store' type='file'/>\
+               <feature var='urn:xmpp:http:upload:0'/>\
+             </query>",
+        );
+        assert_eq!(upload_offer(&info), Some(None));
+    }
+
+    #[test]
+    fn rooms_and_the_legacy_namespace_alone_are_not_upload_services() {
+        let rooms = disco(
+            "<query xmlns='http://jabber.org/protocol/disco#info'>\
+               <identity category='conference' type='text'/>\
+               <feature var='http://jabber.org/protocol/muc'/>\
+             </query>",
+        );
+        assert_eq!(upload_offer(&rooms), None);
+        // The slots this engine asks for are XEP-0363 v0.3 and later.
+        let legacy = disco(
+            "<query xmlns='http://jabber.org/protocol/disco#info'>\
+               <identity category='store' type='file'/>\
+               <feature var='urn:xmpp:http:upload'/>\
+             </query>",
+        );
+        assert_eq!(upload_offer(&legacy), None);
+    }
 }

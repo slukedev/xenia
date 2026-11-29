@@ -1,5 +1,5 @@
 //! The lists the app draws, worked out on the core's runtime whenever an account's list, the
-//! query, the accounts' order or the categories change, and sent whole.
+//! query, the accounts' order or the categories change, and sent as what changed.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 use super::MessengerListener;
 use crate::{
     ids::AccountId,
-    lists::{ListQuery, ListState, Source, compute},
+    lists::{ListQuery, ListState, Slots, Source, compute},
     models::ConversationSummary,
     organize::Category,
     runtime::TaskGuard,
@@ -18,6 +18,10 @@ use crate::{
 /// How long to gather updates from the accounts before working the lists out: under a frame.
 /// The accounts coalesce their own updates first, so this mostly merges several accounts'.
 const COALESCE: Duration = Duration::from_millis(16);
+/// Between changes nobody asked for (messages arriving, a sync catching up), at least this:
+/// a burst redraws a few times a second instead of every frame. A change after a quiet moment
+/// still goes out at once, and a new query always does.
+const MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// One account as the lists see it.
 #[derive(Clone)]
@@ -35,6 +39,7 @@ struct State {
     query: ListQuery,
     revision: u64,
     current: Option<Arc<ListState>>,
+    slots: Slots,
 }
 
 pub(crate) struct ListHub {
@@ -61,11 +66,14 @@ impl ListHub {
         let hub = Arc::downgrade(self);
         let dirty = Arc::clone(&self.dirty);
         TaskGuard::spawn(async move {
+            let mut last: Option<tokio::time::Instant> = None;
             loop {
                 dirty.notified().await;
-                tokio::time::sleep(COALESCE).await;
+                let soonest = tokio::time::Instant::now() + COALESCE;
+                tokio::time::sleep_until(last.map_or(soonest, |last| soonest.max(last + MIN_INTERVAL))).await;
                 let Some(hub) = hub.upgrade() else { break };
                 hub.publish();
+                last = Some(tokio::time::Instant::now());
             }
         })
     }
@@ -131,7 +139,7 @@ impl ListHub {
     /// Sends the lists if they differ from the last sent.
     pub(crate) fn publish(&self) {
         let _publishing = self.publishing.locked();
-        let next = {
+        let change = {
             let mut state = self.state.locked();
             let mut next = Self::compute(&state);
             if state.current.as_ref().is_some_and(|current| current.revision > 0 && current.same_lists(&next)) {
@@ -139,9 +147,10 @@ impl ListHub {
             }
             state.revision += 1;
             next.revision = state.revision;
-            state.current = Some(Arc::new(next.clone()));
-            next
+            let change = state.slots.change(&next);
+            state.current = Some(Arc::new(next));
+            change
         };
-        self.listener.on_list_changed(next);
+        self.listener.on_lists_changed(change);
     }
 }

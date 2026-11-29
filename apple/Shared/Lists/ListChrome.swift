@@ -95,18 +95,22 @@ nonisolated enum PillSpan {
 
 /// The filter in effect, under the title, each part removable on its own.
 struct FilterChips: View {
+    /// On a Chats or Rooms page the kind is the page, not a filter to clear.
+    var isKindPage = false
+
     @Environment(AppModel.self) private var model
 
     var body: some View {
         let query = model.query
-        if query.filter != .all || query.kind != nil {
+        let kind = isKindPage ? nil : query.kind
+        if query.filter != .all || kind != nil {
             HStack(spacing: Theme.Spacing.s) {
                 if query.filter != .all {
                     chip(AccountsCopy.filterName(query.filter), symbol: FilterMenu.symbol(query.filter)) {
                         model.setQuery(filter: .all)
                     }
                 }
-                if let kind = query.kind {
+                if let kind {
                     chip(AccountsCopy.kindName(kind), symbol: FilterMenu.symbol(kind)) {
                         model.setQuery(kind: .some(nil))
                     }
@@ -204,7 +208,7 @@ struct SignedOutBanner: View {
     }
 }
 
-/// New Message, and in a menu New Group and Browse Rooms, for the accounts that can.
+/// New Message, which makes groups too; held, Browse Rooms for the accounts with a directory.
 struct ComposeMenu: View {
     /// The page's account; nil asks in the sheet when there are several.
     let account: AccountId?
@@ -212,27 +216,19 @@ struct ComposeMenu: View {
 
     var body: some View {
         let accounts = account.flatMap { model.account($0) }.map { [$0] } ?? model.signedInAccounts
-        let groups = accounts.contains { $0.capabilities.groups }
-        let directory = accounts.contains { $0.capabilities.publicDirectory }
-        if groups || directory {
+        if accounts.contains(where: { $0.capabilities.publicDirectory }) {
             Menu {
-                Button("New Message", systemImage: "square.and.pencil") { model.navigation.sheet = .newMessage(account) }
-                if groups {
-                    Button("New Group", systemImage: "person.3") { model.navigation.sheet = .newGroup(account) }
-                }
-                if directory {
-                    Button("Browse Rooms", systemImage: "globe") { model.navigation.sheet = .browseRooms(account) }
-                }
+                Button(ComposeCopy.newMessage, systemImage: "square.and.pencil") { model.navigation.sheet = .newMessage(account) }
+                Button("Browse Rooms", systemImage: "globe") { model.navigation.sheet = .browseRooms(account) }
             } label: {
-                Label("New", systemImage: "square.and.pencil")
+                Label(ComposeCopy.newMessage, systemImage: "square.and.pencil")
             } primaryAction: {
                 model.navigation.sheet = .newMessage(account)
             }
             .disabled(accounts.isEmpty)
         } else {
-            Button("New Message", systemImage: "square.and.pencil") { model.navigation.sheet = .newMessage(account) }
+            Button(ComposeCopy.newMessage, systemImage: "square.and.pencil") { model.navigation.sheet = .newMessage(account) }
                 .disabled(accounts.isEmpty)
         }
     }
 }
-

@@ -20,8 +20,8 @@ final class MessengerEvents: MessengerListener, @unchecked Sendable {
     private nonisolated let lists = Mutex(Lists())
 
     private nonisolated struct Lists: Sendable {
+        var mirror = ListMirror()
         var directory = ConversationDirectory()
-        var revision: UInt64 = 0
         /// Waiting for the main thread to take it.
         var pending: ListUpdate?
     }
@@ -40,11 +40,9 @@ final class MessengerEvents: MessengerListener, @unchecked Sendable {
         deliver { $0.apply(accounts: accounts) }
     }
 
-    nonisolated func onListChanged(state: ListState) {
+    nonisolated func onListsChanged(change: ListChange) {
         let schedules: Bool = lists.withLock { lists in
-            // A state older than one already taken has nothing new.
-            guard state.revision > lists.revision else { return false }
-            lists.revision = state.revision
+            let state = lists.mirror.apply(change)
             let (directory, changes) = lists.directory.updated(with: state)
             lists.directory = directory
             if var pending = lists.pending {

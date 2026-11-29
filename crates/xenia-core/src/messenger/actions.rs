@@ -8,7 +8,7 @@ use tracing::warn;
 use super::Messenger;
 use crate::{
     account::StorageUsage,
-    error::Result,
+    error::{Result, XeniaError},
     ids::{AccountId, ConversationRef},
     lists::pin_places,
     media::LinkPreview,
@@ -35,6 +35,13 @@ impl Messenger {
         let engine = self.engine(account)?;
         run(action(engine)).await
     }
+}
+
+/// A conversation New Message opened or made, and whether its first message went.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StartedConversation {
+    pub conversation: ConversationRef,
+    pub sent: bool,
 }
 
 #[uniffi::export]
@@ -248,6 +255,29 @@ impl Messenger {
         .await
     }
 
+    /// New Message in one call: one person without a group `name` gets their chat (the one
+    /// there is, or a new one), anyone else a new group. `first_message` then goes in it. When
+    /// the conversation is there but the message didn't go (`sent` is false), send it again with
+    /// `send_message`, so a retry never makes a second group.
+    pub async fn start_conversation(
+        &self,
+        account_id: AccountId,
+        user_ids: Vec<String>,
+        name: Option<String>,
+        first_message: Option<ComposedMessage>,
+    ) -> Result<StartedConversation> {
+        let conversation = match (user_ids.as_slice(), name) {
+            ([], _) => return Err(XeniaError::NotFound),
+            ([one], None) => self.start_direct_chat(account_id, one.clone()).await?,
+            (_, name) => self.create_group(account_id, name.unwrap_or_default(), user_ids).await?,
+        };
+        let sent = match first_message {
+            Some(message) => self.send_message(conversation.clone(), message).await.is_ok(),
+            None => true,
+        };
+        Ok(StartedConversation { conversation, sent })
+    }
+
     /// Creates a private group with a name and people.
     pub async fn create_group(
         &self,
@@ -324,14 +354,19 @@ impl Messenger {
     }
 
     /// A photo scaled to fit. Encrypted photos can't be scaled by the server, so they come whole.
+    /// One sent in a chat by someone who isn't a contact fails with `FromStranger` until it's
+    /// asked for again with `force` (the person tapped it).
+    #[uniffi::method(default(force = false))]
     pub async fn load_thumbnail(
         &self,
         account_id: AccountId,
         source: String,
         width_px: u32,
         height_px: u32,
+        force: bool,
     ) -> Result<Vec<u8>> {
-        self.on_account(&account_id, move |e| async move { e.load_thumbnail(source, width_px, height_px).await }).await
+        self.on_account(&account_id, move |e| async move { e.load_thumbnail(source, width_px, height_px, force).await })
+            .await
     }
 
     /// The whole file behind a message, decrypted.
@@ -343,6 +378,12 @@ impl Messenger {
     /// Quick Look, sharing and dragging out. Returns its path.
     pub async fn save_media(&self, account_id: AccountId, source: String, filename: String) -> Result<String> {
         self.on_account(&account_id, move |e| async move { e.save_media(source, filename).await }).await
+    }
+
+    /// The largest file the account's server takes, in bytes, when it says: a bigger one is
+    /// refused, so the composer says so before it's sent.
+    pub async fn upload_limit(&self, account_id: AccountId) -> Option<u64> {
+        self.on_account(&account_id, |e| async move { Ok(e.upload_limit().await) }).await.ok().flatten()
     }
 
     /// What a link shows, read by the account's server so the site never sees this device.

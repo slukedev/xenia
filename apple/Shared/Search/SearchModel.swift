@@ -28,6 +28,8 @@ final class SearchModel {
     private(set) var messages: [MessageHit] = []
     private(set) var isSearchingPeople = false
     private(set) var isSearchingMessages = false
+    /// The message search has taken long enough to say so: a fast one never flashes a spinner.
+    private(set) var showsMessageProgress = false
     private(set) var messagesDone = false
     private(set) var messagesFailed = false
     /// What the message results cover so far: the server's search, how far back a walk got.
@@ -47,6 +49,7 @@ final class SearchModel {
     /// Batches in a row that found nothing new, for pausing a walk that's reading a long history
     /// for little.
     @ObservationIgnored private var emptyBatches = 0
+    @ObservationIgnored private var progressDelay: Task<Void, Never>?
 
     private struct Key: Equatable {
         let term: String
@@ -55,6 +58,12 @@ final class SearchModel {
     }
 
     private static let page = 30
+    /// A pause in typing this long starts the slower searches.
+    private static let debounce = Duration.milliseconds(150)
+    /// A search still going after this long shows that it is.
+    private static let progressAfter = Duration.milliseconds(400)
+    /// Batches in a row with nothing new before a search that doesn't walk history is done.
+    private static let emptyBatchesBeforeDone = 3
     /// About 20,000 messages read without a match before asking to go on.
     private static let emptyBatchesBeforePause = 25
 
@@ -108,13 +117,13 @@ final class SearchModel {
             people = []
             publicRooms = []
             isSearchingPeople = false
-            isSearchingMessages = false
+            setSearchingMessages(false)
             return
         }
         isSearchingPeople = isEverywhere
-        isSearchingMessages = true
+        setSearchingMessages(true)
         do {
-            try await Task.sleep(for: .milliseconds(280))
+            try await Task.sleep(for: Self.debounce)
         } catch {
             return
         }
@@ -139,7 +148,7 @@ final class SearchModel {
         searchKey = searchResult == nil ? nil : key
         if searchResult == nil {
             messagesFailed = true
-            isSearchingMessages = false
+            setSearchingMessages(false)
         } else {
             await gather()
         }
@@ -196,7 +205,7 @@ final class SearchModel {
         let current = generation
         loadingGeneration = current
         defer { if loadingGeneration == current { loadingGeneration = nil } }
-        isSearchingMessages = true
+        setSearchingMessages(true)
         // Only while someone's looking: a closed search mustn't keep reading history. (Swift's
         // cancellation doesn't reach the core; each batch is one bounded step of it.)
         while !messagesDone, messages.count < wanted, !isPaused, current == generation, !Task.isCancelled {
@@ -210,8 +219,8 @@ final class SearchModel {
                         emptyBatches += 1
                     } else {
                         emptyBatches = 0
-                        // Sources answer out of step: keep the whole list newest first.
-                        messages = await Self.newestFirst(messages + fresh)
+                        // Sources answer out of step: keep the whole list best first.
+                        messages = await Self.ranked(messages + fresh)
                         guard current == generation else { return }
                     }
                 } else {
@@ -222,8 +231,8 @@ final class SearchModel {
                 if !messagesDone, emptyBatches >= Self.emptyBatchesBeforePause {
                     isPaused = true
                 }
-                // Only a walk hands back empty batches worth asking again for.
-                if batch?.isEmpty == true, !coverage.walksHistory {
+                // Only a walk hands back empty batches worth asking again for, batch after batch.
+                if !coverage.walksHistory, emptyBatches >= Self.emptyBatchesBeforeDone {
                     messagesDone = true
                 }
             } catch {
@@ -232,12 +241,27 @@ final class SearchModel {
                 messagesDone = true
             }
         }
-        isSearchingMessages = false
+        setSearchingMessages(false)
+    }
+
+    private func setSearchingMessages(_ searching: Bool) {
+        isSearchingMessages = searching
+        progressDelay?.cancel()
+        guard searching else {
+            showsMessageProgress = false
+            return
+        }
+        guard !showsMessageProgress else { return }
+        progressDelay = Task { [weak self] in
+            try? await Task.sleep(for: Self.progressAfter)
+            guard !Task.isCancelled, let self, self.isSearchingMessages else { return }
+            self.showsMessageProgress = true
+        }
     }
 
     @concurrent
-    private static func newestFirst(_ hits: [MessageHit]) async -> [MessageHit] {
-        hits.sorted { $0.timestampMs > $1.timestampMs }
+    static func ranked(_ hits: [MessageHit]) async -> [MessageHit] {
+        hits.sorted(by: MessageHit.isRankedBefore)
     }
 }
 
@@ -257,6 +281,13 @@ nonisolated enum ConversationMatch {
                 field.map { normalizeForSearch(text: $0).contains(typed) } ?? false
             }
         }
+    }
+}
+
+extension MessageHit {
+    /// Best first: the better answer to the words, then the newer message.
+    nonisolated static func isRankedBefore(_ a: MessageHit, _ b: MessageHit) -> Bool {
+        a.score != b.score ? a.score > b.score : a.timestampMs > b.timestampMs
     }
 }
 

@@ -192,7 +192,12 @@ impl AccountConfig {
 
     /// The secret store key holding this account's password.
     pub fn password_key(&self) -> String {
-        format!("xenia.xmpp.{}.password", self.jid)
+        Self::password_key_for(&self.jid)
+    }
+
+    /// The secret store key holding the password of the account at `jid`.
+    pub fn password_key_for(jid: &BareJid) -> String {
+        format!("xenia.xmpp.{jid}.password")
     }
 
     /// The secret store key holding a room's password.

@@ -30,8 +30,11 @@
 //!   account, new devices of that account are undecided and sending fails with
 //!   [`EncryptionError::UndecidedDevices`] until the person decides.
 //! - **Receiving.** Live messages, carbons and archive results are decrypted; each decrypts
-//!   once, so a replay keeps the text stored the first time. Key-transport messages show
-//!   nothing. A new session and the first message of a long one-sided chain are answered with
+//!   once, so a replay keeps the text stored the first time, and a copy of a message stored
+//!   readable isn't decrypted again. A message that failed for a reason that can pass (its
+//!   session not there yet, a room member not known yet) keeps its stanza and is tried again
+//!   after each catch-up and each new session, a few times; a message not encrypted for this
+//!   device never is. Key-transport messages show nothing. A new session and the first message of a long one-sided chain are answered with
 //!   an empty message, so the sender's ratchet moves on. A broken OMEMO 0.3 session, or a
 //!   missing OMEMO 2 one, is rebuilt and the sender told with a key-transport message. OMEMO 2
 //!   forbids rebuilding on other decryption errors; [`XmppAccount::reset_omemo_session`] does
@@ -46,7 +49,7 @@ use jid::{BareJid, Jid};
 
 pub(crate) use devices::{list_version, maintain, on_device_list_event, publish_own};
 pub(crate) use messages::{
-    Addressing, Decoded, Reach, decrypt, eme_hint, encrypt, is_encrypted, listed_by_its_account,
+    Addressing, Decoded, Reach, decrypt, eme_hint, encrypt, introduce, is_encrypted, listed_by_its_account,
 };
 pub use xenia_omemo::{DEVICE_LIST_NODE, Fingerprint, Version as OmemoVersion};
 

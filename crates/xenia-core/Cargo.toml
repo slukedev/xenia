@@ -31,6 +31,9 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 matrix-sdk = { version = "0.20.0", features = ["bundled-sqlite", "markdown", "experimental-search"] }
 matrix-sdk-ui = { version = "0.20.0" }
+# Only for `crypto::AttachmentDecryptor`, which matrix-sdk doesn't re-export: capped media
+# downloads for the notification extension decrypt what they streamed.
+matrix-sdk-base = { version = "0.20.0", default-features = false, features = ["e2e-encryption"] }
 mime = "0.3.18"
 mime_guess = "2.0.5"
 regex = "1.13.2"
@@ -55,5 +58,7 @@ xenia-xmpp = { path = "../xenia-xmpp" }
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "test-util"] }
 tempfile = "3.27.0"
+# The local search index itself, to prove what the app asks it finds the right messages.
+matrix-sdk-search = "0.20.0"
 # Real Quark servers for the XMPP adapter's tests.
 xenia-xmpp = { path = "../xenia-xmpp", features = ["testkit"] }

@@ -249,6 +249,7 @@ mod tests {
             user_agent: "Xenia/test".into(),
             default_server: String::new(),
             srv_resolver: None,
+            index_dir: None,
         };
         let id = AccountId::new_random();
         let jid = BareJid::new("luke@example.org").expect("jid");

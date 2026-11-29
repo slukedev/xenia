@@ -43,6 +43,9 @@ pub(crate) struct AccountRecord {
     /// The person's name on the network, for labels drawn before the account opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// The account's photo, for labels drawn before the account opens (the extensions').
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
     #[serde(default)]
     pub added_at_ms: i64,
     /// Being added: its first sign-in hasn't finished. One still pending at launch never
@@ -63,6 +66,7 @@ impl AccountRecord {
             address: None,
             server: None,
             display_name: None,
+            avatar_url: None,
             added_at_ms: chrono::Utc::now().timestamp_millis(),
             pending: false,
         }
@@ -80,6 +84,7 @@ impl AccountRecord {
             color: self.color,
             symbol: self.symbol.clone(),
             address: self.address.clone(),
+            avatar_url: self.avatar_url.clone(),
         }
     }
 }

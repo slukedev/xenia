@@ -17,8 +17,11 @@ use crate::{
     account::Inner,
     chat::{Effects, Origin, emit_effects, process},
     error::{Result, XmppError},
-    limits::{MAX_MAM_PAGE, MAX_MAM_PAGES, clean_body, clean_id},
-    models::{ArchiveHit, ArchiveSearchPage, ConversationKind, XmppEvent},
+    limits::{
+        ARCHIVE_PROBE_CONCURRENCY, BACKFILL_CONVERSATIONS, MAX_ARCHIVE_PROBES, MAX_MAM_PAGE, MAX_MAM_PAGES, clean_body,
+        clean_id,
+    },
+    models::{ArchiveHit, ArchiveSearchPage, ConversationKind, Subscription, XmppEvent},
     payloads::NS_MAM_EXTENDED,
     store,
     util::new_id,
@@ -74,10 +77,20 @@ pub(crate) async fn fetch_page(
     with: Option<&Jid>,
     position: Position,
 ) -> Result<Page> {
+    fetch(inner, archive, with, position, MAX_MAM_PAGE).await
+}
+
+async fn fetch(
+    inner: &Arc<Inner>,
+    archive: Option<&BareJid>,
+    with: Option<&Jid>,
+    position: Position,
+    max: usize,
+) -> Result<Page> {
     let extended = inner.rt().server.features.iter().any(|f| f == NS_MAM_EXTENDED) && archive.is_none();
     let query_id = new_id();
     let mut results = inner.link.route_mam(&query_id, archive.cloned());
-    let query = build_query(&query_id, with, &position, extended, MAX_MAM_PAGE);
+    let query = build_query(&query_id, with, &position, extended, max);
     let to = archive.map(|a| Jid::from(a.clone()));
     let answer = inner.link.iq_set(to, query).await;
     inner.link.unroute_mam(&query_id);
@@ -87,7 +100,7 @@ pub(crate) async fn fetch_page(
     let mut count = 0;
     while let Ok((id, forwarded)) = results.try_recv() {
         count += 1;
-        if count > MAX_MAM_PAGE {
+        if count > max {
             break;
         }
         let delay = forwarded.delay.as_ref().map(|d| d.stamp.0.timestamp_millis());
@@ -148,7 +161,135 @@ pub(crate) async fn catch_up(inner: &Arc<Inner>, archive: Option<&BareJid>) -> R
     }
     let synced = archive.cloned().unwrap_or_else(|| inner.me().clone());
     inner.emit(XmppEvent::HistorySynced { archive: synced });
+    if archive.is_none() {
+        start_backfill(inner);
+    }
     Ok(())
+}
+
+/// How far reading the own archive back has come: pages read, or done.
+const BACKFILL_KEY: &str = "mam.backfill";
+/// Contacts were asked for their newest archived messages.
+const PROBED_KEY: &str = "mam.probed";
+const DONE: &str = "done";
+/// Messages asked for per contact: the newest may be one without a body (a reaction).
+const PROBE_PAGE: usize = 5;
+
+/// Lists every recent chat after a fresh sign-in, where the newest page may hold only a few:
+/// reads the own archive back, then asks each contact still missing for their newest messages.
+/// Runs once per account, picks up where it stopped after a pause or a relaunch, and stops at
+/// a pause like other background work.
+fn start_backfill(inner: &Arc<Inner>) {
+    {
+        let mut rt = inner.rt();
+        if rt.backfilling {
+            return;
+        }
+        rt.backfilling = true;
+    }
+    struct Running(Arc<Inner>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.rt().backfilling = false;
+        }
+    }
+    let running = Running(inner.clone());
+    inner.spawner().spawn(async move {
+        let inner = &running.0;
+        match backfill(inner).await {
+            Ok(()) => inner.emit(XmppEvent::ConversationsChanged),
+            Err(error) => tracing::info!(%error, "reading the archive back stopped"),
+        }
+    });
+}
+
+async fn backfill(inner: &Arc<Inner>) -> Result<()> {
+    let key = archive_key(inner, None);
+    let state = inner.store.call(|c| store::meta_get(c, BACKFILL_KEY)).await?;
+    if state.as_deref() != Some(DONE) {
+        let mut pages: usize = state.and_then(|s| s.parse().ok()).unwrap_or(0);
+        while pages < MAX_MAM_PAGES {
+            let lookup = key.clone();
+            let (cursor, chats) =
+                inner.store.call(move |c| Ok((store::mam_cursor(c, &lookup)?, chat_count(c)?))).await?;
+            let Some(before) = cursor.oldest_id.filter(|_| !cursor.reached_start) else { break };
+            if chats >= BACKFILL_CONVERSATIONS {
+                break;
+            }
+            let page = fetch_page(inner, None, None, Position::Before(before)).await?;
+            pages += 1;
+            let (key, first, complete) = (key.clone(), page.first.clone(), page.complete || page.first.is_none());
+            let done = pages.to_string();
+            inner
+                .store
+                .call(move |c| {
+                    store::mam_set_oldest(c, &key, first.as_deref(), complete)?;
+                    store::meta_set(c, BACKFILL_KEY, Some(&done))
+                })
+                .await?;
+        }
+        inner.store.call(|c| store::meta_set(c, BACKFILL_KEY, Some(DONE))).await?;
+    }
+    if inner.store.call(|c| store::meta_get(c, PROBED_KEY)).await?.as_deref() != Some(DONE) {
+        probe_contacts(inner).await?;
+        inner.store.call(|c| store::meta_set(c, PROBED_KEY, Some(DONE))).await?;
+    }
+    Ok(())
+}
+
+fn chat_count(c: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    let kind = ConversationKind::Chat.as_str();
+    c.query_row("SELECT COUNT(*) FROM conversations WHERE kind = ?1", [kind], |r| r.get::<_, i64>(0))
+        .map(|n| usize::try_from(n).unwrap_or(0))
+}
+
+/// The contacts with no conversation here, people I share presence with first.
+async fn unprobed_contacts(inner: &Arc<Inner>) -> Result<Vec<BareJid>> {
+    let me = inner.me().clone();
+    let mut rows = inner
+        .store
+        .call(|c| {
+            let mut rows = Vec::new();
+            for row in store::roster_list(c)? {
+                if store::conversation_id(c, &row.jid)?.is_none() {
+                    rows.push(row);
+                }
+            }
+            Ok(rows)
+        })
+        .await?;
+    rows.sort_by_key(|r| r.subscription == Subscription::None);
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| BareJid::new(&r.jid).ok())
+        .filter(|j| j.node().is_some() && *j != me)
+        .take(MAX_ARCHIVE_PROBES)
+        .collect())
+}
+
+/// Asks the own archive for each contact's newest messages, a few requests at a time. A server
+/// that asks to slow down gets a pause and one more try; a lost connection stops it all.
+async fn probe_contacts(inner: &Arc<Inner>) -> Result<()> {
+    use futures_util::{TryStreamExt, stream};
+    let contacts = unprobed_contacts(inner).await?;
+    stream::iter(contacts.into_iter().map(Ok))
+        .try_for_each_concurrent(ARCHIVE_PROBE_CONCURRENCY, |contact| async move {
+            let with = Jid::from(contact);
+            let mut result = fetch(inner, None, Some(&with), Position::Latest, PROBE_PAGE).await;
+            if matches!(result, Err(XmppError::RateLimited)) {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                result = fetch(inner, None, Some(&with), Position::Latest, PROBE_PAGE).await;
+            }
+            match result {
+                Ok(_) => Ok(()),
+                Err(error @ XmppError::NotConnected) => Err(error),
+                Err(error) => {
+                    tracing::debug!(%error, "couldn't read a contact's newest messages");
+                    Ok(())
+                }
+            }
+        })
+        .await
 }
 
 /// Full-text search in archives (XEP-0431).

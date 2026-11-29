@@ -25,14 +25,56 @@ private func summary(
 private func state(
     _ conversations: [ConversationSummary], query: ListQuery = .plain, accounts: [AccountId] = [work, home], revision: UInt64 = 1
 ) -> ListState {
+    var content = Hasher()
+    for conversation in conversations { content.combine(conversation.ref); content.combine(conversation.version) }
     let together = ConversationList(
-        fingerprint: revision, pins: [], rows: conversations.filter { !$0.isArchived }, archived: conversations.filter(\.isArchived),
+        fingerprint: UInt64(bitPattern: Int64(content.finalize())), pins: [], rows: conversations.filter { !$0.isArchived }, archived: conversations.filter(\.isArchived),
         archive: ArchiveSummary(count: 0, unread: 0), showsArchiveRow: false, unread: UnreadCounts(total: 0, chats: 0, rooms: 0)
     )
     return ListState(
         revision: revision, isLoaded: true, query: query, together: together,
         accounts: accounts.map { AccountList(accountId: $0, isLoaded: true, list: .empty) }, categories: []
     )
+}
+
+@Suite("List changes")
+struct ListMirrorTests {
+    private func shape(_ fingerprint: UInt64, rows: [UInt32]) -> ListShape {
+        ListShape(
+            fingerprint: fingerprint, pins: [], rows: rows, archived: [], archive: ArchiveSummary(count: 0, unread: 0),
+            showsArchiveRow: false, unread: UnreadCounts(total: 0, chats: 0, rooms: 0)
+        )
+    }
+
+    private func change(_ revision: UInt64, _ summaries: [SlotSummary], removed: [UInt32] = [], together: ListShape) -> ListChange {
+        ListChange(
+            revision: revision, isLoaded: true, query: .plain, summaries: summaries, removed: removed, together: together,
+            accounts: [AccountShape(accountId: work, isLoaded: true, list: together)], categories: []
+        )
+    }
+
+    @Test("Each summary arrives once and fills every list that shows it, until it changes or goes")
+    func rebuildsLists() {
+        let maya = summary("Maya")
+        let sam = summary("Sam", at: 50)
+        var mirror = ListMirror()
+        let first = mirror.apply(change(1, [SlotSummary(slot: 1, summary: sam), SlotSummary(slot: 2, summary: maya)], together: shape(10, rows: [1, 2])))
+        #expect(first.together.rows.map(\.name) == ["Sam", "Maya"])
+        #expect(first.accounts.first?.list.rows.map(\.name) == ["Sam", "Maya"])
+
+        let mayaRenamed = summary("Maya Lin", version: 2)
+        let second = mirror.apply(change(2, [SlotSummary(slot: 2, summary: mayaRenamed)], removed: [1], together: shape(11, rows: [2])))
+        #expect(second.together.rows.map(\.name) == ["Maya Lin"])
+    }
+
+    @Test("A change with nothing new still shows the summaries it had")
+    func keepsSummaries() {
+        var mirror = ListMirror()
+        _ = mirror.apply(change(1, [SlotSummary(slot: 1, summary: summary("Maya"))], together: shape(10, rows: [1])))
+        let second = mirror.apply(change(2, [], together: shape(10, rows: [1])))
+        #expect(second.together.rows.map(\.name) == ["Maya"])
+        #expect(second.revision == 2)
+    }
 }
 
 @Suite("Conversation directory")

@@ -105,6 +105,7 @@ struct Inner {
     jobs: mpsc::Sender<Job>,
     jid: BareJid,
     device_id: u32,
+    created_at: Option<i64>,
     config: OmemoConfig,
 }
 
@@ -155,7 +156,14 @@ impl Omemo {
                             return;
                         }
                     };
-                    if opened.send(Ok(engine.device_id())).is_err() {
+                    let created_at = match engine.store.created_at() {
+                        Ok(created_at) => created_at,
+                        Err(error) => {
+                            let _ = opened.send(Err(error));
+                            return;
+                        }
+                    };
+                    if opened.send(Ok((engine.device_id(), created_at))).is_err() {
                         return;
                     }
                     while let Some(job) = queue.recv().await {
@@ -169,8 +177,8 @@ impl Omemo {
                 });
             })
             .map_err(OmemoError::Spawn)?;
-        let device_id = opening.await.map_err(|_| OmemoError::Closed)??;
-        Ok(Self { inner: Arc::new(Inner { jobs, jid: own_jid, device_id, config }) })
+        let (device_id, created_at) = opening.await.map_err(|_| OmemoError::Closed)??;
+        Ok(Self { inner: Arc::new(Inner { jobs, jid: own_jid, device_id, created_at, config }) })
     }
 
     /// Runs `work` on the engine thread and waits for its result.
@@ -189,6 +197,11 @@ impl Omemo {
         result.await.map_err(|_| OmemoError::Closed)?
     }
 
+    /// Returns once every job queued before it is done, so nothing writes to the store after.
+    pub async fn flush(&self) {
+        let _ = self.call(|_| Box::pin(async { Ok(()) })).await;
+    }
+
     /// Our account.
     pub fn own_jid(&self) -> &BareJid {
         &self.inner.jid
@@ -197,6 +210,13 @@ impl Omemo {
     /// Our device id, stable for the life of the store.
     pub fn device_id(&self) -> u32 {
         self.inner.device_id
+    }
+
+    /// When this device was created, in seconds since 1970: nothing sent before then was
+    /// encrypted for it. `None` for stores from before this was recorded whose first signed
+    /// prekey is gone.
+    pub fn created_at(&self) -> Option<i64> {
+        self.inner.created_at
     }
 
     /// The configuration in use.

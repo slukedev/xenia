@@ -27,6 +27,9 @@ export const READ_KEY = 'xenia_read';
  *  hundreds is someone using Xenia's APNs key to spam. */
 export const MAX_DEVICES = 10;
 
+/** A push naming MAX_DEVICES devices is a few kilobytes; anything far past that is not a push. */
+export const MAX_BODY_BYTES = 64 * 1024;
+
 /** The highest unread count passed on: more is no real count, and the badge shows no more anyway. */
 export const MAX_UNREAD = 99_999;
 

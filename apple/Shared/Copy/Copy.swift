@@ -51,7 +51,7 @@ enum Copy {
         case .voice: "mic"
         case .file: "doc"
         case .location: "location"
-        case .poll: "chart.bar"
+        case .poll: "chart.bar.xaxis"
         case .encrypted: "lock"
         default: nil
         }
@@ -131,7 +131,7 @@ enum Copy {
     static func preview(_ room: ConversationSummary) -> String {
         switch room.preview {
         case .invite(let inviter):
-            return inviter.map { String(localized: "\($0) invited you") } ?? String(localized: "You were invited")
+            return inviterLabel(name: inviter, id: room.inviterId).map { String(localized: "\($0) invited you") } ?? String(localized: "You were invited")
         case .empty(let isEncrypted):
             return isEncrypted ? String(localized: "Encrypted conversation") : String(localized: "No messages yet")
         case .note(let note):
@@ -163,6 +163,12 @@ enum Copy {
     }
 
     // MARK: Errors
+
+    /// Attaching on a server with nowhere to put files.
+    static let filesUnavailable = String(localized: "This account’s server doesn’t accept photos or files.")
+
+    /// Creating a group on a server with nowhere to hold groups.
+    static let noGroupService = String(localized: "Your server doesn’t host groups. Ask its administrator to turn them on.")
 
     static func error(_ error: Error) -> String {
         guard let xenia = error as? XeniaError else {
@@ -217,6 +223,13 @@ enum Copy {
             return String(localized: "That recovery key didn’t work. Check each character and try again.")
         case .TooLarge:
             return String(localized: "That’s too large for your server. Try a smaller file.")
+        case .FileTooLarge(let maxBytes):
+            let limit = Int64(clamping: maxBytes).formatted(.byteCount(style: .file))
+            return String(localized: "Your server takes files up to \(limit). Try a smaller one.")
+        case .FilesUnavailable:
+            return filesUnavailable
+        case .FromStranger:
+            return String(localized: "Tap to load this photo.")
         case .ProfileChangeDisabled:
             return String(localized: "Your server doesn’t allow changing your profile. Contact its administrator for help.")
         case .PhotoNotAccepted:
@@ -254,6 +267,14 @@ extension Copy {
 
 extension Copy {
     // MARK: Invitations
+
+    /// Who invited you, with their address beside the name, so a borrowed name can't pass for
+    /// someone you know: "Maya (@maya:example.org)".
+    static func inviterLabel(name: String?, id: String?) -> String? {
+        guard let id, !id.isEmpty else { return name }
+        guard let name, !name.isEmpty, name != id else { return id }
+        return String(localized: "inviter.withID", defaultValue: "\(name) (\(id))", comment: "Who sent an invitation: their name, then their address")
+    }
 
     /// Where the composer would be: "Maya invited you to chat." or "Maya invited you to join."
     static func invitation(from inviter: String?, isDirect: Bool) -> String {

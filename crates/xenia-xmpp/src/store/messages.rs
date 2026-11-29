@@ -43,6 +43,11 @@ pub(crate) struct NewMessage {
     /// copy of an encrypted message (OMEMO decrypts each message once), whose text we can't
     /// read again.
     pub merge_only: bool,
+    /// For a message that failed to decrypt but may still: its stanza, to try again.
+    pub retry: Option<String>,
+    /// The stanza to try again came from a room's archive, where the room vouches for the
+    /// sender's account.
+    pub retry_archived: bool,
 }
 
 /// What storing a message did.
@@ -56,12 +61,14 @@ pub(crate) enum Stored {
     Merged(MessageId),
     /// Not stored: a `merge_only` message we didn't have.
     Skipped,
+    /// Stored but not shown: sent before this device could read it.
+    Hidden(MessageId),
 }
 
 impl Stored {
     pub fn id(self) -> Option<MessageId> {
         match self {
-            Self::New(id) | Self::Duplicate(id) | Self::Merged(id) => Some(id),
+            Self::New(id) | Self::Duplicate(id) | Self::Merged(id) | Self::Hidden(id) => Some(id),
             Self::Skipped => None,
         }
     }
@@ -121,6 +128,32 @@ pub(crate) fn ensure_conversation(c: &Connection, jid: &str, kind: ConversationK
         params![jid, kind.as_str()],
     )?;
     c.query_row("SELECT id FROM conversations WHERE jid = ?1", [jid], |r| r.get(0))
+}
+
+/// Groups I was in when the last session ended, most recently active first, with my nickname.
+pub(crate) fn joined_rooms(c: &Connection, limit: usize) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT jid, nick FROM conversations WHERE kind = ?1 AND joined = 1
+         ORDER BY last_activity_ms DESC, id DESC LIMIT ?2",
+    )?;
+    stmt.query_map(params![ConversationKind::Group.as_str(), i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?
+    .collect()
+}
+
+/// Lists groups (by address, with a name for new ones) before they're joined, so one that
+/// can't be stays in the list.
+pub(crate) fn list_rooms(c: &Connection, rooms: &[(String, Option<String>)]) -> rusqlite::Result<()> {
+    for (jid, name) in rooms {
+        if conversation_id(c, jid)?.is_none() {
+            ensure_conversation(c, jid, ConversationKind::Group)?;
+            if let Some(name) = name {
+                set_conversation_fields(c, jid, Some(Some(name)), None, None, None)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn set_conversation_fields(
@@ -223,18 +256,195 @@ fn find_theirs(c: &Connection, conv: i64, id: &str, m: &NewMessage) -> rusqlite:
     .optional()
 }
 
+/// Whether this copy decrypted where the stored one didn't.
+fn reads_better(c: &Connection, id: i64, m: &NewMessage) -> rusqlite::Result<bool> {
+    let decrypted = m.encryption.is_some_and(|e| !e.failed) && (m.body.is_some() || m.attachment.is_some());
+    if !decrypted {
+        return Ok(false);
+    }
+    c.query_row("SELECT decryption_failed FROM messages WHERE id = ?1", [id], |r| r.get(0))
+}
+
+/// Fills in a stored message that failed to decrypt with a copy that did.
+fn take_decrypted(c: &Connection, id: i64, m: &NewMessage) -> rusqlite::Result<Stored> {
+    let attachment = m.attachment.as_ref();
+    let (reply_id, reply_to) = match &m.reply {
+        Some((id, to)) => (Some(id.as_str()), to.as_deref()),
+        None => (None, None),
+    };
+    c.execute(
+        "UPDATE messages SET body = ?2, attachment_url = ?3, attachment_name = ?4, attachment_mime = ?5,
+            attachment_size = ?6, attachment_desc = ?7, reply_id = ?8, reply_to = ?9, sender_device = ?10,
+            sender_trust = ?11, decryption_failed = 0, decryption_retry = NULL, hidden = 0,
+            stanza_id = COALESCE(stanza_id, ?12)
+         WHERE id = ?1",
+        params![
+            id,
+            m.body,
+            attachment.map(|a| a.url.as_str()),
+            attachment.and_then(|a| a.name.as_deref()),
+            attachment.and_then(|a| a.mime.as_deref()),
+            attachment.and_then(|a| a.size).map(|s| s as i64),
+            attachment.and_then(|a| a.description.as_deref()),
+            reply_id,
+            reply_to,
+            m.encryption.and_then(|e| e.sender_device),
+            m.encryption.and_then(|e| e.sender_trust).map(DeviceTrust::to_db),
+            m.stanza_id,
+        ],
+    )?;
+    Ok(Stored::Merged(MessageId(id)))
+}
+
+const DEVICE_SINCE: &str = "omemo_device_since_ms";
+
+/// When this device's OMEMO identity was made, if known: nothing older was encrypted for it.
+fn device_since_ms(c: &Connection) -> rusqlite::Result<Option<i64>> {
+    Ok(super::meta_get(c, DEVICE_SINCE)?.and_then(|value| value.parse().ok()))
+}
+
+/// Records when this device's OMEMO identity was made, and hides what failed to decrypt from
+/// before then: it never can be read here. Returns how many messages were hidden.
+pub(crate) fn note_device_since(c: &Connection, since_ms: i64) -> rusqlite::Result<usize> {
+    // Already hidden then, and everything stored since was hidden as it came.
+    if device_since_ms(c)? == Some(since_ms) {
+        return Ok(0);
+    }
+    super::meta_set(c, DEVICE_SINCE, Some(&since_ms.to_string()))?;
+    c.execute(
+        "UPDATE messages SET hidden = 1, decryption_retry = NULL
+         WHERE decryption_failed = 1 AND hidden = 0 AND timestamp_ms < ?1",
+        [since_ms],
+    )
+}
+
+/// A stored message that failed to decrypt and is waiting to be tried again.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingDecryption {
+    pub id: MessageId,
+    pub conversation: String,
+    pub kind: ConversationKind,
+    pub author: Author,
+    pub stanza: String,
+    /// The stanza came from the room's archive.
+    pub archived: bool,
+}
+
+/// The messages waiting to be decrypted again, oldest first: sessions move forward in order.
+pub(crate) fn pending_decryptions(c: &Connection, limit: usize) -> rusqlite::Result<Vec<PendingDecryption>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT m.id, c.jid, c.kind, m.outgoing, m.sender_jid, m.sender_nick, m.occupant_id, m.decryption_retry,
+            m.decryption_retry_archived
+         FROM messages m JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.decryption_retry IS NOT NULL ORDER BY m.timestamp_ms, m.id LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit as i64], |r| {
+        Ok(PendingDecryption {
+            id: MessageId(r.get(0)?),
+            conversation: r.get(1)?,
+            kind: ConversationKind::parse(&r.get::<_, String>(2)?),
+            author: Author { outgoing: r.get(3)?, jid: r.get(4)?, nick: r.get(5)?, occupant_id: r.get(6)? },
+            stanza: r.get(7)?,
+            archived: r.get(8)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Counts a failed retry; after `max` of them the message stays unreadable and isn't kept for
+/// another. Returns whether it gave up.
+pub(crate) fn note_decryption_attempt(c: &Connection, id: MessageId, max: i64) -> rusqlite::Result<bool> {
+    c.execute(
+        "UPDATE messages SET decryption_attempts = decryption_attempts + 1,
+            decryption_retry = CASE WHEN decryption_attempts + 1 >= ?2 THEN NULL ELSE decryption_retry END
+         WHERE id = ?1",
+        params![id.0, max],
+    )?;
+    c.query_row("SELECT decryption_retry IS NULL FROM messages WHERE id = ?1", [id.0], |r| r.get(0))
+}
+
+/// The message can never be decrypted here: it isn't tried again.
+pub(crate) fn give_up_decryption(c: &Connection, id: MessageId) -> rusqlite::Result<()> {
+    c.execute("UPDATE messages SET decryption_retry = NULL WHERE id = ?1", [id.0])?;
+    Ok(())
+}
+
+/// A retry found a correction, retraction or reaction behind the placeholder: that applied to
+/// its target, and the placeholder goes.
+pub(crate) fn remove_placeholder(c: &Connection, id: MessageId) -> rusqlite::Result<()> {
+    c.execute("DELETE FROM messages WHERE id = ?1 AND decryption_failed = 1", [id.0])?;
+    Ok(())
+}
+
+/// Removes the placeholder stored for an earlier copy of `m`, which turned out to change
+/// another message. Returns it.
+pub(crate) fn remove_placeholder_of(
+    c: &Connection,
+    conversation: &str,
+    m: &NewMessage,
+) -> rusqlite::Result<Option<MessageId>> {
+    let Some(conv) = conversation_id(c, conversation)? else { return Ok(None) };
+    let Some(id) = find_copy(c, conv, m)? else { return Ok(None) };
+    let removed = c.execute("DELETE FROM messages WHERE id = ?1 AND decryption_failed = 1", [id])?;
+    Ok((removed > 0).then_some(MessageId(id)))
+}
+
+/// A retry decrypted the message: its text, file, reply and sender replace the placeholder.
+pub(crate) fn complete_decryption(c: &Connection, id: MessageId, m: &NewMessage) -> rusqlite::Result<()> {
+    take_decrypted(c, id.0, m).map(|_| ())
+}
+
+/// The stored message this one is a copy of: by the archive's stanza-id first, then by the
+/// sender's own ids. Two copies with different stanza-ids are different messages.
+fn find_copy(c: &Connection, conv: i64, m: &NewMessage) -> rusqlite::Result<Option<i64>> {
+    if let Some(stanza_id) = &m.stanza_id
+        && let Some(id) = find_by_stanza_id(c, conv, stanza_id)?
+    {
+        return Ok(Some(id));
+    }
+    for wire_id in [m.origin_id.as_deref(), m.message_id.as_deref()].into_iter().flatten() {
+        if m.outgoing {
+            if let Some(OwnRow(id, ..)) = find_own(c, conv, wire_id)? {
+                return Ok(Some(id));
+            }
+        } else if let Some((id, known_stanza_id)) = find_theirs(c, conv, wire_id, m)? {
+            match (&known_stanza_id, &m.stanza_id) {
+                (Some(a), Some(b)) if a != b => continue,
+                _ => return Ok(Some(id)),
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a message is stored already and was read: a copy of it needn't be decrypted again.
+pub(crate) fn stored_readable(c: &Connection, conversation: &str, m: &NewMessage) -> rusqlite::Result<bool> {
+    let Some(conv) = conversation_id(c, conversation)? else { return Ok(false) };
+    match find_copy(c, conv, m)? {
+        Some(id) => c.query_row("SELECT decryption_failed = 0 FROM messages WHERE id = ?1", [id], |r| r.get(0)),
+        None => Ok(false),
+    }
+}
+
 /// Stores a message unless we have it: by the archive's stanza-id first, then by the sender's
 /// own ids (a carbon, the room's echo of what we sent, the archive's copy of a live message).
+/// A copy that decrypted replaces a stored one that didn't.
 pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusqlite::Result<Stored> {
     if let Some(stanza_id) = &m.stanza_id
         && let Some(id) = find_by_stanza_id(c, conv, stanza_id)?
     {
+        if reads_better(c, id, m)? {
+            return take_decrypted(c, id, m);
+        }
         return Ok(Stored::Duplicate(MessageId(id)));
     }
     let sender_ids = [m.origin_id.as_deref(), m.message_id.as_deref()];
     for wire_id in sender_ids.into_iter().flatten() {
         if m.outgoing {
             if let Some(OwnRow(id, known_stanza_id, state)) = find_own(c, conv, wire_id)? {
+                if reads_better(c, id, m)? {
+                    return take_decrypted(c, id, m);
+                }
                 let state = state.map(SendState::from_db);
                 let learns_stanza_id = known_stanza_id.is_none() && m.stanza_id.is_some();
                 let now_acked = m.stanza_id.is_some() && matches!(state, Some(SendState::Pending | SendState::Sent));
@@ -253,6 +463,7 @@ pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusql
             // Different stanza-ids mean two messages that reused an id; keep both.
             match (&known_stanza_id, &m.stanza_id) {
                 (Some(a), Some(b)) if a != b => continue,
+                _ if reads_better(c, id, m)? => return take_decrypted(c, id, m),
                 (None, Some(_)) => {
                     c.execute("UPDATE messages SET stanza_id = ?2 WHERE id = ?1", params![id, m.stanza_id])?;
                     return Ok(Stored::Duplicate(MessageId(id)));
@@ -264,6 +475,8 @@ pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusql
     if m.merge_only {
         return Ok(Stored::Skipped);
     }
+    let failed = m.encryption.is_some_and(|e| e.failed);
+    let hidden = failed && device_since_ms(c)?.is_some_and(|since| m.timestamp_ms < since);
     let attachment = m.attachment.as_ref();
     let (reply_id, reply_to) = match &m.reply {
         Some((id, to)) => (Some(id.as_str()), to.as_deref()),
@@ -274,9 +487,9 @@ pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusql
         "INSERT INTO messages (conversation_id, outgoing, sender_jid, sender_nick, occupant_id, message_id, origin_id,
             stanza_id, body, attachment_url, attachment_name, attachment_mime, attachment_size, attachment_desc,
             timestamp_ms, reply_id, reply_to, send_state, encrypted, markable, retracted, moderated, retract_reason,
-            sender_device, sender_trust, decryption_failed)
+            sender_device, sender_trust, decryption_failed, decryption_retry, decryption_retry_archived, hidden)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-            ?24, ?25, ?26)",
+            ?24, ?25, ?26, ?27, ?28, ?29)",
         params![
             conv,
             m.outgoing,
@@ -303,10 +516,16 @@ pub(crate) fn insert_message(c: &Connection, conv: i64, m: &NewMessage) -> rusql
             retracted.and_then(|r| r.reason.as_deref()),
             m.encryption.and_then(|e| e.sender_device),
             m.encryption.and_then(|e| e.sender_trust).map(DeviceTrust::to_db),
-            m.encryption.is_some_and(|e| e.failed),
+            failed,
+            m.retry.as_deref().filter(|_| failed && !hidden),
+            m.retry_archived,
+            hidden,
         ],
     )?;
     let id = c.last_insert_rowid();
+    if hidden {
+        return Ok(Stored::Hidden(MessageId(id)));
+    }
     c.execute(
         "UPDATE conversations SET last_activity_ms = MAX(last_activity_ms, ?2) WHERE id = ?1",
         params![conv, m.timestamp_ms],
@@ -689,9 +908,10 @@ pub(crate) fn conversation_jid_of(c: &Connection, id: MessageId) -> rusqlite::Re
 }
 
 pub(crate) fn set_send_state(c: &Connection, id: MessageId, state: SendState) -> rusqlite::Result<bool> {
-    // An acked message never goes back to sent or pending.
+    // An acked message never goes back to sent or pending, and a refused one stays failed when
+    // the server's acknowledgement of the stanza comes after its refusal.
     Ok(c.execute(
-        "UPDATE messages SET send_state = ?2 WHERE id = ?1 AND (send_state IS NULL OR send_state != 2 OR ?2 = 3)",
+        "UPDATE messages SET send_state = ?2 WHERE id = ?1 AND (send_state IS NULL OR send_state NOT IN (2, 3) OR ?2 = 3)",
         params![id.0, state.to_db()],
     )? > 0)
 }
@@ -712,7 +932,7 @@ const MESSAGE_COLUMNS: &str =
     m.attachment_name, m.attachment_mime, m.attachment_size, m.attachment_desc, m.timestamp_ms, m.edited, m.retracted,
     m.moderated, m.retract_reason, m.reply_id, m.reply_to, m.send_state, m.delivered, m.displayed, m.encrypted,
     m.message_id, m.origin_id, m.stanza_id, m.conversation_id, c.kind, m.sender_device, m.sender_trust,
-    m.decryption_failed";
+    m.decryption_failed, m.decryption_retry IS NOT NULL";
 
 fn parse_conversation_jid(text: &str, column: usize) -> rusqlite::Result<Jid> {
     Jid::new(text)
@@ -727,6 +947,7 @@ fn message_from_row(r: &Row<'_>) -> rusqlite::Result<(Message, i64, Conversation
     let sender_device: Option<i64> = r.get(28)?;
     let sender_trust: Option<i64> = r.get(29)?;
     let failed: bool = r.get(30)?;
+    let retrying: bool = r.get(31)?;
     let attachment = r.get::<_, Option<String>>(7)?.map(|url| -> rusqlite::Result<Attachment> {
         Ok(Attachment {
             url,
@@ -764,6 +985,7 @@ fn message_from_row(r: &Row<'_>) -> rusqlite::Result<(Message, i64, Conversation
             sender_device: sender_device.and_then(|d| u32::try_from(d).ok()),
             sender_trust: sender_trust.and_then(DeviceTrust::from_db),
             failed,
+            retrying: failed && retrying,
         }),
         message_id: r.get(23)?,
         origin_id: r.get(24)?,
@@ -839,7 +1061,8 @@ pub(crate) fn messages_page(
     let (ts, id) = anchor.unwrap_or((i64::MAX, i64::MAX));
     let sql = format!(
         "SELECT {MESSAGE_COLUMNS} FROM messages m JOIN conversations c ON c.id = m.conversation_id
-         WHERE m.conversation_id = ?1 AND (m.timestamp_ms < ?2 OR (m.timestamp_ms = ?2 AND m.id < ?3))
+         WHERE m.conversation_id = ?1 AND m.hidden = 0
+            AND (m.timestamp_ms < ?2 OR (m.timestamp_ms = ?2 AND m.id < ?3))
          ORDER BY m.timestamp_ms DESC, m.id DESC LIMIT ?4"
     );
     let mut stmt = c.prepare_cached(&sql)?;
@@ -865,7 +1088,8 @@ fn conversation_from_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<Conver
     )?;
     let last_id: Option<i64> = c
         .query_row(
-            "SELECT id FROM messages WHERE conversation_id = ?1 ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
+            "SELECT id FROM messages WHERE conversation_id = ?1 AND hidden = 0
+             ORDER BY timestamp_ms DESC, id DESC LIMIT 1",
             [conv],
             |r| r.get(0),
         )
@@ -940,6 +1164,147 @@ mod tests {
         result.expect("insert").id().expect("stored")
     }
 
+    fn undecrypted(from: &str, id: &str, stanza_id: Option<&str>, retry: Option<&str>) -> NewMessage {
+        let failed =
+            MessageEncryption { sender_device: None, sender_trust: None, failed: true, retrying: retry.is_some() };
+        NewMessage {
+            body: None,
+            encrypted: true,
+            encryption: Some(failed),
+            retry: retry.map(Into::into),
+            ..incoming(from, id, stanza_id, "", 10)
+        }
+    }
+
+    fn decrypted(from: &str, id: &str, stanza_id: Option<&str>, body: &str) -> NewMessage {
+        let read = MessageEncryption { sender_device: Some(7), sender_trust: None, failed: false, retrying: false };
+        NewMessage { encrypted: true, encryption: Some(read), ..incoming(from, id, stanza_id, body, 10) }
+    }
+
+    // A message that failed to decrypt live and then decrypted from the archive kept showing
+    // the placeholder: the second copy counted as a duplicate.
+    #[test]
+    fn a_copy_that_decrypts_replaces_one_that_did_not() {
+        let c = db();
+        let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
+        let first =
+            stored_id(insert_message(&c, conv, &undecrypted("bob@example.org", "m1", None, Some("<message/>"))));
+        assert!(
+            !stored_readable(&c, "bob@example.org", &incoming("bob@example.org", "m1", None, "", 10)).expect("reads")
+        );
+        let copy = decrypted("bob@example.org", "m1", Some("s1"), "hello");
+        assert_eq!(insert_message(&c, conv, &copy).expect("insert"), Stored::Merged(first));
+        let kept = message(&c, first).expect("read").expect("exists");
+        assert_eq!(kept.body.as_deref(), Some("hello"));
+        assert_eq!(kept.encryption.map(|e| (e.failed, e.retrying, e.sender_device)), Some((false, false, Some(7))));
+        assert_eq!(kept.stanza_id.as_deref(), Some("s1"));
+        assert!(pending_decryptions(&c, 10).expect("reads").is_empty(), "nothing left to retry");
+        assert!(
+            stored_readable(&c, "bob@example.org", &incoming("bob@example.org", "x", Some("s1"), "", 10))
+                .expect("reads")
+        );
+        let again = undecrypted("bob@example.org", "m1", Some("s1"), None);
+        assert_eq!(
+            insert_message(&c, conv, &again).expect("insert"),
+            Stored::Duplicate(first),
+            "a failed copy changes nothing"
+        );
+        assert_eq!(message(&c, first).expect("read").expect("exists").body.as_deref(), Some("hello"));
+    }
+
+    // A new device showed a wall of unreadable bubbles for the history it found in the archive.
+    #[test]
+    fn what_failed_before_this_device_existed_is_kept_but_not_shown() {
+        let c = db();
+        let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
+        let mut early = undecrypted("bob@example.org", "m1", Some("s1"), Some("<message/>"));
+        early.timestamp_ms = 5;
+        let early = stored_id(insert_message(&c, conv, &early));
+        let mut readable = decrypted("bob@example.org", "m2", Some("s2"), "hello");
+        readable.timestamp_ms = 6;
+        let readable = stored_id(insert_message(&c, conv, &readable));
+        assert_eq!(note_device_since(&c, 8).expect("notes"), 1, "only the failed one");
+
+        let mut late_old = undecrypted("bob@example.org", "m3", Some("s3"), None);
+        late_old.timestamp_ms = 7;
+        assert!(matches!(insert_message(&c, conv, &late_old).expect("insert"), Stored::Hidden(_)));
+        let mut after = undecrypted("bob@example.org", "m4", Some("s4"), Some("<message/>"));
+        after.timestamp_ms = 9;
+        let after = stored_id(insert_message(&c, conv, &after));
+
+        let page = messages_page(&c, "bob@example.org", None, 50).expect("page");
+        assert_eq!(page.messages.iter().map(|m| m.id).collect::<Vec<_>>(), vec![readable, after]);
+        assert_eq!(pending_decryptions(&c, 10).expect("reads").iter().map(|p| p.id).collect::<Vec<_>>(), vec![after]);
+        assert!(message(&c, early).expect("read").is_some(), "kept");
+        let copy = decrypted("bob@example.org", "m1", Some("s1"), "it was readable after all");
+        assert_eq!(insert_message(&c, conv, &copy).expect("insert"), Stored::Merged(early));
+        let page = messages_page(&c, "bob@example.org", None, 50).expect("page");
+        assert_eq!(page.messages.first().map(|m| m.id), Some(early), "shown once it reads");
+    }
+
+    // Launching scanned every message for failed decryptions each time, to hide what it had
+    // hidden already.
+    #[test]
+    fn noting_the_same_device_age_again_touches_nothing() {
+        let c = db();
+        let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
+        let mut early = undecrypted("bob@example.org", "m1", Some("s1"), Some("<message/>"));
+        early.timestamp_ms = 5;
+        stored_id(insert_message(&c, conv, &early));
+        assert_eq!(note_device_since(&c, 8).expect("notes"), 1);
+        // Unhidden behind its back: only a changed age looks again.
+        c.execute("UPDATE messages SET hidden = 0", []).expect("updates");
+        assert_eq!(note_device_since(&c, 8).expect("notes"), 0, "the same age changes nothing");
+        assert_eq!(note_device_since(&c, 9).expect("notes"), 1, "a new identity hides again");
+    }
+
+    // A live room message's stanza was retried as if the room's archive vouched for it, so the
+    // account named in it by whoever sent it was believed.
+    #[test]
+    fn a_kept_stanza_remembers_whether_the_archive_gave_it() {
+        let c = db();
+        let conv = ensure_conversation(&c, "room@rooms.example.org", ConversationKind::Group).expect("conv");
+        let live = undecrypted("room@rooms.example.org", "m1", Some("s1"), Some("<message/>"));
+        let archived = NewMessage {
+            retry_archived: true,
+            ..undecrypted("room@rooms.example.org", "m2", Some("s2"), Some("<message/>"))
+        };
+        let live = stored_id(insert_message(&c, conv, &live));
+        let archived = stored_id(insert_message(&c, conv, &archived));
+        let pending = pending_decryptions(&c, 10).expect("reads");
+        let flags: Vec<_> = pending.iter().map(|p| (p.id, p.archived)).collect();
+        assert_eq!(flags, vec![(live, false), (archived, true)]);
+    }
+
+    #[test]
+    fn only_a_placeholder_is_removed_for_what_it_turned_out_to_be() {
+        let c = db();
+        let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
+        let placeholder =
+            stored_id(insert_message(&c, conv, &undecrypted("bob@example.org", "m1", None, Some("<message/>"))));
+        let readable = stored_id(insert_message(&c, conv, &decrypted("bob@example.org", "m2", None, "hi")));
+        remove_placeholder(&c, placeholder).expect("removes");
+        remove_placeholder(&c, readable).expect("refuses quietly");
+        assert!(message(&c, placeholder).expect("reads").is_none());
+        assert!(message(&c, readable).expect("reads").is_some());
+    }
+
+    #[test]
+    fn a_failed_decryption_is_retried_a_few_times_then_reads_as_unreadable() {
+        let c = db();
+        let conv = ensure_conversation(&c, "bob@example.org", ConversationKind::Chat).expect("conv");
+        let id = stored_id(insert_message(&c, conv, &undecrypted("bob@example.org", "m1", None, Some("<message/>"))));
+        let never = stored_id(insert_message(&c, conv, &undecrypted("bob@example.org", "m2", None, None)));
+        let pending = pending_decryptions(&c, 10).expect("reads");
+        assert_eq!(pending.iter().map(|p| (p.id, p.stanza.as_str())).collect::<Vec<_>>(), vec![(id, "<message/>")]);
+        assert!(message(&c, id).expect("read").expect("exists").encryption.is_some_and(|e| e.retrying));
+        assert!(message(&c, never).expect("read").expect("exists").encryption.is_some_and(|e| e.failed && !e.retrying));
+        assert!(!note_decryption_attempt(&c, id, 2).expect("counts"));
+        assert!(note_decryption_attempt(&c, id, 2).expect("counts"), "gave up after the second");
+        assert!(pending_decryptions(&c, 10).expect("reads").is_empty());
+        assert!(message(&c, id).expect("read").expect("exists").encryption.is_some_and(|e| e.failed && !e.retrying));
+    }
+
     #[test]
     fn a_merge_only_copy_is_never_stored_new() {
         let c = db();
@@ -976,6 +1341,7 @@ mod tests {
             sender_device: Some(42),
             sender_trust: Some(DeviceTrust::Undecided),
             failed: false,
+            retrying: false,
         });
         let id = stored_id(insert_message(&c, conv, &m));
         let stored = message(&c, id).expect("read").expect("exists");
@@ -1268,5 +1634,15 @@ mod tests {
         set_send_state(&c, id, SendState::Acked).expect("ok");
         set_send_state(&c, id, SendState::Sent).expect("ok");
         assert_eq!(message(&c, id).expect("read").expect("exists").send_state, Some(SendState::Acked));
+    }
+
+    #[test]
+    fn a_refusal_outlasts_a_late_acknowledgement() {
+        let c = db();
+        let conv = ensure_conversation(&c, "room@rooms.example.org", ConversationKind::Group).expect("conv");
+        let id = stored_id(insert_message(&c, conv, &outgoing("o1", "hi", 10)));
+        set_send_state(&c, id, SendState::Failed).expect("ok");
+        set_send_state(&c, id, SendState::Acked).expect("ok");
+        assert_eq!(message(&c, id).expect("read").expect("exists").send_state, Some(SendState::Failed));
     }
 }

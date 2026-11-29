@@ -98,6 +98,9 @@ mod tests {
             draft: Some("See you".into()),
             last_send_state: None,
             renames_only_for_me: false,
+            inviter_id: None,
+            has_threads: false,
+            join_failed: false,
         };
         let account = AccountLabel {
             id: account_id.clone(),
@@ -106,6 +109,7 @@ mod tests {
             color: 3,
             symbol: String::new(),
             address: Some("@luke:x".into()),
+            avatar_url: None,
         };
         let snapshot = ListSnapshot {
             accounts: vec![SnapshotAccount {

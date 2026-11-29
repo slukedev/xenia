@@ -72,12 +72,18 @@ pub(crate) enum Origin {
 pub(crate) struct Effects {
     pub added: BTreeMap<String, Vec<MessageId>>,
     pub updated: BTreeMap<String, Vec<MessageId>>,
+    pub removed: BTreeMap<String, Vec<MessageId>>,
     pub conversations: bool,
 }
 
 impl Effects {
     fn add(&mut self, conversation: &str, id: MessageId) {
         self.added.entry(conversation.to_owned()).or_default().push(id);
+        self.conversations = true;
+    }
+
+    fn remove(&mut self, conversation: &str, id: MessageId) {
+        self.removed.entry(conversation.to_owned()).or_default().push(id);
         self.conversations = true;
     }
 
@@ -102,6 +108,10 @@ pub(crate) async fn emit_effects(inner: &Inner, effects: Effects) {
         if let Ok(messages) = inner.store.call(move |c| store::messages_by_id(c, &ids)).await {
             inner.emit(XmppEvent::MessagesUpdated { conversation: jid, messages });
         }
+    }
+    for (conversation, ids) in effects.removed {
+        let Ok(jid) = Jid::new(&conversation) else { continue };
+        inner.emit(XmppEvent::MessagesRemoved { conversation: jid, ids });
     }
     if effects.conversations {
         inner.emit(XmppEvent::ConversationsChanged);
@@ -344,7 +354,8 @@ enum BodyOutcome {
 }
 
 /// Decrypts the message when it's encrypted, then reads its body with reply fallbacks taken out.
-async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context) -> BodyOutcome {
+/// `known` and `repair` as for [`omemo::decrypt`].
+async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context, known: bool, repair: bool) -> BodyOutcome {
     let mut body = Body::default();
     if omemo::is_encrypted(message) {
         body.encrypted = true;
@@ -356,15 +367,16 @@ async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context) -> B
                 if group && !cx.author.outgoing && !omemo::listed_by_its_account(inner, sender, message).await =>
             {
                 tracing::info!("refusing a room message from a device its account doesn't list");
-                (Decoded::Failed, false)
+                (Decoded::Failed { retry: true }, false)
             }
-            Some(sender) => omemo::decrypt(inner, sender, message, &addressing).await,
-            None => (Decoded::Failed, false),
+            Some(sender) => omemo::decrypt(inner, sender, message, &addressing, known, repair).await,
+            // The room hasn't said whose message it is yet.
+            None => (Decoded::Failed { retry: true }, false),
         };
         if enveloped {
             body.protected = Some(Vec::new());
         }
-        let failed = MessageEncryption { sender_device: None, sender_trust: None, failed: true };
+        let failed = |retrying| MessageEncryption { sender_device: None, sender_trust: None, failed: true, retrying };
         match decoded {
             Decoded::Text { text, encryption, content } => {
                 message.bodies = text.map(|text| BTreeMap::from([(Lang::new(), text)])).unwrap_or_default();
@@ -387,9 +399,13 @@ async fn read_body(inner: &Arc<Inner>, message: &mut Message, cx: &Context) -> B
                 body.encrypted = false;
                 message.bodies.clear();
             }
-            Decoded::NotForThisDevice | Decoded::Failed => {
+            Decoded::NotForThisDevice => {
                 message.bodies.clear();
-                body.encryption = Some(failed);
+                body.encryption = Some(failed(false));
+            }
+            Decoded::Failed { retry } => {
+                message.bodies.clear();
+                body.encryption = Some(failed(retry));
             }
         }
     }
@@ -420,7 +436,9 @@ fn wire_chat_state(state: &WireChatState) -> ChatState {
     }
 }
 
-async fn mark_failed(inner: &Inner, id: &str) {
+/// A message of mine the server or a room sent back. One refused for coming too fast is sent
+/// again after a pause, a few times, before it shows as failed.
+async fn refused(inner: &Arc<Inner>, id: &str, error: Option<XmppError>) {
     let id = id.to_owned();
     let result = inner
         .store
@@ -430,11 +448,46 @@ async fn mark_failed(inner: &Inner, id: &str) {
             Ok(Some((message, conversation)))
         })
         .await;
-    if let Ok(Some((message, conversation))) = result {
-        let mut effects = Effects::default();
-        effects.update(&conversation, message);
-        emit_effects(inner, effects).await;
+    let Ok(Some((message, conversation))) = result else { return };
+    if error == Some(XmppError::RateLimited) && retry_rate_limited(inner, message) {
+        return;
     }
+    let mut effects = Effects::default();
+    effects.update(&conversation, message);
+    emit_effects(inner, effects).await;
+}
+
+/// Automatic sends of one message after a room says to slow down.
+const MAX_RATE_LIMIT_RETRIES: u32 = 5;
+/// A refusal this long after the last one starts the count again.
+const RATE_LIMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Sends `row` again with the same ids after a growing pause (the refused copy never reached
+/// anyone, so nothing is shown twice). False when it has been tried enough.
+fn retry_rate_limited(inner: &Arc<Inner>, row: MessageId) -> bool {
+    let now = std::time::Instant::now();
+    let attempt = {
+        let mut rt = inner.rt();
+        rt.rate_limited.retain(|_, (_, at)| now.duration_since(*at) < RATE_LIMIT_WINDOW);
+        let entry = rt.rate_limited.entry(row.0).or_insert((0, now));
+        *entry = (entry.0 + 1, now);
+        entry.0
+    };
+    if attempt > MAX_RATE_LIMIT_RETRIES {
+        inner.rt().rate_limited.remove(&row.0);
+        return false;
+    }
+    // Spread out, so messages refused together don't all come back at once.
+    let spread = u64::try_from(row.0.rem_euclid(8)).unwrap_or(0) * 150;
+    let delay = std::time::Duration::from_millis(500 * (1 << (attempt - 1)) + spread);
+    let account = XmppAccount { inner: inner.clone() };
+    inner.spawner().spawn(async move {
+        tokio::time::sleep(delay).await;
+        if let Err(error) = account.retry_message(row).await {
+            tracing::info!(%error, "couldn't send a message again after slowing down");
+        }
+    });
+    true
 }
 
 /// Remembers who is behind occupant ids in rooms with real addresses, for archived messages.
@@ -457,7 +510,9 @@ pub(crate) async fn process(
         if origin == Origin::Live
             && let Some(id) = &message.id
         {
-            mark_failed(inner, &id.0).await;
+            let error = payload::<xmpp_parsers::stanza_error::StanzaError>(&message.payloads, "error", ns::DEFAULT_NS)
+                .map(|e| XmppError::from_stanza_error(&e));
+            refused(inner, &id.0, error).await;
         }
         return;
     }
@@ -473,7 +528,40 @@ pub(crate) async fn process(
     let delay = delay_ms
         .or_else(|| payload::<Delay>(&message.payloads, "delay", ns::DELAY).map(|d| d.stamp.0.timestamp_millis()));
     let timestamp_ms = sane_timestamp(delay, now);
-    let read = match read_body(inner, &mut message, &cx).await {
+    let stanza_id = match &origin {
+        Origin::Archive { id, .. } => clean_id(id),
+        _ => {
+            let by: BareJid = match cx.kind {
+                ConversationKind::Chat | ConversationKind::Private => inner.me().clone(),
+                ConversationKind::Group => cx.conversation.to_bare(),
+            };
+            message
+                .payloads
+                .iter()
+                .filter(|p| p.is("stanza-id", ns::SID))
+                .filter_map(|p| StanzaId::try_from(p.clone()).ok())
+                .find(|s| s.by.to_bare() == by && s.by.resource().is_none())
+                .and_then(|s| clean_id(&s.id))
+        }
+    };
+    let ids = NewMessage {
+        outgoing: cx.author.outgoing,
+        sender_jid: cx.author.jid.clone().filter(|_| cx.kind != ConversationKind::Group || cx.author.outgoing),
+        sender_nick: cx.author.nick.clone(),
+        message_id: message.id.as_ref().and_then(|id| clean_id(&id.0)),
+        origin_id: payload::<OriginId>(&message.payloads, "origin-id", ns::SID).and_then(|o| clean_id(&o.id)),
+        stanza_id,
+        ..NewMessage::default()
+    };
+    let encrypted = omemo::is_encrypted(&message);
+    // The archive brings again what came live since the last catch-up: decrypting it twice
+    // would fail (its keys are used), and look like a broken session.
+    let known = encrypted && {
+        let (key, probe) = (cx.conversation.to_string(), ids.clone());
+        inner.store.call(move |c| store::stored_readable(c, &key, &probe)).await.unwrap_or(false)
+    };
+    let stanza = encrypted.then(|| to_xml(&Element::from(message.clone())));
+    let read = match read_body(inner, &mut message, &cx, known, true).await {
         BodyOutcome::Body(read) => read,
         BodyOutcome::Nothing => return,
         BodyOutcome::Refused => {
@@ -482,81 +570,28 @@ pub(crate) async fn process(
         }
     };
     let failed = read.failed();
+    if failed
+        && origin == Origin::Live
+        && cx.kind == ConversationKind::Chat
+        && !cx.author.outgoing
+        && read.encryption.is_some_and(|e| !e.retrying)
+        && shares_presence(inner, &cx.conversation).await
+    {
+        // Strangers learn nothing of this device: an introduction would tell them it's online.
+        omemo::introduce(inner, &cx.conversation.to_bare());
+    }
     let body = read.text.clone();
     let elements = read.elements(&message.payloads);
     let conversation = cx.conversation.to_string();
     let kind = cx.kind;
 
-    if let Some(replace) = payload::<Replace>(elements, "replace", ns::MESSAGE_CORRECT) {
-        // A correction we can't read (again) changes nothing.
-        if read.merge_only || failed {
-            return;
-        }
-        let (Some(body), Some(original)) = (body, clean_id(&replace.id.0)) else { return };
-        let author = cx.author.clone();
-        let key = conversation.clone();
-        let encrypted = read.encrypted;
-        let changed = inner
-            .store
-            .call(move |c| {
-                let Some(conv) = store::conversation_id(c, &key)? else { return Ok(None) };
-                store::apply_correction(c, conv, kind, &original, &author, &body, encrypted)
-            })
-            .await;
-        if let Ok(Some(id)) = changed {
-            effects.update(&conversation, id);
-            effects.conversations = true;
-        }
-        return;
-    }
-
-    if let Some(retract) = payload::<Retract>(elements, "retract", NS_RETRACT) {
-        let Some(target) = clean_id(&retract.id) else { return };
-        let from_room = message.from.as_ref().is_some_and(|f| f.resource().is_none());
-        let moderated = retract.moderated.is_some();
-        if moderated && !(kind == ConversationKind::Group && from_room) {
-            return;
-        }
-        let reason = retract.reason.as_deref().and_then(|r| clean_line(r, MAX_SUBJECT_CHARS));
-        let author = cx.author.clone();
-        let key = conversation.clone();
-        let changed = inner
-            .store
-            .call(move |c| {
-                let Some(conv) = store::conversation_id(c, &key)? else { return Ok(None) };
-                if moderated {
-                    store::apply_moderation(c, conv, &target, reason.as_deref())
-                } else {
-                    store::apply_retraction(c, conv, kind, &target, &author)
-                }
-            })
-            .await;
-        if let Ok(Some(id)) = changed {
-            effects.update(&conversation, id);
-            effects.conversations = true;
-        }
-        return;
-    }
-
-    if let Some(reactions) = payload::<Reactions>(elements, "reactions", ns::REACTIONS) {
-        let Some(target) = clean_id(&reactions.id) else { return };
-        let mut emojis: Vec<String> = reactions.reactions.iter().filter_map(|r| clean_reaction(&r.emoji)).collect();
-        emojis.sort();
-        emojis.dedup();
-        emojis.truncate(MAX_REACTIONS_PER_SENDER);
-        let own = cx.author.outgoing;
-        let sender = reaction_key(inner, &cx);
-        let Some(sender) = sender else { return };
-        let key = conversation.clone();
-        let changed = inner
-            .store
-            .call(move |c| {
-                let Some(conv) = store::conversation_id(c, &key)? else { return Ok(None) };
-                store::set_reactions(c, conv, kind, &target, &sender, own, &emojis)
-            })
-            .await;
-        if let Ok(Some(id)) = changed {
-            effects.update(&conversation, id);
+    if apply_change(inner, &message, &read, &cx, effects).await {
+        if !failed && !read.merge_only {
+            // A copy that didn't decrypt before (live, or a page ago) stood in for it.
+            let (key, probe) = (conversation.clone(), ids.clone());
+            if let Ok(Some(id)) = inner.store.call(move |c| store::remove_placeholder_of(c, &key, &probe)).await {
+                effects.remove(&conversation, id);
+            }
         }
         return;
     }
@@ -646,32 +681,11 @@ pub(crate) async fn process(
     if body.is_none() && attachment.is_none() && tombstone.is_none() && !failed && !read.merge_only {
         return;
     }
-    let stanza_id = match &origin {
-        Origin::Archive { id, .. } => clean_id(id),
-        _ => {
-            let by: BareJid = match kind {
-                ConversationKind::Chat | ConversationKind::Private => inner.me().clone(),
-                ConversationKind::Group => cx.conversation.to_bare(),
-            };
-            message
-                .payloads
-                .iter()
-                .filter(|p| p.is("stanza-id", ns::SID))
-                .filter_map(|p| StanzaId::try_from(p.clone()).ok())
-                .find(|s| s.by.to_bare() == by && s.by.resource().is_none())
-                .and_then(|s| clean_id(&s.id))
-        }
-    };
     let reply = payload::<Reply>(elements, "reply", NS_REPLY)
         .and_then(|r| Some((clean_id(&r.id)?, r.to.map(|t| t.to_string()))));
+    let retry = stanza.filter(|_| read.encryption.is_some_and(|e| e.failed && e.retrying));
     let new = NewMessage {
-        outgoing: cx.author.outgoing,
-        sender_jid: cx.author.jid.clone().filter(|_| kind != ConversationKind::Group || cx.author.outgoing),
-        sender_nick: cx.author.nick.clone(),
         occupant_id: cx.author.occupant_id.clone(),
-        message_id: message.id.as_ref().and_then(|id| clean_id(&id.0)),
-        origin_id: payload::<OriginId>(&message.payloads, "origin-id", ns::SID).and_then(|o| clean_id(&o.id)),
-        stanza_id,
         body,
         attachment,
         timestamp_ms,
@@ -682,6 +696,9 @@ pub(crate) async fn process(
         merge_only: read.merge_only,
         markable: has_payload(&message.payloads, "markable", ns::DISPLAYED_MARKERS),
         retracted: tombstone.map(|t| crate::models::Retraction { by_moderator: t.moderated.is_some(), reason: None }),
+        retry,
+        retry_archived: matches!(origin, Origin::Archive { .. }),
+        ..ids
     };
     let key = conversation.clone();
     let name = (kind == ConversationKind::Private).then(|| cx.conversation.resource().map(|r| r.to_string())).flatten();
@@ -709,9 +726,91 @@ pub(crate) async fn process(
             }
         }
         Ok(Stored::Merged(id)) => effects.update(&conversation, id),
-        Ok(Stored::Duplicate(_) | Stored::Skipped) => {}
+        Ok(Stored::Duplicate(_) | Stored::Skipped | Stored::Hidden(_)) => {}
         Err(error) => tracing::warn!(%error, "couldn't store a message"),
     }
+}
+
+/// Applies what a message changes about another (a correction, retraction or reaction) to
+/// that message. `false` when it changes none.
+async fn apply_change(inner: &Arc<Inner>, message: &Message, read: &Body, cx: &Context, effects: &mut Effects) -> bool {
+    let elements = read.elements(&message.payloads);
+    let conversation = cx.conversation.to_string();
+    let kind = cx.kind;
+    if let Some(replace) = payload::<Replace>(elements, "replace", ns::MESSAGE_CORRECT) {
+        // A correction we can't read (again) changes nothing.
+        if read.merge_only || read.failed() {
+            return true;
+        }
+        let (Some(body), Some(original)) = (read.text.clone(), clean_id(&replace.id.0)) else { return true };
+        let author = cx.author.clone();
+        let key = conversation.clone();
+        let encrypted = read.encrypted;
+        let changed = inner
+            .store
+            .call(move |c| {
+                let Some(conv) = store::conversation_id(c, &key)? else { return Ok(None) };
+                store::apply_correction(c, conv, kind, &original, &author, &body, encrypted)
+            })
+            .await;
+        if let Ok(Some(id)) = changed {
+            effects.update(&conversation, id);
+            effects.conversations = true;
+        }
+        return true;
+    }
+
+    if let Some(retract) = payload::<Retract>(elements, "retract", NS_RETRACT) {
+        let Some(target) = clean_id(&retract.id) else { return true };
+        let from_room = message.from.as_ref().is_some_and(|f| f.resource().is_none());
+        let moderated = retract.moderated.is_some();
+        if moderated && !(kind == ConversationKind::Group && from_room) {
+            return true;
+        }
+        let reason = retract.reason.as_deref().and_then(|r| clean_line(r, MAX_SUBJECT_CHARS));
+        let author = cx.author.clone();
+        let key = conversation.clone();
+        let changed = inner
+            .store
+            .call(move |c| {
+                let Some(conv) = store::conversation_id(c, &key)? else { return Ok(None) };
+                if moderated {
+                    store::apply_moderation(c, conv, &target, reason.as_deref())
+                } else {
+                    store::apply_retraction(c, conv, kind, &target, &author)
+                }
+            })
+            .await;
+        if let Ok(Some(id)) = changed {
+            effects.update(&conversation, id);
+            effects.conversations = true;
+        }
+        return true;
+    }
+
+    if let Some(reactions) = payload::<Reactions>(elements, "reactions", ns::REACTIONS) {
+        let Some(target) = clean_id(&reactions.id) else { return true };
+        let mut emojis: Vec<String> = reactions.reactions.iter().filter_map(|r| clean_reaction(&r.emoji)).collect();
+        emojis.sort();
+        emojis.dedup();
+        emojis.truncate(MAX_REACTIONS_PER_SENDER);
+        let own = cx.author.outgoing;
+        let sender = reaction_key(inner, cx);
+        let Some(sender) = sender else { return true };
+        let key = conversation.clone();
+        let changed = inner
+            .store
+            .call(move |c| {
+                let Some(conv) = store::conversation_id(c, &key)? else { return Ok(None) };
+                store::set_reactions(c, conv, kind, &target, &sender, own, &emojis)
+            })
+            .await;
+        if let Ok(Some(id)) = changed {
+            effects.update(&conversation, id);
+        }
+        return true;
+    }
+    false
 }
 
 /// Who a reaction is from, as stored: the address in one-to-one chats, the occupant id (or
@@ -724,13 +823,18 @@ fn reaction_key(inner: &Inner, cx: &Context) -> Option<String> {
     }
 }
 
+/// Whether `jid` may see our presence: only they learn when this device is online.
+async fn shares_presence(inner: &Inner, jid: &Jid) -> bool {
+    let key = jid.to_bare().to_string();
+    let subscription = inner.store.call(move |c| store::roster_subscription(c, &key)).await.ok().flatten();
+    subscription.is_some_and(crate::models::Subscription::shares_ours)
+}
+
 /// Delivery receipts only go to people who may see our presence anyway: a receipt says we're
 /// online (XEP-0184 §8).
 async fn send_receipt(inner: &Inner, cx: &Context, message: &Message) {
     let Some(id) = message.id.as_ref().and_then(|id| clean_id(&id.0)) else { return };
-    let key = cx.conversation.to_string();
-    let subscription = inner.store.call(move |c| store::roster_subscription(c, &key)).await.ok().flatten();
-    if !subscription.is_some_and(crate::models::Subscription::shares_ours) {
+    if !shares_presence(inner, &cx.conversation).await {
         return;
     }
     let to = message.from.clone().unwrap_or_else(|| cx.peer.clone());
@@ -757,7 +861,7 @@ fn dispatch(inner: Arc<Inner>, outbox_id: i64, row: Option<MessageId>, message: 
     if !inner.rt().in_flight.insert(outbox_id) {
         return;
     }
-    tokio::spawn(async move {
+    inner.spawner().spawn(async move {
         let mut attempts = 0;
         let final_state = loop {
             let token = match inner.link.send(message.clone()).await {
@@ -949,7 +1053,7 @@ async fn compose(inner: &Arc<Inner>, draft: &Draft) -> Result<(Message, bool)> {
 }
 
 fn own_encryption(encrypted: bool) -> Option<MessageEncryption> {
-    encrypted.then_some(MessageEncryption { sender_device: None, sender_trust: None, failed: false })
+    encrypted.then_some(MessageEncryption { sender_device: None, sender_trust: None, failed: false, retrying: false })
 }
 
 impl XmppAccount {
@@ -1110,6 +1214,8 @@ impl XmppAccount {
             markable: true,
             retracted: None,
             merge_only: false,
+            retry: None,
+            retry_archived: false,
         };
         let key = to.to_string();
         let name = (kind == ConversationKind::Private).then(|| to.resource().map(|r| r.to_string())).flatten();
@@ -1480,5 +1586,192 @@ impl XmppAccount {
         if self.inner.link.state().is_connected() {
             self.inner.link.send_now(message);
         }
+    }
+}
+
+/// How often a message that failed to decrypt is tried again before it counts as unreadable.
+const MAX_DECRYPTION_ATTEMPTS: i64 = 3;
+/// The most messages one retry tries.
+const DECRYPTION_RETRY_BATCH: usize = 200;
+/// How long a retry waits for more reasons to run: a catch-up brings many new sessions at once.
+const DECRYPTION_RETRY_GATHER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Tries the messages that failed to decrypt but may still, soon: once for any number of calls
+/// in the meantime.
+pub(crate) fn retry_decryptions_soon(inner: &Arc<Inner>) {
+    {
+        let mut rt = inner.rt();
+        if rt.decryption_retry_due {
+            return;
+        }
+        rt.decryption_retry_due = true;
+    }
+    let inner = inner.clone();
+    inner.spawner().spawn(async move {
+        tokio::time::sleep(DECRYPTION_RETRY_GATHER).await;
+        inner.rt().decryption_retry_due = false;
+        retry_decryptions(&inner).await;
+    });
+}
+
+/// Decrypts again the messages that failed for a reason that can pass (a session that arrived
+/// after them, a room member not known yet). Each is tried a few times, then shown as unreadable.
+pub(crate) async fn retry_decryptions(inner: &Arc<Inner>) {
+    let pending = match inner.store.call(|c| store::pending_decryptions(c, DECRYPTION_RETRY_BATCH)).await {
+        Ok(pending) => pending,
+        Err(error) => return tracing::debug!(%error, "couldn't read the messages to decrypt again"),
+    };
+    let mut effects = Effects::default();
+    for row in pending {
+        let (id, conversation) = (row.id, row.conversation.clone());
+        let outcome = retry_one(inner, row, &mut effects).await;
+        let stored = inner
+            .store
+            .call(move |c| match outcome {
+                Retried::Message(decrypted) => store::complete_decryption(c, id, &decrypted).map(|()| Some(true)),
+                Retried::Change => store::remove_placeholder(c, id).map(|()| None),
+                Retried::Later => store::note_decryption_attempt(c, id, MAX_DECRYPTION_ATTEMPTS).map(Some),
+                Retried::Never => store::give_up_decryption(c, id).map(|()| Some(true)),
+            })
+            .await;
+        match stored {
+            Ok(Some(true)) => effects.update(&conversation, id),
+            Ok(Some(false)) => {}
+            Ok(None) => effects.remove(&conversation, id),
+            Err(error) => tracing::debug!(%error, "couldn't store a retried decryption"),
+        }
+    }
+    emit_effects(inner, effects).await;
+}
+
+/// What trying a kept message again gave.
+enum Retried {
+    /// It reads now: what it says, to fill in its placeholder.
+    Message(Box<NewMessage>),
+    /// It was a correction, retraction or reaction, now applied: the placeholder goes.
+    Change,
+    /// Still not readable; worth another try.
+    Later,
+    /// It never will be readable here.
+    Never,
+}
+
+/// The account behind a kept message, as when it arrived. Only a room's archive vouches for the
+/// account a stanza names; live, anyone in the room could have written it.
+async fn retry_sender(inner: &Inner, row: &store::PendingDecryption, message: &Message) -> Option<BareJid> {
+    let room = Jid::new(&row.conversation).ok()?.to_bare();
+    match row.kind {
+        _ if row.author.outgoing => Some(inner.me().clone()),
+        ConversationKind::Chat => Some(room),
+        ConversationKind::Group => {
+            let (nick, oid) = (row.author.nick.as_deref(), row.author.occupant_id.as_deref());
+            room_sender_account(inner, &room, nick, oid, message, row.archived).await
+        }
+        ConversationKind::Private => None,
+    }
+}
+
+/// One retry. What the message changes about others applies here, into `effects`.
+async fn retry_one(inner: &Arc<Inner>, row: store::PendingDecryption, effects: &mut Effects) -> Retried {
+    let Some(mut message) = from_xml(&row.stanza).and_then(|element| Message::try_from(element).ok()) else {
+        return Retried::Never;
+    };
+    let Ok(conversation) = Jid::new(&row.conversation) else { return Retried::Never };
+    if row.kind == ConversationKind::Private {
+        return Retried::Never;
+    }
+    let sender_account = retry_sender(inner, &row, &message).await;
+    let cx = Context { peer: conversation.clone(), conversation, kind: row.kind, author: row.author, sender_account };
+    let BodyOutcome::Body(read) = read_body(inner, &mut message, &cx, false, false).await else {
+        return Retried::Never;
+    };
+    match read.encryption {
+        Some(e) if e.failed && e.retrying => return Retried::Later,
+        Some(e) if e.failed => return Retried::Never,
+        _ if read.merge_only => return Retried::Never,
+        _ => {}
+    }
+    if apply_change(inner, &message, &read, &cx, effects).await {
+        return Retried::Change;
+    }
+    let elements = read.elements(&message.payloads);
+    let reply = payload::<Reply>(elements, "reply", NS_REPLY)
+        .and_then(|r| Some((clean_id(&r.id)?, r.to.map(|t| t.to_string()))));
+    let attachment =
+        crate::files::attachment_of(&Message::new(None), read.text.as_deref(), inner.allow_loopback_http());
+    let body = match (&attachment, read.text) {
+        (Some(a), Some(b)) if b.trim() == a.url => None,
+        (_, body) => body,
+    };
+    if body.is_none() && attachment.is_none() {
+        return Retried::Never;
+    }
+    Retried::Message(Box::new(NewMessage {
+        body,
+        attachment,
+        reply,
+        encryption: read.encryption,
+        encrypted: true,
+        ..NewMessage::default()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AccountConfig, SecretStore};
+
+    struct NoSecrets;
+
+    impl SecretStore for NoSecrets {
+        fn load(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn save(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn delete(&self, _: &str) {}
+    }
+
+    const ROOM: &str = "team@rooms.example.org";
+
+    // A live room message that didn't decrypt was retried as if the room's archive vouched for
+    // the account its stanza names, so whoever wrote it could pass as someone else.
+    #[tokio::test]
+    async fn a_live_room_message_kept_to_decrypt_again_names_no_account_of_its_own() {
+        let dir = tempfile::tempdir().expect("dir");
+        let me = BareJid::new("me@example.org").expect("jid");
+        let account =
+            crate::XmppAccount::open(AccountConfig::new(dir.path(), me, Arc::new(NoSecrets))).await.expect("opens");
+        let inner = &account.inner;
+        inner
+            .store
+            .call(|c| {
+                store::ensure_conversation(c, ROOM, ConversationKind::Group)?;
+                store::set_conversation_fields(c, ROOM, None, None, Some(Some("me")), None)
+            })
+            .await
+            .expect("a room");
+        let stanza = format!(
+            "<message xmlns='jabber:client' from='{ROOM}/mallory' type='groupchat' id='m1'>\
+               <encrypted xmlns='eu.siacs.conversations.axolotl'><header sid='7'><iv>AAAAAAAAAAAAAAAA</iv></header>\
+                 <payload>AAAA</payload></encrypted>\
+               <x xmlns='http://jabber.org/protocol/muc#user'><item jid='carol@example.org/phone' affiliation='member' role='participant'/></x>\
+             </message>"
+        );
+        let message = Message::try_from(stanza.parse::<Element>().expect("xml")).expect("a message");
+        let mut effects = Effects::default();
+        process(inner, message.clone(), None, Origin::Live, &mut effects).await;
+
+        let mut pending = inner.store.call(|c| store::pending_decryptions(c, 10)).await.expect("reads");
+        assert_eq!(pending.len(), 1, "kept to try again");
+        let row = pending.remove(0);
+        assert_eq!(retry_sender(inner, &row, &message).await, None, "the stanza's own word isn't taken");
+        let from_archive = store::PendingDecryption { archived: true, ..row };
+        assert_eq!(
+            retry_sender(inner, &from_archive, &message).await.map(|j| j.to_string()).as_deref(),
+            Some("carol@example.org"),
+            "the room's archive is"
+        );
     }
 }

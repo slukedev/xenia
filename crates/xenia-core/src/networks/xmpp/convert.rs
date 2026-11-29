@@ -40,8 +40,12 @@ pub(crate) fn error(error: XmppError) -> XeniaError {
         XmppError::NotFound => XeniaError::NotFound,
         XmppError::Forbidden { message } => XeniaError::Forbidden { message },
         XmppError::PasswordRequired => XeniaError::PasswordRequired,
-        XmppError::TooLarge { .. } => XeniaError::TooLarge,
+        XmppError::TooLarge { max_bytes: Some(max_bytes) } => XeniaError::FileTooLarge { max_bytes },
+        XmppError::TooLarge { max_bytes: None } => XeniaError::TooLarge,
         XmppError::RateLimited => XeniaError::RateLimited,
+        XmppError::Unsupported { feature } if feature.starts_with("urn:xmpp:http:upload") => {
+            XeniaError::FilesUnavailable
+        }
         XmppError::Unsupported { .. } => XeniaError::Unsupported,
         XmppError::RegistrationClosed { .. } => XeniaError::RegistrationClosed,
         XmppError::UsernameTaken => XeniaError::UsernameTaken,
@@ -164,6 +168,31 @@ pub(crate) fn parse_archive_handle(handle: &str) -> Option<&str> {
     handle.strip_prefix(ARCHIVE_PREFIX).filter(|id| !id.is_empty())
 }
 
+const UPLOAD_PREFIX: &str = "xmpp-upload:";
+
+/// The handle of a file of mine still on its way: its copy in the media folder, by key.
+pub(crate) fn upload_handle(key: &str) -> String {
+    format!("{UPLOAD_PREFIX}{key}")
+}
+
+/// The key of an upload handle: a file name in the media folder, so nothing but hex.
+pub(crate) fn parse_upload_handle(handle: &str) -> Option<&str> {
+    handle.strip_prefix(UPLOAD_PREFIX).filter(|key| is_upload_key(key))
+}
+
+/// The row ID of a file of mine still on its way.
+pub(crate) fn upload_row_id(key: &str) -> String {
+    format!("u{key}")
+}
+
+pub(crate) fn parse_upload_row(row: &str) -> Option<&str> {
+    row.strip_prefix('u').filter(|key| is_upload_key(key))
+}
+
+pub(crate) fn is_upload_key(key: &str) -> bool {
+    key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The row ID (and event ID) of a message.
 pub(crate) fn row_id(id: xenia_xmpp::MessageId) -> String {
     format!("m{}", id.0)
@@ -259,8 +288,10 @@ pub(crate) fn content_of(message: &Message) -> MessageContent {
     if message.retraction.is_some() {
         return MessageContent::Deleted;
     }
-    if message.encryption.is_some_and(|e| e.failed) {
-        return MessageContent::Encrypted;
+    match message.encryption {
+        Some(e) if e.failed && e.retrying => return MessageContent::Encrypted,
+        Some(e) if e.failed => return MessageContent::Undecryptable,
+        _ => {}
     }
     if let Some(attachment) = &message.attachment {
         let filename = file_name(message);
@@ -356,6 +387,8 @@ pub(crate) struct RowContext<'a> {
     /// The trust store's current word on the devices messages came from, by owner and device.
     /// A device missing here keeps the trust it had when its message arrived.
     pub device_trust: &'a DeviceTrustMap,
+    /// The conversation is end-to-end encrypted: someone's unencrypted message stands out.
+    pub encrypted: bool,
 }
 
 /// Each account's devices I've exchanged keys with, and how far I trust each.
@@ -404,6 +437,71 @@ pub(crate) fn sender_trust(message: &Message, me: &BareJid, current: &DeviceTrus
 /// Whether a message mentions me: in rooms, my nickname as a word.
 pub(crate) fn mentions_me(message: &Message, my_nick: Option<&str>) -> bool {
     !message.is_outgoing && message.body.as_deref().zip(my_nick).is_some_and(|(body, nick)| mentions_word(body, nick))
+}
+
+/// A file of mine still uploading, or that failed to.
+pub(crate) struct UploadRow<'a> {
+    pub key: &'a str,
+    pub conversation: &'a Jid,
+    pub name: &'a str,
+    pub mime: &'a str,
+    pub size: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub blurhash: Option<&'a str>,
+    pub caption: Option<&'a str>,
+    pub reply_to: Option<xenia_xmpp::MessageId>,
+    pub timestamp_ms: i64,
+    pub failed: bool,
+}
+
+/// A file on its way as a row of mine, shown from its local copy: sending, or failed with
+/// Retry and Delete.
+pub(crate) fn upload_message(upload: &UploadRow<'_>, cx: &RowContext<'_>) -> TimelineMessage {
+    let message = Message {
+        id: xenia_xmpp::MessageId(0),
+        conversation: upload.conversation.clone(),
+        is_outgoing: true,
+        sender: xenia_xmpp::Sender { jid: Some(cx.me.clone()), nick: cx.my_nick.map(str::to_owned), occupant_id: None },
+        body: upload.caption.map(str::to_owned),
+        attachment: Some(xenia_xmpp::Attachment {
+            url: String::new(),
+            name: Some(upload.name.to_owned()),
+            mime: Some(upload.mime.to_owned()),
+            size: Some(upload.size),
+            description: None,
+        }),
+        timestamp_ms: upload.timestamp_ms,
+        is_edited: false,
+        retraction: None,
+        reply_to: upload.reply_to.map(|id| xenia_xmpp::ReplyRef { id: String::new(), to: None, message: Some(id) }),
+        reactions: Vec::new(),
+        send_state: Some(if upload.failed { Wire::Failed } else { Wire::Pending }),
+        delivered: false,
+        displayed: false,
+        encrypted: cx.encrypted,
+        encryption: None,
+        message_id: None,
+        origin_id: None,
+        stanza_id: None,
+    };
+    let mut row = timeline_message(&message, cx);
+    row.id = upload_row_id(upload.key);
+    row.event_id = None;
+    row.sender_trust = SenderTrust::NotApplicable;
+    (row.can_edit, row.can_reply, row.can_forward, row.can_redact) = (false, false, false, true);
+    let source = upload_handle(upload.key);
+    match &mut row.content {
+        MessageContent::Image { media, .. } | MessageContent::Video { media, .. } => {
+            media.source = source;
+            media.width = upload.width.unwrap_or_default();
+            media.height = upload.height.unwrap_or_default();
+            media.blurhash = upload.blurhash.map(str::to_owned);
+        }
+        MessageContent::Audio { source: file, .. } | MessageContent::File { source: file, .. } => *file = source,
+        _ => {}
+    }
+    row
 }
 
 /// A message as a timeline row, before layout.
@@ -468,6 +566,8 @@ pub(crate) fn timeline_message(message: &Message, cx: &RowContext<'_>) -> Timeli
         send_state: state,
         sender_trust: if retracted {
             SenderTrust::NotApplicable
+        } else if cx.encrypted && !message.is_outgoing && message.encryption.is_none() {
+            SenderTrust::NotEncrypted
         } else {
             sender_trust(message, cx.me, cx.device_trust)
         },
@@ -510,6 +610,7 @@ pub(crate) struct SummaryInput<'a> {
     pub is_public: bool,
     /// See `ConversationSummary::renames_only_for_me`.
     pub renames_only_for_me: bool,
+    pub join_failed: bool,
 }
 
 /// The display name of a conversation.
@@ -600,6 +701,9 @@ pub(crate) fn summary(input: SummaryInput<'_>) -> ConversationSummary {
         draft: input.draft.filter(|d| !d.trim().is_empty()),
         last_send_state,
         renames_only_for_me: input.renames_only_for_me,
+        inviter_id: None,
+        has_threads: false,
+        join_failed: input.join_failed,
         id,
     }
 }
@@ -609,6 +713,7 @@ pub(crate) fn invite_summary(
     account_id: &AccountId,
     id: &Jid,
     inviter: Option<String>,
+    inviter_id: Option<String>,
     is_room: bool,
     timestamp_ms: i64,
 ) -> ConversationSummary {
@@ -655,6 +760,9 @@ pub(crate) fn invite_summary(
         draft: None,
         last_send_state: None,
         renames_only_for_me: !is_room,
+        inviter_id,
+        has_threads: false,
+        join_failed: false,
     }
 }
 
@@ -727,6 +835,7 @@ mod tests {
             member_count: 0,
             is_public: false,
             renames_only_for_me: true,
+            join_failed: false,
         }
     }
 
@@ -830,6 +939,7 @@ mod tests {
             avatars: &empty,
             loaded: &loaded,
             device_trust: &DeviceTrustMap::new(),
+            encrypted: false,
         };
         timeline_message(message, &cx)
     }
@@ -864,8 +974,13 @@ mod tests {
         assert!(!row.can_edit && !row.can_redact && !row.can_forward);
         assert_eq!(body_of(&gone), Body::Deleted);
         let mut broken = message(4, "placeholder", false);
-        broken.encryption = Some(MessageEncryption { sender_device: Some(1), sender_trust: None, failed: true });
-        assert_eq!(rows(&broken).content, MessageContent::Encrypted);
+        broken.encryption =
+            Some(MessageEncryption { sender_device: Some(1), sender_trust: None, failed: true, retrying: true });
+        assert_eq!(rows(&broken).content, MessageContent::Encrypted, "may still decrypt");
+        assert_eq!(body_of(&broken), Body::Encrypted);
+        broken.encryption =
+            Some(MessageEncryption { sender_device: None, sender_trust: None, failed: true, retrying: false });
+        assert_eq!(rows(&broken).content, MessageContent::Undecryptable, "never will here");
         assert_eq!(body_of(&broken), Body::Encrypted);
     }
 
@@ -875,7 +990,8 @@ mod tests {
         let none = DeviceTrustMap::new();
         let from = |device: Option<u32>, trust: Option<DeviceTrust>| {
             let mut m = message(1, "hi", false);
-            m.encryption = Some(MessageEncryption { sender_device: device, sender_trust: trust, failed: false });
+            m.encryption =
+                Some(MessageEncryption { sender_device: device, sender_trust: trust, failed: false, retrying: false });
             m
         };
         let plain = message(1, "hi", false);
@@ -957,6 +1073,7 @@ mod tests {
             avatars: &empty,
             loaded: &loaded,
             device_trust: &DeviceTrustMap::new(),
+            encrypted: false,
         };
         let row = timeline_message(&answer, &cx);
         let reply = row.reply.expect("a reply");
@@ -1044,8 +1161,20 @@ mod tests {
     #[test]
     fn invitations_are_rows_to_accept() {
         let account = AccountId::new_random();
-        let row = invite_summary(&account, &Jid::from(bob()), Some("Bob".into()), false, 9);
+        let row = invite_summary(&account, &Jid::from(bob()), Some("Bob".into()), Some(bob().to_string()), false, 9);
         assert!(row.is_invite && row.is_unread && row.is_direct);
         assert_eq!(row.preview, RoomPreview::Invite { inviter: Some("Bob".into()) });
+    }
+
+    #[test]
+    fn upload_refusals_say_what_the_server_takes() {
+        assert_eq!(
+            error(XmppError::TooLarge { max_bytes: Some(5_000_000) }),
+            XeniaError::FileTooLarge { max_bytes: 5_000_000 }
+        );
+        assert_eq!(error(XmppError::TooLarge { max_bytes: None }), XeniaError::TooLarge);
+        let no_service = XmppError::Unsupported { feature: "urn:xmpp:http:upload:0".into() };
+        assert_eq!(error(no_service), XeniaError::FilesUnavailable);
+        assert_eq!(error(XmppError::Unsupported { feature: "urn:xmpp:mam:2".into() }), XeniaError::Unsupported);
     }
 }

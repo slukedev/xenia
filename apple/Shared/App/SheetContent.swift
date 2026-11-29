@@ -25,9 +25,9 @@ struct SheetContent: View {
     private var content: some View {
         switch sheet {
         case .newMessage(let account):
-            NewConversationView(mode: .message, account: account)
+            NewMessageView(compose: NewMessageModel(model: model, from: account, startsAsGroup: false))
         case .newGroup(let account):
-            NewConversationView(mode: .group, account: account)
+            NewMessageView(compose: NewMessageModel(model: model, from: account, startsAsGroup: true))
         case .browseRooms(let account):
             BrowseRoomsView(account: account)
         case .settings:

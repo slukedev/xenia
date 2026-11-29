@@ -118,6 +118,147 @@ pub(crate) async fn thumbnail_bytes(client: &Client, source: String, width_px: u
     Ok(client.media().get_media_content(&request, true).await?)
 }
 
+/// `avatar_bytes`, refusing more than `max` bytes.
+pub(crate) async fn capped_avatar_bytes(client: &Client, mxc_url: String, size_px: u32, max: u64) -> Result<Vec<u8>> {
+    let uri = OwnedMxcUri::from(mxc_url);
+    if !uri.is_valid() {
+        return Err(XeniaError::NotFound);
+    }
+    let source = MediaSource::Plain(uri);
+    let scale = Scale { width_px: size_px, height_px: size_px, crop: true };
+    match capped_bytes(client, &source, Some(scale), max).await {
+        Ok(bytes) => Ok(bytes),
+        Err(XeniaError::TooLarge) => Err(XeniaError::TooLarge),
+        Err(_) => capped_bytes(client, &source, None, max).await,
+    }
+}
+
+/// `thumbnail_bytes`, refusing more than `max` bytes.
+pub(crate) async fn capped_thumbnail_bytes(
+    client: &Client,
+    source: String,
+    width_px: u32,
+    height_px: u32,
+    max: u64,
+) -> Result<Vec<u8>> {
+    let source = parse_source(&source)?;
+    if let MediaSource::Plain(_) = source {
+        let scale = Scale { width_px, height_px, crop: false };
+        match capped_bytes(client, &source, Some(scale), max).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(XeniaError::TooLarge) => return Err(XeniaError::TooLarge),
+            Err(_) => {}
+        }
+    }
+    capped_bytes(client, &source, None, max).await
+}
+
+/// How a capped download asks the server to scale a picture.
+pub(crate) struct Scale {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub crop: bool,
+}
+
+/// Downloads at most `max` bytes of `source`, scaled when the server can (never encrypted
+/// media), and fails with `TooLarge` past that. A sender can claim any size, and the
+/// notification extension is killed long before a big file fits in its memory.
+pub(crate) async fn capped_bytes(
+    client: &Client,
+    source: &MediaSource,
+    scale: Option<Scale>,
+    max: u64,
+) -> Result<Vec<u8>> {
+    let (uri, encrypted) = match source {
+        MediaSource::Plain(uri) => (uri, None),
+        MediaSource::Encrypted(file) => (&file.url, Some(file)),
+    };
+    let (server, media_id) = uri.parts().map_err(|_| XeniaError::NotFound)?;
+    let scale = scale.filter(|_| encrypted.is_none());
+    let homeserver = client.homeserver();
+    let mut token = client.access_token();
+    let mut authenticated = true;
+    let mut refreshed = false;
+    let bytes = loop {
+        let url = media_url(&homeserver, server.as_str(), media_id, scale.as_ref(), authenticated)?;
+        let mut request = client.http_client().raw().get(url);
+        if authenticated && let Some(token) = &token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(XeniaError::generic)?;
+        let status = response.status().as_u16();
+        // An expired token: the SDK refreshes it for its own requests, never for this raw one.
+        if authenticated && status == 401 && !refreshed {
+            refreshed = true;
+            if client.access_token() == token && client.refresh_access_token().await.is_err() {
+                return Err(XeniaError::NotFound);
+            }
+            token = client.access_token();
+            continue;
+        }
+        // Servers from before authenticated media don't know its paths.
+        if authenticated && matches!(status, 400 | 404 | 405) {
+            authenticated = false;
+            continue;
+        }
+        if !response.status().is_success() {
+            return Err(XeniaError::NotFound);
+        }
+        break read_capped(response, max).await?;
+    };
+    match encrypted {
+        None => Ok(bytes),
+        Some(file) => {
+            use std::io::Read;
+            let mut cursor = std::io::Cursor::new(bytes);
+            let mut reader = matrix_sdk_base::crypto::AttachmentDecryptor::new(&mut cursor, (**file).clone().into())
+                .map_err(XeniaError::generic)?;
+            let mut decrypted = Vec::new();
+            reader.read_to_end(&mut decrypted).map_err(XeniaError::generic)?;
+            Ok(decrypted)
+        }
+    }
+}
+
+fn media_url(
+    homeserver: &url::Url,
+    server: &str,
+    media_id: &str,
+    scale: Option<&Scale>,
+    authenticated: bool,
+) -> Result<url::Url> {
+    let base = if authenticated { "_matrix/client/v1/media" } else { "_matrix/media/v3" };
+    let kind = if scale.is_some() { "thumbnail" } else { "download" };
+    let mut url = homeserver.clone();
+    url.path_segments_mut()
+        .map_err(|()| XeniaError::NotFound)?
+        .pop_if_empty()
+        .extend(base.split('/'))
+        .extend([kind, server, media_id]);
+    if let Some(scale) = scale {
+        url.query_pairs_mut()
+            .append_pair("width", &scale.width_px.to_string())
+            .append_pair("height", &scale.height_px.to_string())
+            .append_pair("method", if scale.crop { "crop" } else { "scale" });
+    }
+    Ok(url)
+}
+
+/// The body, refused as soon as it says or shows it's over `max` bytes.
+async fn read_capped(mut response: matrix_sdk::reqwest::Response, max: u64) -> Result<Vec<u8>> {
+    if response.content_length().is_some_and(|length| length > max) {
+        return Err(XeniaError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(XeniaError::generic)? {
+        if bytes.len() as u64 + chunk.len() as u64 > max {
+            return Err(XeniaError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 impl MatrixAccount {
     /// A square avatar thumbnail, `size_px` on a side (ask for 2x or 3x the point size).
     pub(crate) async fn load_avatar(&self, mxc_url: String, size_px: u32) -> Result<Vec<u8>> {
@@ -206,6 +347,63 @@ mod tests {
         let client = signed_in(&server);
         let missing = block_on_foreign(run(async move { avatar_bytes(&client, "".to_owned(), 128).await }));
         assert_eq!(missing, Err(XeniaError::NotFound));
+    }
+
+    #[test]
+    fn a_capped_download_refuses_a_file_over_the_limit() {
+        use crate::account::tests::{MockServer, block_on_foreign, signed_in};
+        let server = MockServer::start(|method, path| match (method, path) {
+            ("GET", "/_matrix/client/v1/media/download/localhost/big") => (200, "x".repeat(4096)),
+            _ => (404, r#"{"errcode":"M_NOT_FOUND","error":"Not found"}"#.to_owned()),
+        });
+        let source = MediaSource::Plain(OwnedMxcUri::from("mxc://localhost/big"));
+        let client = signed_in(&server);
+        let (small, large) = (source.clone(), source);
+        let refused = block_on_foreign(run(async move { capped_bytes(&client, &small, None, 1000).await }));
+        assert_eq!(refused, Err(XeniaError::TooLarge));
+        let client = signed_in(&server);
+        let fits = block_on_foreign(run(async move { capped_bytes(&client, &large, None, 8192).await }));
+        assert_eq!(fits.map(|b| b.len()), Ok(4096));
+    }
+
+    #[test]
+    fn a_capped_download_refreshes_an_expired_token() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        use crate::account::tests::{MockServer, block_on_foreign};
+        let refreshed = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&refreshed);
+        let server = MockServer::start(move |method, path| match (method, path) {
+            ("POST", "/_matrix/client/v3/refresh") => {
+                seen.store(true, Ordering::SeqCst);
+                (200, r#"{"access_token":"fresh","refresh_token":"next","expires_in_ms":60000}"#.to_owned())
+            }
+            ("GET", "/_matrix/client/v1/media/download/localhost/pic") if seen.load(Ordering::SeqCst) => {
+                (200, "picture".to_owned())
+            }
+            ("GET", "/_matrix/client/v1/media/download/localhost/pic") => {
+                (401, r#"{"errcode":"M_UNKNOWN_TOKEN","error":"expired","soft_logout":true}"#.to_owned())
+            }
+            _ => (404, r#"{"errcode":"M_NOT_FOUND","error":"Not found"}"#.to_owned()),
+        });
+        let url = server.url.clone();
+        let bytes = block_on_foreign(run(async move {
+            let client = Client::builder().homeserver_url(&url).build().await.expect("a client");
+            let session: matrix_sdk::authentication::matrix::MatrixSession =
+                serde_json::from_value(serde_json::json!({
+                    "user_id": "@me:localhost", "device_id": "DEVICE",
+                    "access_token": "stale", "refresh_token": "refresh",
+                }))
+                .expect("a session");
+            client.restore_session(session).await.expect("restored");
+            let source = MediaSource::Plain(OwnedMxcUri::from("mxc://localhost/pic"));
+            capped_bytes(&client, &source, None, 1000).await
+        }));
+        assert_eq!(bytes, Ok(b"picture".to_vec()));
+        assert!(refreshed.load(Ordering::SeqCst));
     }
 
     #[test]

@@ -43,6 +43,8 @@ final class ConversationModel {
         didSet { textChanged(from: oldValue) }
     }
     var mentions: [MentionRef] = []
+    /// Photos and files waiting in the field for Send.
+    let staged = StagedAttachments()
     private(set) var replyingTo: TimelineMessage?
     private(set) var editing: TimelineMessage?
     var errorMessage: String?
@@ -155,7 +157,7 @@ final class ConversationModel {
         return changedRows
     }
 
-    func apply(_ update: TimelineUpdate, changed: Set<String>) {
+    func apply(_ update: TimelineUpdate, changed: Set<String>, links: [LinkPreviews.FoundLink] = []) {
         changedRows.formUnion(changed)
         let newest = update.rows.last(where: \.isMessage)?.message
         // Count only other people's new messages; my own sends scroll me down anyway.
@@ -173,7 +175,7 @@ final class ConversationModel {
         if let model, model.account(ref.accountId)?.capabilities.linkPreviews == true,
            model.preferences.fetchesLinkPreviews(encrypted: update.encryption.isEncrypted || update.encryption == .unknown) {
             // As messages arrive, not when they're scrolled to, so cards are ready to show.
-            model.linkPreviews.prefetch(update.rows, account: ref.accountId) { [weak self] ids in self?.layOutAgain(ids) }
+            model.linkPreviews.prefetch(links, account: ref.accountId) { [weak self] ids in self?.layOutAgain(ids) }
         }
         isReady = update.isReady
         isLoadingOlder = update.isLoadingOlder
@@ -326,8 +328,11 @@ final class ConversationModel {
         } else {
             saveDraftNow()
         }
+        // Words sent with photos go after them, as they were put together.
+        let attachments = editID == nil ? attachmentQueue : nil
         Task {
             await controller.setTyping(typing: false)
+            await attachments?.value
             await attempt {
                 if let editID {
                     try await controller.edit(rowId: editID, message: message)

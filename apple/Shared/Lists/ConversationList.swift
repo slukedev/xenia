@@ -47,7 +47,7 @@ struct ConversationListView<Header: View>: View {
                         .selectionDisabled()
                 }
                 ForEach(VerifyDeviceBanner.accounts(model, in: source), id: \.id) { account in
-                    VerifyDeviceBanner(account: account)
+                    VerifyDeviceBanner(account: account, namesAccount: model.accounts(in: source).count > 1)
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: Theme.Spacing.s, leading: Theme.Spacing.m, bottom: Theme.Spacing.s, trailing: Theme.Spacing.m))

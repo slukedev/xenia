@@ -91,15 +91,43 @@ private struct VerifyThisDeviceButtons: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accountID) private var accountID
 
+    private var canUseKey: Bool {
+        let backup = model.encryption[accountID ?? ""]?.backup
+        return backup == .needsKey || backup == .on
+    }
+
+    private func verifyWithDevice() {
+        if let accountID { model.verify(.thisDevice, account: accountID, fromSettings: true) }
+    }
+
     var body: some View {
+        #if os(macOS)
+        // One row, its control trailing: the likeliest way as the button, the rest in its menu.
+        SettingsDetailRow(
+            title: Text("Verify This \(SettingsCopy.deviceKind)"),
+            detail: Text(canUseDevice ? "Use another device or your recovery key." : canUseKey ? "Use your recovery key." : "Reset encryption to start again.")
+        ) {
+            if canUseDevice || canUseKey {
+                Menu("Verify") {
+                    if canUseDevice { Button("With Another Device…", action: verifyWithDevice) }
+                    if canUseKey { Button("With Recovery Key…", action: openChatBackup) }
+                    Divider()
+                    Button("Reset Encryption…", action: reset)
+                } primaryAction: {
+                    canUseDevice ? verifyWithDevice() : openChatBackup()
+                }
+                .fixedSize()
+            } else {
+                Button("Reset Encryption…", action: reset)
+            }
+        }
+        #else
         if canUseDevice {
-            Button {
-                if let accountID { model.verify(.thisDevice, account: accountID, fromSettings: true) }
-            } label: {
+            Button(action: verifyWithDevice) {
                 Label("Verify with Another Device…", systemImage: "laptopcomputer.and.iphone")
             }
         }
-        if model.encryption[accountID ?? ""]?.backup == .needsKey || model.encryption[accountID ?? ""]?.backup == .on {
+        if canUseKey {
             Button(action: openChatBackup) {
                 Label("Verify with Recovery Key…", systemImage: "key")
             }
@@ -107,6 +135,7 @@ private struct VerifyThisDeviceButtons: View {
         Button(action: reset) {
             Label("Can’t Verify? Reset Encryption…", systemImage: "arrow.counterclockwise")
         }
+        #endif
     }
 }
 

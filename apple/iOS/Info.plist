@@ -18,6 +18,8 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -87,6 +89,8 @@
 	<string>$(XENIA_APP_GROUP)</string>
 	<key>XeniaKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)dev.xenia.shared</string>
+	<key>XeniaAccountsKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)dev.xenia.accounts</string>
 	<key>XeniaPushGateway</key>
 	<string>$(XENIA_PUSH_GATEWAY)</string>
 	<key>UIApplicationSceneManifest</key>

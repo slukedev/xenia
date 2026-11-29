@@ -65,6 +65,8 @@
 	<string>$(XENIA_APP_GROUP)</string>
 	<key>XeniaKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)dev.xenia.shared</string>
+	<key>XeniaAccountsKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)dev.xenia.accounts</string>
 	<key>XeniaPushGateway</key>
 	<string>$(XENIA_PUSH_GATEWAY)</string>
 </dict>

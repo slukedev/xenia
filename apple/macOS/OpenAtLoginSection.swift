@@ -49,12 +49,16 @@ struct OpenAtLoginSection: View {
 
     var body: some View {
         Section {
-            Toggle("Open at Login", isOn: Binding(get: { isOn }, set: set))
-            if status == .requiresApproval {
-                Button("Open Login Items Settings…") { SMAppService.openSystemSettingsLoginItems() }
+            SettingsDetailRow(title: Text("Open at Login"), detail: Text(footer)) {
+                HStack(spacing: Theme.Spacing.s) {
+                    if status == .requiresApproval {
+                        Button("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
+                    }
+                    Toggle("Open at Login", isOn: Binding(get: { isOn }, set: set))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                }
             }
-        } footer: {
-            Text(footer)
         }
         // Approving in System Settings happens outside Xenia: look again on return.
         .task(id: scenePhase) { status = SMAppService.mainApp.status }

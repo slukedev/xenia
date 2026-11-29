@@ -45,13 +45,13 @@ impl Messenger {
 
     // MARK: Lists
 
-    /// The lists as last sent to `on_list_changed`, for a window opening now.
+    /// The lists as last sent to `on_lists_changed`, for a window opening now.
     pub fn list_state(&self) -> ListState {
         self.lists.current().as_ref().clone()
     }
 
     /// Changes what the lists show (the filter, chats or rooms, the search text), working them
-    /// out again in the core. Returns once the new lists have gone to `on_list_changed`.
+    /// out again in the core. Returns once the new lists have gone to `on_lists_changed`.
     pub async fn set_list_query(&self, query: ListQuery) {
         let lists = Arc::clone(&self.lists);
         run(async move { lists.set_query(query) }).await

@@ -4,6 +4,8 @@ import SwiftUI
 enum SettingsPane: String {
     case general, accounts, organize, notifications, privacy
     static let storageKey = "xenia.settings.pane"
+    /// The account Accounts should show next (the sidebar's Account Settings…).
+    static let accountKey = "xenia.settings.account"
 }
 
 /// Xenia Settings on the Mac: a pane per area, each opening on where it stands. Accounts lists
@@ -17,11 +19,17 @@ struct MacSettingsView: View {
             Tab("General", systemImage: "gearshape", value: .general) {
                 GeneralPane()
             }
-            Tab(AccountsCopy.accounts, systemImage: "at", value: .accounts) {
-                AccountsPane()
+            Tab(model.hasSeveralAccounts ? AccountsCopy.accounts : AccountsCopy.account, systemImage: "at", value: .accounts) {
+                if model.hasSeveralAccounts || model.accounts.isEmpty {
+                    AccountsPane()
+                } else if let only = model.accounts.first {
+                    OnlyAccountPane(accountID: only.id)
+                }
             }
-            Tab(AccountsCopy.organize, systemImage: "square.grid.2x2", value: .organize) {
-                Form { OrganizeSections() }.settingsPane()
+            if model.showsOrganize {
+                Tab(AccountsCopy.organize, systemImage: "square.grid.2x2", value: .organize) {
+                    Form { OrganizeSections() }.settingsPane()
+                }
             }
             Tab("Notifications", systemImage: "bell.badge", value: .notifications) {
                 Form { NotificationSettingsSections() }.settingsPane()
@@ -46,6 +54,7 @@ private struct GeneralPane: View {
                 systemImage: "gearshape.fill", tint: .gray
             )
             ConversationSettingsSections()
+            CloudSyncSection()
             StorageSection()
             AboutSection()
         }
@@ -53,18 +62,33 @@ private struct GeneralPane: View {
     }
 }
 
-/// Every account in a list, and the chosen one's details beside it.
+/// The account panes keep the other panes' width and grow as tall as the window is made.
+private extension View {
+    func accountsPaneFrame() -> some View {
+        frame(width: SettingsPaneLayout.width)
+            .frame(minHeight: 440, idealHeight: 620, maxHeight: .infinity)
+    }
+}
+
+/// Every account in a list, and the chosen one's details beside it, as Internet Accounts and
+/// Mail set them: + and − under the list.
 private struct AccountsPane: View {
     @Environment(AppModel.self) private var model
     @State private var selection: AccountId?
+    @State private var confirmingRemove = false
+    @State private var removing = false
+    @AppStorage(SettingsPane.accountKey) private var requested = ""
+
+    private static let listWidth: CGFloat = 220
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 0) {
                 List(selection: $selection) {
                     ForEach(model.accounts, id: \.id) { account in
-                        AccountRow(account: account)
+                        SettingsAccountRow(account: account)
                             .tag(account.id)
+                            .listRowSeparator(.hidden)
                     }
                     .onMove { source, destination in
                         var ids = model.accounts.map(\.id)
@@ -72,24 +96,25 @@ private struct AccountsPane: View {
                         model.reorderAccounts(ids)
                     }
                 }
+                // Inset, not sidebar: a sidebar list reaches up under the toolbar and splits it.
                 .listStyle(.inset)
+                .scrollContentBackground(.hidden)
                 Divider()
-                HStack(spacing: 0) {
-                    Button {
+                ListEditButtons(
+                    add: AccountsCopy.addAccount,
+                    remove: AccountsCopy.removeAccount,
+                    canRemove: selection != nil && !removing,
+                    onAdd: {
                         model.navigation.sheet = .addAccount
                         model.showMainWindow()
-                    } label: {
-                        Image(systemName: "plus").frame(width: 24, height: 22)
-                    }
-                    .help(AccountsCopy.addAccount)
-                    .accessibilityLabel(Text(AccountsCopy.addAccount))
-                    Spacer()
-                }
-                .buttonStyle(.borderless)
-                .padding(Theme.Spacing.xs)
+                    },
+                    onRemove: { confirmingRemove = true }
+                )
             }
-            .frame(width: 230)
-            Divider()
+            .frame(width: Self.listWidth)
+            // A rule drawn by the list column itself stays below the toolbar; a Divider between
+            // the columns is stretched up under it with the scroll views.
+            .overlay(alignment: .trailing) { Divider() }
             Group {
                 if let selection, model.account(selection) != nil {
                     AccountPage(accountID: selection, isPushed: false)
@@ -100,12 +125,107 @@ private struct AccountsPane: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 720, height: 540)
+        .accountsPaneFrame()
         .deviceAlerts()
+        .removeAccountDialog(selection.flatMap(model.account), isPresented: $confirmingRemove, removing: $removing)
         .onAppear { if selection == nil { selection = model.accounts.first?.id } }
+        .onChange(of: requested, initial: true) { _, id in
+            guard !id.isEmpty else { return }
+            if model.account(id) != nil { selection = id }
+            requested = ""
+        }
         .onChange(of: model.accounts.map(\.id)) { _, ids in
             if let selection, !ids.contains(selection) { self.selection = ids.first }
         }
+    }
+}
+
+/// An account in the list: its photo wearing its badge, its name, and its address, or what
+/// needs doing when something does.
+private struct SettingsAccountRow: View {
+    let account: AccountInfo
+    @Environment(\.backgroundProminence) private var prominence
+
+    var body: some View {
+        let status = AccountsCopy.status(account)
+        let address = account.address.flatMap { $0 == account.displayTitle ? nil : $0 }
+        HStack(spacing: Theme.Spacing.s) {
+            AvatarView(name: account.displayName ?? account.displayTitle, seed: account.seed, url: account.avatarUrl, size: 30, account: account.id)
+                .overlay(alignment: .bottomTrailing) {
+                    AccountBadge(tint: account.tint, symbol: account.symbolName, side: 12)
+                        .offset(x: 3, y: 3)
+                }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(account.displayTitle)
+                    .lineLimit(1)
+                Text(status ?? address ?? AccountsCopy.networkName(account.network))
+                    .font(.caption)
+                    // Orange ink would vanish on the selection.
+                    .foregroundStyle(status != nil && prominence != .increased ? AnyShapeStyle(.ink(.orange)) : AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(.vertical, Theme.Spacing.xxs)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The small + and − under a list, as System Settings sets them.
+private struct ListEditButtons: View {
+    let add: String
+    let remove: String
+    let canRemove: Bool
+    let onAdd: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            button(remove: false)
+            Divider().frame(height: 16)
+            button(remove: true)
+                .disabled(!canRemove)
+            Spacer()
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, Theme.Spacing.xs)
+        .padding(.vertical, Theme.Spacing.xxs)
+    }
+
+    private func button(remove isRemove: Bool) -> some View {
+        let title = isRemove ? remove : add
+        return Button(action: isRemove ? onRemove : onAdd) {
+            Image(systemName: isRemove ? "minus" : "plus")
+                .fontWeight(.medium)
+                .frame(width: 28, height: 24)
+                .contentShape(.rect)
+        }
+        .help(title)
+        .accessibilityLabel(Text(title))
+    }
+}
+
+/// The one account's details, without a list of one beside them. Add Account sits under them,
+/// where the list's add button would be.
+private struct OnlyAccountPane: View {
+    let accountID: AccountId
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 0) {
+            AccountPage(accountID: accountID, isPushed: false)
+            Divider()
+            HStack {
+                Button(AccountsCopy.addAccountEllipsis) {
+                    model.navigation.sheet = .addAccount
+                    model.showMainWindow()
+                }
+                Spacer()
+            }
+            .padding(Theme.Spacing.m)
+        }
+        .accountsPaneFrame()
+        .deviceAlerts()
     }
 }
 
@@ -161,24 +281,23 @@ struct MacAccountSecurity: View {
             }
             .sheet(isPresented: $resetting) { ResetEncryptionView().environment(\.accountID, accountID) }
             .sheet(isPresented: $showingBackup) {
-                // A Mac sheet: the form's hero names it, so no title band; Done sits at the bottom.
+                // The form's hero names it, so no header.
                 VStack(spacing: 0) {
                     ChatBackupView()
                         .onPreferenceChange(UnsavedRecoveryKey.self) { backupKeyUnsaved = $0 }
-                    Divider()
-                    HStack {
-                        Spacer()
+                        .macSheetForm()
+                    MacSheetBar(followsForm: true) {
+                        EmptyView()
+                    } actions: {
                         // A new recovery key can't be closed away before it's saved.
                         // Escape, not Return: Return belongs to the recovery key field.
                         Button("Done") { showingBackup = false }
                             .keyboardShortcut(.cancelAction)
                             .disabled(backupKeyUnsaved)
                     }
-                    .padding(Theme.Spacing.l)
                 }
                 .environment(\.accountID, accountID)
-                .frame(width: 480)
-                .frame(minHeight: 520)
+                .macSheetSize(width: 500)
             }
         }
     }

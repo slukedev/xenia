@@ -383,22 +383,30 @@ struct DevicesSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Text(title)
-                .font(.headline)
-                .padding(.top, Theme.Spacing.l)
-                .accessibilityAddTraits(.isHeader)
+        #if os(macOS)
+        MacSheet(followsForm: true) {
+            MacSheetHeader(title)
             DevicesList(devices: devices, title: title)
-            Divider()
-            HStack {
-                Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(Theme.Spacing.l)
+                .macSheetForm()
+                // Room for a few devices while they load, so the sheet doesn't jump.
+                .frame(minHeight: 220)
+        } actions: {
+            Button("Done") { dismiss() }
+                .sheetPrimaryAction()
         }
-        .frame(width: 460, height: 520)
+        .onExitCommand { dismiss() }
         .task(id: ref) { await devices.load(model: model) }
+        #else
+        NavigationStack {
+            DevicesList(devices: devices, title: title)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done", role: .close) { dismiss() }
+                    }
+                }
+        }
+        .task(id: ref) { await devices.load(model: model) }
+        #endif
     }
 
     private var title: String {
@@ -542,35 +550,50 @@ struct NewDevicesSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    ForEach(devices.identities, id: \.self) { identity in
-                        EncryptionDeviceRow(identity: identity, devices: devices)
-                    }
-                } footer: {
-                    Text(EncryptionCopy.newDevicesFooter)
-                }
-            }
-            .formStyle(.grouped)
-            .navigationTitle(EncryptionCopy.newDevices(request.identities.count))
-            .inlineTitle()
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel) { dismiss() }
-                }
-            }
-            .errorAlert("Something Went Wrong", message: Bindable(devices).error)
-        }
         #if os(macOS)
-        .frame(width: 460, height: 420)
-        #else
-        .presentationDetents([.medium, .large])
-        #endif
+        MacSheet(followsForm: true) {
+            MacSheetHeader(EncryptionCopy.newDevices(request.identities.count))
+            form.macSheetForm()
+        } actions: {
+            SheetCancelButton { dismiss() }
+        }
+        .errorAlert("Something Went Wrong", message: Bindable(devices).error)
         .onChange(of: devices.allDecided) { _, all in
             guard all else { return }
             decided()
             dismiss()
         }
+        #else
+        NavigationStack {
+            form
+                .navigationTitle(EncryptionCopy.newDevices(request.identities.count))
+                .inlineTitle()
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel", role: .cancel) { dismiss() }
+                    }
+                }
+                .errorAlert("Something Went Wrong", message: Bindable(devices).error)
+        }
+        .presentationDetents([.medium, .large])
+        .onChange(of: devices.allDecided) { _, all in
+            guard all else { return }
+            decided()
+            dismiss()
+        }
+        #endif
+    }
+
+    private var form: some View {
+        Form {
+            Section {
+                ForEach(devices.identities, id: \.self) { identity in
+                    EncryptionDeviceRow(identity: identity, devices: devices)
+                }
+            } footer: {
+                Text(EncryptionCopy.newDevicesFooter)
+            }
+        }
+        .formStyle(.grouped)
     }
 }

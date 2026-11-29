@@ -18,7 +18,7 @@ enum SettingsCopy {
             return (String(localized: "Verify this \(deviceKind) to read older messages"), .warning)
         }
         switch backup {
-        case .off: return (String(localized: "Chat backup is off"), .warning)
+        case .off: return (String(localized: "Turn on chat backup to keep older messages"), .warning)
         case .needsKey: return (String(localized: "Enter your recovery key to read older messages"), .warning)
         case .on: return (String(localized: "Connected"), .secondary)
         case .checking, nil: return (String(localized: "Connected"), .secondary)
@@ -178,17 +178,25 @@ enum SettingsCopy {
             return (String(localized: "Verified"),
                     String(localized: "Older messages will unlock shortly."))
         case .ended(let reason)?:
-            return (String(localized: "Verification Stopped"), ended(reason))
+            return (String(localized: "Verification Stopped"), ended(reason, isIncoming: isIncoming))
         }
     }
 
-    static func ended(_ reason: VerificationEnd) -> String {
+    /// Verifying this device with the recovery key, in the verification sheet.
+    static let recoveryKeyStep = (
+        title: String(localized: "Enter Recovery Key"),
+        message: String(localized: "The key you saved when you turned on chat backup.")
+    )
+
+    static func ended(_ reason: VerificationEnd, isIncoming: Bool = false) -> String {
         switch reason {
+        case .declined where isIncoming: String(localized: "It was cancelled on the other device.")
         case .declined: String(localized: "It was declined on the other device.")
         case .cancelledHere: String(localized: "You cancelled verification.")
         case .mismatch: String(localized: "The emoji didn’t match. If you didn’t start this, someone may be trying to intercept your messages.")
         case .timedOut: String(localized: "No response. Try again with both devices open.")
         case .answeredElsewhere: String(localized: "Answered on another device.")
+        case .crossed where isIncoming: String(localized: "Two requests arrived at once, so both stopped. Ask again from one device.")
         case .crossed: String(localized: "Both sides started at once. Start from one side only.")
         case .other: String(localized: "Something went wrong. Try again.")
         }
@@ -325,18 +333,44 @@ enum SettingsCopy {
            : String(localized: "Names are gray, like in Messages.")
     }
 
+    static func bubblesFooter(matchAccount: Bool) -> String {
+        matchAccount ? String(localized: "Your messages take the color of the account they’re sent from.")
+                     : String(localized: "Your messages use this color in every conversation.")
+    }
+
+    static func threadsButtonFooter(_ on: Bool) -> String {
+        on ? String(localized: "Threads sits beside a conversation’s name.")
+           : String(localized: "Threads opens from a conversation’s details.")
+    }
+
+    static func mentionsButtonFooter(_ on: Bool) -> String {
+        on ? String(localized: "Mentions sits beside a group’s name.")
+           : String(localized: "Mentions opens from a group’s details.")
+    }
+
     static func conversationsHero(membership: Bool) -> String {
         membership ? String(localized: "Joins and leaves shown") : String(localized: "Joins and leaves hidden")
     }
 
     static func cloudSignInFooter(_ on: Bool) -> String {
-        on ? String(localized: "Your devices sign in with your password from iCloud Keychain.")
-           : String(localized: "Your devices sign in with your password from iCloud Keychain.")
+        String(localized: "Your devices sign in with your password from iCloud Keychain.")
     }
 
-    static func cloudSettingsFooter(isAvailable: Bool) -> String {
-        isAvailable ? String(localized: "Settings sync across your devices.")
-                    : String(localized: "Sign in to iCloud to sync settings.")
+    static let cloudSignInTitle = String(localized: "Sign In on Your Other Devices")
+    static let cloudPasswordMessage = String(localized: "Your password is saved in iCloud Keychain so your other devices can sign in.")
+    static let cloudWrongPassword = String(localized: "Try again with your account password.")
+    static var cloudKeychainOff: String {
+        String(localized: "Turn on iCloud Keychain in \(systemSettingsName), then try again.")
+    }
+
+    static let syncWithICloud = String(localized: "Sync with iCloud")
+
+    /// Under Sync with iCloud: what it keeps the same, or why it can't.
+    static func cloudSyncFooter(isAvailable: Bool, isOn: Bool) -> String {
+        if !isAvailable { return String(localized: "Sign in to iCloud in \(systemSettingsName) to sync.") }
+        return isOn
+            ? String(localized: "Accounts, categories and settings stay the same on all your devices.")
+            : String(localized: "This device keeps its own accounts and settings.")
     }
 
     static func membershipFooter(_ on: Bool) -> String {
@@ -346,9 +380,11 @@ enum SettingsCopy {
 
     /// What removing an account costs, said before it happens. Only a Matrix account with
     /// encryption has a backup to speak of.
-    static func removeWarning(_ account: AccountInfo, backup: BackupStatus?) -> String {
-        guard account.capabilities.keyBackup else { return AccountsCopy.removeMessage }
-        return signOutWarning(backup)
+    static func removeWarning(_ account: AccountInfo, backup: BackupStatus?, isOnly: Bool, everywhere: Bool = false) -> String {
+        guard account.capabilities.keyBackup else {
+            return everywhere ? AccountsCopy.removeEverywhereMessage : AccountsCopy.removeMessage(isOnly: isOnly)
+        }
+        return everywhere ? AccountsCopy.removeEverywhereMessage + " " + signOutWarning(backup) : signOutWarning(backup)
     }
 
     /// What signing out costs, said before it happens.

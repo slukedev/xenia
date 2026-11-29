@@ -4,8 +4,8 @@
 //! published coalesced (~12 ms), so a page of history is one redraw.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    path::PathBuf,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -72,6 +72,78 @@ struct State {
     device_trust: convert::DeviceTrustMap,
     /// Owners whose devices' trust is being read, or has been.
     trust_read: HashSet<BareJid>,
+    /// Files of mine on their way, in the order they were sent.
+    uploads: Vec<Upload>,
+}
+
+/// Where files on their way are copied, with what they're for beside each: the media folder's
+/// `uploads`, as `<key>` and `<key>.json`. Kept across launches, so a file the app was closed on
+/// shows again, failed, until it's sent again or deleted.
+const UPLOADS: &str = "uploads";
+
+/// The copy of a file on its way.
+pub(crate) fn upload_path(media: &Path, key: &str) -> PathBuf {
+    media.join(UPLOADS).join(key)
+}
+
+fn upload_note(media: &Path, key: &str) -> PathBuf {
+    media.join(UPLOADS).join(format!("{key}.json"))
+}
+
+/// Keys of the files an open conversation in this process has on their way: never collected
+/// or shown twice.
+static HELD_UPLOADS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn hold_upload(key: &str) -> bool {
+    HELD_UPLOADS.locked().insert(key.to_owned())
+}
+
+fn release_upload(key: &str) {
+    HELD_UPLOADS.locked().remove(key);
+}
+
+/// What's kept beside a file on its way.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UploadNote {
+    conversation: String,
+    name: String,
+    mime: String,
+    size: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+    blurhash: Option<String>,
+    caption: Option<String>,
+    reply_to: Option<i64>,
+    timestamp_ms: i64,
+}
+
+/// A file of mine on its way: shown as sending while it uploads, kept to try again if that
+/// fails, from a copy in the uploads folder named by its key.
+struct Upload {
+    key: String,
+    path: PathBuf,
+    name: String,
+    mime: String,
+    size: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+    blurhash: Option<String>,
+    caption: Option<String>,
+    reply_to: Option<MessageId>,
+    timestamp_ms: i64,
+    failed: bool,
+    task: Option<tokio::task::AbortHandle>,
+}
+
+/// Failures sending a file again won't fix: the file goes, and the app says why.
+fn is_final(error: &XeniaError) -> bool {
+    matches!(
+        error,
+        XeniaError::FilesUnavailable
+            | XeniaError::FileTooLarge { .. }
+            | XeniaError::TooLarge
+            | XeniaError::UndecidedDevices { .. }
+    )
 }
 
 struct Shared {
@@ -128,11 +200,21 @@ impl XmppTimeline {
         // Subscribed before the first page is read, so nothing that arrives meanwhile is missed.
         let events = shared.account.subscribe();
         shared.load_first_page(unread).await?;
+        shared.restore_uploads().await;
         shared.learn_names().await;
         let tasks = vec![shared.listen(events), shared.publisher()];
         shared.refresh_encryption();
         shared.publish_now();
         Ok(Arc::new(Self { shared, _tasks: tasks }))
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // What's left stays on disk for the next time the conversation opens.
+        for upload in &self.state.locked().uploads {
+            release_upload(&upload.key);
+        }
     }
 }
 
@@ -416,6 +498,7 @@ impl Shared {
                 avatars: &state.avatars,
                 loaded: &loaded,
                 device_trust: &state.device_trust,
+                encrypted: matches!(state.encryption, Some(EncryptionState::Encrypted { .. })),
             };
             let mut raw = Vec::with_capacity(state.messages.len() + 2);
             if state.at_start {
@@ -446,6 +529,23 @@ impl Shared {
                     read_up_to.insert(other.clone(), convert::row_id(message.id));
                 }
                 raw.push(Raw::Message(Box::new(convert::timeline_message(message, &cx))));
+            }
+            for upload in &state.uploads {
+                let row = convert::UploadRow {
+                    key: &upload.key,
+                    conversation: &self.jid,
+                    name: &upload.name,
+                    mime: &upload.mime,
+                    size: upload.size,
+                    width: upload.width,
+                    height: upload.height,
+                    blurhash: upload.blurhash.as_deref(),
+                    caption: upload.caption.as_deref(),
+                    reply_to: upload.reply_to,
+                    timestamp_ms: upload.timestamp_ms,
+                    failed: upload.failed,
+                };
+                raw.push(Raw::Message(Box::new(convert::upload_message(&row, &cx))));
             }
             let mut rows = lay_out(raw, self.is_group(), &state.expanded, me.as_str());
             if self.kind == ConversationKind::Chat {
@@ -519,6 +619,193 @@ impl Shared {
         error_for(self.account.jid(), error)
     }
 
+    /// Shows this conversation's files that were on their way when the app last closed, failed,
+    /// and removes what no file on its way owns any more: copies without a note, notes without
+    /// a copy, half-written notes.
+    async fn restore_uploads(&self) {
+        let folder = self.media.join(UPLOADS);
+        let Ok(mut entries) = tokio::fs::read_dir(&folder).await else { return };
+        let (mut copies, mut notes) = (HashSet::new(), Vec::new());
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match name.strip_suffix(".json") {
+                Some(key) if convert::is_upload_key(key) => notes.push(key.to_owned()),
+                None if convert::is_upload_key(&name) => {
+                    copies.insert(name);
+                }
+                _ => {
+                    let writing = name.strip_suffix(".tmp").is_some_and(|key| HELD_UPLOADS.locked().contains(key));
+                    if !writing {
+                        let _ = tokio::fs::remove_file(entry.path()).await;
+                    }
+                }
+            }
+        }
+        let mut restored = Vec::new();
+        for key in &notes {
+            let note = tokio::fs::read(upload_note(&self.media, key)).await.ok();
+            let note = note.and_then(|bytes| serde_json::from_slice::<UploadNote>(&bytes).ok());
+            match note {
+                Some(_) if HELD_UPLOADS.locked().contains(key) => {}
+                Some(note) if copies.contains(key) => {
+                    if note.conversation == self.jid.to_string() && hold_upload(key) {
+                        restored.push((key.clone(), note));
+                    }
+                }
+                _ => {
+                    let _ = tokio::fs::remove_file(upload_note(&self.media, key)).await;
+                }
+            }
+        }
+        for key in copies.iter().filter(|key| !notes.contains(key)) {
+            if !HELD_UPLOADS.locked().contains(key) {
+                let _ = tokio::fs::remove_file(upload_path(&self.media, key)).await;
+            }
+        }
+        if restored.is_empty() {
+            return;
+        }
+        restored.sort_by_key(|(_, note)| note.timestamp_ms);
+        let mut state = self.state.locked();
+        for (key, note) in restored {
+            state.uploads.push(Upload {
+                path: upload_path(&self.media, &key),
+                key,
+                name: note.name,
+                mime: note.mime,
+                size: note.size,
+                width: note.width,
+                height: note.height,
+                blurhash: note.blurhash,
+                caption: note.caption,
+                reply_to: note.reply_to.map(MessageId),
+                timestamp_ms: note.timestamp_ms,
+                failed: true,
+                task: None,
+            });
+        }
+    }
+
+    /// Lets a file on its way go: its copy (unless already moved on), its note, its hold.
+    async fn forget_upload(&self, key: &str) {
+        let _ = tokio::fs::remove_file(upload_path(&self.media, key)).await;
+        let _ = tokio::fs::remove_file(upload_note(&self.media, key)).await;
+        release_upload(key);
+    }
+
+    /// Refuses a file the server won't take before anything is copied or uploaded.
+    fn check_upload(&self, size: u64) -> Result<()> {
+        let server = self.account.server_info();
+        if server.upload_service.is_none() {
+            // Every server lists disco#info once asked: until then, it's only not reachable yet.
+            let asked = server.features.iter().any(|f| f == "http://jabber.org/protocol/disco#info");
+            return Err(if asked { XeniaError::FilesUnavailable } else { XeniaError::ServerUnreachable });
+        }
+        match server.upload_max_bytes {
+            Some(max_bytes) if size > max_bytes => Err(XeniaError::FileTooLarge { max_bytes }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Uploads a queued file and sends it, showing it as sending meanwhile. A failure worth
+    /// trying again leaves the row failed; one that isn't removes it and is returned.
+    async fn run_upload(self: &Arc<Self>, key: &str) -> Result<()> {
+        let task = {
+            let mut state = self.state.locked();
+            let upload = state.uploads.iter_mut().find(|u| u.key == key).ok_or(XeniaError::NotFound)?;
+            if upload.task.as_ref().is_some_and(|t| !t.is_finished()) {
+                return Ok(());
+            }
+            let shared = Arc::clone(self);
+            let owned = key.to_owned();
+            let task = crate::runtime::spawn(async move { shared.upload_and_send(&owned).await });
+            upload.failed = false;
+            upload.task = Some(task.abort_handle());
+            task
+        };
+        self.dirty.notify_one();
+        let outcome = match task.await {
+            Ok(outcome) => outcome,
+            // Deleted while it uploaded.
+            Err(error) if error.is_cancelled() => return Ok(()),
+            Err(error) => Err(XeniaError::generic(error)),
+        };
+        let Err(error) = outcome else { return Ok(()) };
+        tracing::info!("An XMPP file wasn't sent: {error}");
+        let removed = {
+            let mut state = self.state.locked();
+            let at = state.uploads.iter().position(|u| u.key == key);
+            match at {
+                Some(at) if is_final(&error) => Some(state.uploads.remove(at)),
+                Some(at) => {
+                    state.uploads[at].failed = true;
+                    state.uploads[at].task = None;
+                    None
+                }
+                None => None,
+            }
+        };
+        self.dirty.notify_one();
+        match removed {
+            Some(upload) => {
+                self.forget_upload(&upload.key).await;
+                Err(error)
+            }
+            None if is_final(&error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    async fn upload_and_send(&self, key: &str) -> Result<()> {
+        let (path, name, mime, caption, reply_to, size) = {
+            let state = self.state.locked();
+            let u = state.uploads.iter().find(|u| u.key == key).ok_or(XeniaError::NotFound)?;
+            (u.path.clone(), u.name.clone(), u.mime.clone(), u.caption.clone(), u.reply_to, u.size)
+        };
+        // Right after launch the server may not have said yet that it takes files: that's no
+        // reason to give the file up.
+        self.check_upload(size)?;
+        let encrypted = self.account.encryption_state(&self.jid).await.map_err(convert::error)?.is_on();
+        let attachment = if encrypted {
+            self.account.upload_file_encrypted(&path, &name, &mime).await
+        } else {
+            self.account.upload_file(&path, &name, &mime).await
+        }
+        .map_err(convert::error)?;
+        let url = attachment.url.clone();
+        let options = SendOptions { reply_to, attachment: Some(attachment) };
+        let sent = self
+            .account
+            .send_message(&self.jid, caption.as_deref().unwrap_or_default(), options)
+            .await
+            .map_err(|e| self.fail(e))?;
+        // Already here: my own photo shows from this copy rather than downloading again.
+        let _ = tokio::fs::rename(&path, self.media.join(super::download_name(&url))).await;
+        self.forget_upload(key).await;
+        {
+            let mut state = self.state.locked();
+            state.uploads.retain(|u| u.key != key);
+            state.messages.insert(sent.id, sent);
+        }
+        self.dirty.notify_one();
+        Ok(())
+    }
+
+    /// Stops a file on its way and forgets it.
+    async fn cancel_upload(&self, key: &str) -> Result<()> {
+        let upload = {
+            let mut state = self.state.locked();
+            let at = state.uploads.iter().position(|u| u.key == key).ok_or(XeniaError::NotFound)?;
+            state.uploads.remove(at)
+        };
+        if let Some(task) = &upload.task {
+            task.abort();
+        }
+        self.dirty.notify_one();
+        self.forget_upload(&upload.key).await;
+        Ok(())
+    }
+
     /// Uploads a file (encrypted when the conversation is) and sends it with its caption.
     async fn send_file(
         &self,
@@ -539,6 +826,18 @@ impl Shared {
         let options = SendOptions { reply_to, attachment: Some(attachment) };
         self.account.send_message(to, caption.unwrap_or_default(), options).await.map(|_| ()).map_err(|e| self.fail(e))
     }
+}
+
+/// Copies a file on its way into the uploads folder, then writes its note: a note always has its
+/// copy.
+async fn keep_upload(media: &Path, key: &str, from: &str, note: &UploadNote) -> Result<()> {
+    tokio::fs::create_dir_all(media.join(UPLOADS)).await?;
+    tokio::fs::copy(from, upload_path(media, key)).await?;
+    let bytes = serde_json::to_vec(note).map_err(XeniaError::generic)?;
+    let draft = media.join(UPLOADS).join(format!("{key}.tmp"));
+    tokio::fs::write(&draft, bytes).await?;
+    tokio::fs::rename(&draft, upload_note(media, key)).await?;
+    Ok(())
 }
 
 fn body_of(message: &ComposedMessage) -> String {
@@ -582,6 +881,9 @@ impl TimelineEngine for XmppTimeline {
     }
 
     async fn delete(&self, row_id: String) -> Result<()> {
+        if let Some(key) = convert::parse_upload_row(&row_id) {
+            return self.shared.cancel_upload(key).await;
+        }
         let id = parse_row_id(&row_id).ok_or(XeniaError::NotFound)?;
         self.shared.account.retract_message(id).await.map_err(|e| self.shared.fail(e))
     }
@@ -599,6 +901,9 @@ impl TimelineEngine for XmppTimeline {
     }
 
     async fn retry(&self, row_id: String) -> Result<()> {
+        if let Some(key) = convert::parse_upload_row(&row_id) {
+            return self.shared.run_upload(key).await;
+        }
         let id = parse_row_id(&row_id).ok_or(XeniaError::NotFound)?;
         self.shared.account.retry_message(id).await.map(|_| ()).map_err(|e| self.shared.fail(e))
     }
@@ -648,10 +953,48 @@ impl TimelineEngine for XmppTimeline {
 
     async fn send_attachment(&self, attachment: Attachment, reply_to: Option<String>) -> Result<()> {
         let shared = &self.shared;
-        let reply_to = reply_to.as_deref().and_then(parse_row_id);
-        let path = PathBuf::from(&attachment.path);
-        let caption = attachment.caption.as_deref().map(str::trim).filter(|c| !c.is_empty());
-        shared.send_file(&shared.jid, &path, &attachment.filename, &attachment.mimetype, caption, reply_to).await
+        let size = tokio::fs::metadata(&attachment.path).await?.len();
+        shared.check_upload(size)?;
+        // The app removes its file once this returns: what's retried is a copy of its own.
+        let key = uuid::Uuid::new_v4().simple().to_string();
+        hold_upload(&key);
+        let timestamp_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or_default();
+        let note = UploadNote {
+            conversation: shared.jid.to_string(),
+            name: attachment.filename,
+            mime: attachment.mimetype,
+            size,
+            width: attachment.width,
+            height: attachment.height,
+            blurhash: attachment.blurhash,
+            caption: attachment.caption.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty()),
+            reply_to: reply_to.as_deref().and_then(parse_row_id).map(|id| id.0),
+            timestamp_ms,
+        };
+        let path = upload_path(&shared.media, &key);
+        if let Err(error) = keep_upload(&shared.media, &key, &attachment.path, &note).await {
+            shared.forget_upload(&key).await;
+            return Err(error);
+        }
+        shared.state.locked().uploads.push(Upload {
+            key: key.clone(),
+            path,
+            name: note.name,
+            mime: note.mime,
+            size,
+            width: note.width,
+            height: note.height,
+            blurhash: note.blurhash,
+            caption: note.caption,
+            reply_to: note.reply_to.map(MessageId),
+            timestamp_ms,
+            failed: false,
+            task: None,
+        });
+        shared.run_upload(&key).await
     }
 
     async fn forward(&self, row_id: String, to_id: String) -> Result<()> {
@@ -662,7 +1005,13 @@ impl TimelineEngine for XmppTimeline {
             // Downloaded and uploaded again: an encrypted file's key must never travel in the
             // clear, and the target may not be encrypted.
             Some(file) => {
-                let path = super::download(&shared.account, &convert::file_handle(message.id), &shared.media).await?;
+                let path = super::download(
+                    &shared.account,
+                    &convert::file_handle(message.id),
+                    &shared.media,
+                    super::MAX_DOWNLOAD_BYTES,
+                )
+                .await?;
                 let name = file.name.clone().unwrap_or_else(|| "file".into());
                 let mime = file.mime.clone().unwrap_or_else(|| "application/octet-stream".into());
                 let caption = message.body.as_deref().filter(|b| *b != file.url);

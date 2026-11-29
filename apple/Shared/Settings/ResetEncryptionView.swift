@@ -16,20 +16,19 @@ struct ResetEncryptionView: View {
 
     var body: some View {
         #if os(macOS)
-        // A Mac sheet: the hero names it, so no title band; Cancel sits at the bottom.
+        // The hero names it, so no header; a new key's own Done closes it.
         VStack(spacing: 0) {
             form
+                .macSheetForm()
             if newKey == nil {
-                Divider()
-                HStack {
-                    Spacer()
-                    Button("Cancel") { dismiss() }
-                        .keyboardShortcut(.cancelAction)
+                MacSheetBar(followsForm: true) {
+                    EmptyView()
+                } actions: {
+                    SheetCancelButton { dismiss() }
                 }
-                .padding(Theme.Spacing.l)
             }
         }
-        .frame(width: 520, height: 560)
+        .macSheetSize(width: 500)
         .errorAlert("Couldn’t Reset Encryption", message: $error)
         .interactiveDismissDisabled(working || newKey != nil)
         #else

@@ -8,6 +8,7 @@
 
 mod actions;
 mod events;
+mod find;
 mod lists;
 mod settings;
 
@@ -25,7 +26,7 @@ use crate::{
     encryption::EncryptionStatus,
     error::{Result, XeniaError},
     ids::{AccountId, ConversationRef, Network},
-    lists::ListState,
+    lists::ListChange,
     models::{Account, ConnectionState},
     network::{AccountCapabilities, NetworkAccount},
     notifications::IncomingMessage,
@@ -46,10 +47,11 @@ pub trait MessengerListener: Send + Sync {
     /// Every account, in order, whenever anything about one changes (its session, connection,
     /// name, photo, category). Identical lists aren't sent twice.
     fn on_accounts_changed(&self, accounts: Vec<AccountInfo>);
-    /// Every list, worked out for the current `ListQuery`. Sent when anything in one changes,
-    /// coalesced to one call per burst. Lists whose `fingerprint` didn't change needn't be
-    /// assigned again.
-    fn on_list_changed(&self, state: ListState);
+    /// Every list, worked out for the current `ListQuery`, as what changed since the last call:
+    /// apply each in order to get the `ListState` it stands for. Sent when anything in a list
+    /// changes, coalesced to a few calls a second in a burst. Lists whose `fingerprint` didn't
+    /// change needn't be assigned again.
+    fn on_lists_changed(&self, change: ListChange);
     /// A message that deserves a notification on this device.
     fn on_incoming_message(&self, message: IncomingMessage);
     /// Matrix: an account's chat backup or this device's verification changed.
@@ -324,6 +326,22 @@ impl Messenger {
     pub async fn contact_link(&self, account_id: AccountId) -> Result<String> {
         let engine = self.engine(&account_id)?;
         run(async move { engine.contact_link().await }).await
+    }
+
+    /// The password kept for an XMPP account (to offer it to the person's other devices), or
+    /// `None` for an account of another network or without one.
+    pub async fn xmpp_password(&self, account_id: AccountId) -> Option<String> {
+        let secrets = Arc::clone(&self.secrets);
+        run(async move {
+            tokio::task::spawn_blocking(move || {
+                let jid = crate::networks::xmpp::session::saved(secrets.as_ref(), &account_id)?.jid()?;
+                secrets.load(xenia_xmpp::AccountConfig::password_key_for(&jid))
+            })
+            .await
+            .ok()
+            .flatten()
+        })
+        .await
     }
 
     /// The Matrix side of an account (verification, backups, sessions, threads, the room
@@ -658,7 +676,7 @@ impl Messenger {
             address,
             server: profile.map(|p| p.homeserver.clone()).or_else(|| record.server.clone()),
             display_name,
-            avatar_url: profile.and_then(|p| p.avatar_url.clone()),
+            avatar_url: profile.map_or_else(|| record.avatar_url.clone(), |p| p.avatar_url.clone()),
             device_id: profile.map(|p| p.device_id.clone()).filter(|d| !d.is_empty()),
             state: slot.state,
             connection: slot.connection,

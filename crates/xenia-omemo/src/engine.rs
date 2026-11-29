@@ -130,6 +130,9 @@ pub(crate) struct Engine {
     heartbeats: LruCache<(DeviceAddress, Version), Vec<u8>>,
     new_sessions: LruCache<BareJid, Window>,
     rebuilds: LruCache<BareJid, Window>,
+    /// OMEMO 0.3 sessions to build anew from the device's bundle on the next message. The old
+    /// session is archived rather than deleted, so messages still on their way under it decrypt.
+    rebuilding: LruCache<DeviceAddress, ()>,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
@@ -184,6 +187,7 @@ impl Engine {
             heartbeats: LruCache::new(RECENT),
             new_sessions: LruCache::new(RECENT),
             rebuilds: LruCache::new(RECENT),
+            rebuilding: LruCache::new(RECENT),
             shutdown: None,
         };
         engine.maintain()?;
@@ -375,6 +379,9 @@ impl Engine {
                 Some((Trust::Undecided, fingerprint)) => {
                     plan.skipped.push(SkippedDevice { device, version, reason: SkipReason::Undecided { fingerprint } })
                 }
+                _ if version == Version::V03 && self.rebuilding.contains(&device) => {
+                    plan.need_bundle.push((device, version))
+                }
                 _ if self.has_usable_session(&device, version, now)? => plan.ready.push((device, version)),
                 _ => plan.need_bundle.push((device, version)),
             }
@@ -449,7 +456,13 @@ impl Engine {
                 Ok(None) => Some(SkipReason::BundleUnavailable),
                 Ok(Some(bundle)) => {
                     let built = match (&bundle, version) {
-                        (AnyBundle::V03(bundle), Version::V03) => self.build_session(&device, bundle, now).await?,
+                        (AnyBundle::V03(bundle), Version::V03) => {
+                            let built = self.build_session(&device, bundle, now).await?;
+                            if built.is_ok() {
+                                self.rebuilding.pop(&device);
+                            }
+                            built
+                        }
                         (AnyBundle::V2(bundle), Version::V2) => self.build_session_v2(&device, bundle)?,
                         _ => Err(SkipReason::InvalidBundle("bundle of the other OMEMO version".to_owned())),
                     };
@@ -607,8 +620,10 @@ impl Engine {
         }
     }
 
-    /// Forgets the session so the next message builds a fresh one, unless this device
-    /// was rebuilt within the cooldown. Returns whether the rebuild should go ahead.
+    /// Has the next message build a fresh session, unless this device was rebuilt within the
+    /// cooldown. Returns whether the rebuild should go ahead. An OMEMO 0.3 session is kept as
+    /// an archived state of the new one: deleting it made every message the other device had
+    /// already sent under it undecryptable, and each of those asked for another rebuild.
     pub fn prepare_rebuild(&mut self, device: &DeviceAddress, version: Version) -> Result<bool> {
         let now = Instant::now();
         let key = (device.clone(), version);
@@ -623,7 +638,9 @@ impl Engine {
             return Ok(false);
         }
         match version {
-            Version::V03 => self.store.delete_session(device.jid.as_str(), device.device_id)?,
+            Version::V03 => {
+                self.rebuilding.put(device.clone(), ());
+            }
             Version::V2 => self.store.delete_session_v2(device.jid.as_str(), device.device_id)?,
         }
         self.last_rebuild.put(key, now);

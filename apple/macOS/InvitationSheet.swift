@@ -17,17 +17,14 @@ struct CodeSheet: View {
     @State private var problem: String?
 
     var body: some View {
-        VStack(spacing: 0) {
+        MacSheet(width: 420) {
+            MacSheetHeader(OnboardingCopy.useInvitationTitle)
             VStack(spacing: Theme.Spacing.l) {
                 dropWell
-                HStack(spacing: Theme.Spacing.s) {
-                    TextField(OnboardingCopy.linkPrompt, text: $text)
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        .onSubmit(openText)
-                    Button(OnboardingCopy.open, action: openText)
-                        .disabled(OnboardingRoute.parse(text) == nil)
-                }
+                TextField(OnboardingCopy.linkPrompt, text: $text)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .onSubmit(openText)
                 if let problem {
                     Text(problem)
                         .font(.callout)
@@ -37,21 +34,17 @@ struct CodeSheet: View {
                         .transition(.opacity)
                 }
             }
-            .padding(Theme.Spacing.xl)
+            .padding(.horizontal, MacSheetMetrics.margin)
+            .padding(.top, Theme.Spacing.xs)
             .animation(Theme.Motion.contentFade, value: problem)
-            Divider()
-            HStack {
-                Button(OnboardingCopy.chooseImage) { isChoosing = true }
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button(OnboardingCopy.open, action: openText)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(OnboardingRoute.parse(text) == nil)
-            }
-            .padding(Theme.Spacing.l)
+        } leading: {
+            Button(OnboardingCopy.chooseImage) { isChoosing = true }
+        } actions: {
+            SheetCancelButton { dismiss() }
+            Button(OnboardingCopy.open, action: openText)
+                .sheetPrimaryAction()
+                .disabled(OnboardingRoute.parse(text) == nil)
         }
-        .frame(width: 420)
         .onChange(of: text) { problem = nil }
         // ⌘V with nothing else taking it: a copied link or a copied picture of a code.
         .onPasteCommand(of: [.plainText, .url, .png, .tiff, .image]) { _ in pasteFromPasteboard() }

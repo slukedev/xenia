@@ -318,7 +318,13 @@ private struct Pin: View {
     /// How far the bubble comes down over the photo: its top part, clear of the face.
     private nonisolated static let bubbleOverlap = avatar * 0.38
 
+    /// The selection ring: concentric with the photo, a clear gap between them.
+    private nonisolated static let ringGap: CGFloat = 2.5
+    private nonisolated static let ringWidth: CGFloat = 2.5
+    private nonisolated static let badge = avatar * 0.3
+
     @Environment(AppModel.self) private var model
+    @Environment(\.showsAccountBadges) private var showsAccountBadges
 
     private var shown: ShownConversation { model.shown(room) }
 
@@ -339,11 +345,21 @@ private struct Pin: View {
         Button(action: action) {
             VStack(spacing: Theme.Spacing.xs + 2) {
                 ConversationAvatar(room: room, size: Self.avatar)
-                    .padding(3)
+                    .environment(\.showsAccountBadges, false)
+                    .padding(Self.ringGap + Self.ringWidth)
                     .overlay {
                         // Selected on the Mac: ringed in the accent, as Messages rings a pin.
-                        AvatarShape(isRoom: room.isRoom)
-                            .strokeInside(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear), lineWidth: 2.5)
+                        if isSelected {
+                            AvatarRing(isRoom: room.isRoom, photo: Self.avatar, gap: Self.ringGap, lineWidth: Self.ringWidth)
+                                .stroke(.tint, lineWidth: Self.ringWidth)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        // Over the ring at its lower right, cut out of it, as Messages badges a photo.
+                        if showsAccountBadges, let account = model.account(room.accountId) {
+                            AccountBadge(tint: account.tint, symbol: account.symbolName, side: Self.badge)
+                                .offset(x: Self.badgeOffset(isRoom: room.isRoom), y: Self.badgeOffset(isRoom: room.isRoom))
+                        }
                     }
                     .overlay(alignment: .top) {
                         // The newest message, floating over the photo until it's read, as
@@ -363,7 +379,6 @@ private struct Pin: View {
                     }
                     Text(room.name)
                         .font(Self.nameFont.weight(shown.isUnread ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -378,6 +393,36 @@ private struct Pin: View {
         .accessibilityLabel(Text(accessibilityLabel))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityHint(Text("Pinned. Opens the conversation."))
+    }
+}
+
+extension Pin {
+    /// Moves the badge from the frame's corner onto the ring's line at 45 degrees.
+    nonisolated static func badgeOffset(isRoom: Bool) -> CGFloat {
+        let frame = avatar + 2 * (ringGap + ringWidth)
+        let radius = AvatarRing.cornerRadius(isRoom: isRoom, photo: avatar, gap: ringGap, lineWidth: ringWidth, frame: frame)
+        let onRing = frame - ringWidth / 2 - radius * (1 - 0.7071)
+        let badgeWidth = badge * 1.2
+        return onRing - (frame - badgeWidth / 2)
+    }
+}
+
+/// A ring around a photo, its line `gap` clear of the photo's edge, its corners concentric with
+/// a room's rounded square.
+nonisolated struct AvatarRing: Shape {
+    var isRoom: Bool
+    var photo: CGFloat
+    var gap: CGFloat
+    var lineWidth: CGFloat
+
+    static func cornerRadius(isRoom: Bool, photo: CGFloat, gap: CGFloat, lineWidth: CGFloat, frame: CGFloat) -> CGFloat {
+        isRoom ? photo * 0.25 + gap + lineWidth / 2 : frame / 2 - lineWidth / 2
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let line = rect.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        let radius = Self.cornerRadius(isRoom: isRoom, photo: photo, gap: gap, lineWidth: lineWidth, frame: rect.width)
+        return RoundedRectangle(cornerRadius: radius, style: isRoom ? .continuous : .circular).path(in: line)
     }
 }
 
@@ -548,9 +593,3 @@ private struct EnclosingTableReader: NSViewRepresentable {
 }
 #endif
 
-private extension Shape {
-    /// A border drawn inside the shape's frame.
-    func strokeInside(_ style: AnyShapeStyle, lineWidth: CGFloat) -> some View {
-        stroke(style, lineWidth: lineWidth).padding(lineWidth / 2)
-    }
-}

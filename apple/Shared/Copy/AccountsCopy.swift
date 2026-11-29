@@ -16,9 +16,16 @@ enum AccountsCopy {
 
     static let accounts = String(localized: "Accounts")
     static let addAccount = String(localized: "Add Account")
+    static let addAccountEllipsis = String(localized: "Add Account…")
     static let account = String(localized: "Account")
     static let welcomeTitle = String(localized: "Xenia")
     static let name = String(localized: "Name")
+    /// The name an account goes by in Xenia, as Mail calls an account's own name.
+    static let accountDescription = String(localized: "Description", comment: "The name an account goes by in Xenia only")
+    static let profile = String(localized: "Profile")
+    static let profileFooter = String(localized: "People you chat with see this name and photo.")
+    static let inXenia = String(localized: "In Xenia", comment: "Settings for how an account looks in Xenia, seen only by you")
+    static let inXeniaFooter = String(localized: "Only you see these.")
     static let color = String(localized: "Color")
     static let symbol = String(localized: "Symbol")
     static let address = String(localized: "Address")
@@ -26,6 +33,7 @@ enum AccountsCopy {
     static let server = String(localized: "Server")
     static let signIn = String(localized: "Sign In")
     static let signInAgain = String(localized: "Sign In Again")
+    static let signingIn = String(localized: "Signing In…")
     static let removeAccount = String(localized: "Remove Account")
     static let remove = String(localized: "Remove")
     static let chooseAccount = String(localized: "Choose Account")
@@ -66,9 +74,14 @@ enum AccountsCopy {
         String(localized: "Remove “\(account)”?")
     }
 
-    static let removeMessage = String(
-        localized: "Its conversations and keys leave this device. Other accounts stay as they are."
-    )
+    static let removeEverywhere = String(localized: "Remove from All Devices")
+    static let removeEverywhereMessage = String(localized: "It’s removed from all your devices.")
+
+    static func removeMessage(isOnly: Bool) -> String {
+        isOnly
+            ? String(localized: "Its conversations and keys leave this device.")
+            : String(localized: "Its conversations and keys leave this device. Other accounts stay as they are.")
+    }
 
     /// The banner on an account that needs signing in again.
     static func signedOutTitle(_ account: String?) -> String {
@@ -80,6 +93,7 @@ enum AccountsCopy {
         switch reason {
         case .sessionRevoked?: String(localized: "This device was signed out from another one.")
         case .restoreFailed?: String(localized: "Xenia couldn’t open this account.")
+        case .keysChanged?: String(localized: "This device’s encryption keys don’t match. Sign in again to fix it.")
         case nil: String(localized: "Sign in again to get new messages.")
         }
     }
@@ -156,6 +170,26 @@ enum AccountsCopy {
     static let chats = String(localized: "Chats")
     static let rooms = String(localized: "Rooms")
     static let markAllRead = String(localized: "Mark All as Read")
+    static let accountSettings = String(localized: "Account Settings…")
+
+    /// A list's subtitle when it gathers several accounts: "3 Accounts".
+    static func accountCount(_ count: Int) -> String {
+        String(localized: "\(count) Accounts", comment: "How many accounts a list gathers")
+    }
+
+    static let editCategories = String(localized: "Edit Categories…")
+    static let signInAgainEllipsis = String(localized: "Sign In Again…")
+    static let removeAccountEllipsis = String(localized: "Remove Account…")
+
+    /// VoiceOver, on a sidebar row: its unread count, a mention, and any trouble.
+    static func sidebarValue(unread: Int, mentioned: Bool, status: String?) -> String {
+        var parts: [String] = []
+        if let status { parts.append(status) }
+        if unread > 0 { parts.append(self.unread(unread)) }
+        if mentioned { parts.append(String(localized: "Mentions you")) }
+        return parts.formatted(.list(type: .and, width: .narrow))
+    }
+
     static let filter = String(localized: "Filter")
     static let clearFilter = String(localized: "Clear Filter")
 

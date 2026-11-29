@@ -143,6 +143,9 @@ pub(crate) mod tests {
             draft: None,
             last_send_state: None,
             renames_only_for_me: false,
+            inviter_id: None,
+            has_threads: false,
+            join_failed: false,
         }
     }
 

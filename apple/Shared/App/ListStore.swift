@@ -85,6 +85,45 @@ extension ListQuery {
     nonisolated var isPlain: Bool { filter == .all && kind == nil && text.trimmingCharacters(in: .whitespaces).isEmpty }
 }
 
+/// The core's list changes turned back into whole lists: each summary is kept once, and a list
+/// whose fingerprint didn't change is the one from before.
+nonisolated struct ListMirror: Sendable {
+    private var summaries: [UInt32: ConversationSummary] = [:]
+    private var last: ListState?
+
+    init() {}
+
+    mutating func apply(_ change: ListChange) -> ListState {
+        for slot in change.removed { summaries[slot] = nil }
+        for item in change.summaries { summaries[item.slot] = item.summary }
+        let accounts = Dictionary((last?.accounts ?? []).map { ($0.accountId, $0.list) }, uniquingKeysWith: { first, _ in first })
+        let categories = Dictionary((last?.categories ?? []).map { ($0.categoryId, $0.list) }, uniquingKeysWith: { first, _ in first })
+        let state = ListState(
+            revision: change.revision,
+            isLoaded: change.isLoaded,
+            query: change.query,
+            together: list(change.together, before: last?.together),
+            accounts: change.accounts.map {
+                AccountList(accountId: $0.accountId, isLoaded: $0.isLoaded, list: list($0.list, before: accounts[$0.accountId]))
+            },
+            categories: change.categories.map {
+                CategoryList(categoryId: $0.categoryId, list: list($0.list, before: categories[$0.categoryId]))
+            }
+        )
+        last = state
+        return state
+    }
+
+    private func list(_ shape: ListShape, before: ConversationList?) -> ConversationList {
+        if let before, before.fingerprint == shape.fingerprint { return before }
+        func rows(_ slots: [UInt32]) -> [ConversationSummary] { slots.compactMap { summaries[$0] } }
+        return ConversationList(
+            fingerprint: shape.fingerprint, pins: rows(shape.pins), rows: rows(shape.rows), archived: rows(shape.archived),
+            archive: shape.archive, showsArchiveRow: shape.showsArchiveRow, unread: shape.unread
+        )
+    }
+}
+
 /// Every conversation the lists have shown, by reference, worked out where the lists arrive (off
 /// the main thread) so the app looks one up without searching.
 ///
@@ -95,6 +134,8 @@ nonisolated struct ConversationDirectory: Sendable {
     private(set) var byRef: [ConversationRef: ConversationSummary] = [:]
     /// Every known conversation, newest activity first, as the merged list orders them.
     private(set) var ordered: [ConversationSummary] = []
+    /// The plain list this was made from: the same one again changes nothing.
+    private var plainFingerprint: UInt64?
 
     init() {}
 
@@ -103,9 +144,11 @@ nonisolated struct ConversationDirectory: Sendable {
     /// The directory after `state`, and what changed against the one before.
     func updated(with state: ListState) -> (ConversationDirectory, Changes) {
         let together = state.together
+        if state.query.isPlain, plainFingerprint == together.fingerprint { return (self, Changes()) }
         let incoming = together.pins + together.rows + together.archived
         var next = ConversationDirectory()
         if state.query.isPlain {
+            next.plainFingerprint = together.fingerprint
             next.byRef = Dictionary(incoming.map { ($0.ref, $0) }, uniquingKeysWith: { first, _ in first })
             next.ordered = Self.newestFirst(incoming)
         } else {

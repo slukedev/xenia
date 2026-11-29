@@ -21,32 +21,24 @@ struct ReportSheet: View {
 
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: Theme.Spacing.m) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                Text("Report Message")
-                    .font(.title2.bold())
-                Text(explanation)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        MacSheet {
+            MacSheetHeader("Report Message", subtitle: explanation)
+            VStack(alignment: .leading, spacing: Theme.Spacing.m) {
+                TextField("Reason (Optional)", text: $reason, axis: .vertical)
+                    .lineLimit(3...6)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($reasonFocused)
+                Toggle("Block \(message.senderName)", isOn: $alsoBlock)
             }
-            TextField("Reason (Optional)", text: $reason, axis: .vertical)
-                .lineLimit(3...6)
-                .textFieldStyle(.roundedBorder)
-            Toggle("Block \(message.senderName)", isOn: $alsoBlock)
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Report", action: report)
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(isSending)
-            }
-            .padding(.top, Theme.Spacing.s)
+            .padding(.horizontal, MacSheetMetrics.margin)
+            .padding(.top, Theme.Spacing.xs)
+        } actions: {
+            SheetCancelButton { dismiss() }
+            Button("Report", action: report)
+                .sheetPrimaryAction()
+                .disabled(isSending)
         }
-        .padding(Theme.Spacing.xl)
-        .frame(width: 420)
+        .defaultFocus($reasonFocused, true)
         .errorAlert("Couldn’t Report the Message", message: $error)
         #else
         NavigationStack {

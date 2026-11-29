@@ -6,6 +6,7 @@
 
 pub(crate) mod rules;
 pub(crate) mod summary;
+pub(crate) mod threaded;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -54,6 +55,9 @@ pub(crate) const LIST_TIMELINE_LIMIT: u32 = 10;
 const LOOK_BACKS_AT_ONCE: usize = 4;
 /// Look-backs a session starts at most, retries included, however many rooms are quiet.
 const MAX_LOOK_BACKS: usize = 200;
+/// Summaries built at once. A first sync, or a change to every room (push rules, my name),
+/// asks for hundreds; more at once only queue on the same stores.
+const REFRESHES_AT_ONCE: usize = 8;
 
 #[derive(Default)]
 struct State {
@@ -71,6 +75,10 @@ struct State {
     look_backs_started: usize,
     modes: HashMap<String, RoomNotificationMode>,
     loaded: bool,
+    /// The server said there are rooms, so an empty list isn't done yet (unless they all turn
+    /// out to be hidden: then `waited_for_rooms` lets it be empty).
+    expects_rooms: bool,
+    waited_for_rooms: bool,
     snapshot: Arc<Vec<ConversationSummary>>,
     /// Whether the last published snapshot was sent as loaded, so the change to loaded publishes.
     published_loaded: bool,
@@ -84,10 +92,24 @@ pub(crate) struct RoomListHub {
     dirty: Arc<Notify>,
     tasks: Mutex<Vec<TaskGuard>>,
     look_backs: Arc<Semaphore>,
+    refreshes: Arc<Semaphore>,
     /// Look-backs under way, by room: stopping the list cancels them.
     look_back_tasks: Mutex<HashMap<String, TaskGuard>>,
     /// Signed out: refreshes already under way finish quietly, announcing nothing.
     stopped: AtomicBool,
+    /// Learns which rooms have threads from sync; removed when the list stops.
+    thread_handler: Mutex<Option<matrix_sdk::event_handler::EventHandlerHandle>>,
+}
+
+/// How long a list the server says has rooms may stay empty before it counts as empty (every
+/// room hidden: spaces, rooms replaced by a newer version).
+const EMPTY_LIST_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the list can say it has finished loading: an empty one only when the server says
+/// there's nothing, or once the rooms it promised had time to arrive. Until then the app shows
+/// the list loading, never "No Conversations Yet".
+fn is_settled(rooms: usize, expects_rooms: bool, waited_for_rooms: bool) -> bool {
+    rooms > 0 || !expects_rooms || waited_for_rooms
 }
 
 impl RoomListHub {
@@ -98,8 +120,10 @@ impl RoomListHub {
             dirty: Arc::new(Notify::new()),
             tasks: Mutex::default(),
             look_backs: Arc::new(Semaphore::new(LOOK_BACKS_AT_ONCE)),
+            refreshes: Arc::new(Semaphore::new(REFRESHES_AT_ONCE)),
             look_back_tasks: Mutex::default(),
             stopped: AtomicBool::new(false),
+            thread_handler: Mutex::default(),
         })
     }
 
@@ -136,8 +160,21 @@ impl RoomListHub {
             let _loading = TaskGuard::spawn(async move {
                 let mut loading = loading;
                 loop {
-                    if matches!(loading.get(), RoomListLoadingState::Loaded { .. }) {
-                        loading_hub.state.locked().loaded = true;
+                    if let RoomListLoadingState::Loaded { maximum_number_of_rooms } = loading.get() {
+                        let expects_rooms = maximum_number_of_rooms.is_some_and(|n| n > 0);
+                        {
+                            let mut state = loading_hub.state.locked();
+                            state.loaded = true;
+                            state.expects_rooms = expects_rooms;
+                        }
+                        if expects_rooms {
+                            let hub = Arc::clone(&loading_hub);
+                            spawn(async move {
+                                tokio::time::sleep(EMPTY_LIST_WAIT).await;
+                                hub.state.locked().waited_for_rooms = true;
+                                hub.dirty.notify_one();
+                            });
+                        }
                         loading_hub.dirty.notify_one();
                     }
                     if loading.next().await.is_none() {
@@ -244,6 +281,11 @@ impl RoomListHub {
         };
         let hub = Arc::clone(self);
         spawn(async move {
+            let Ok(_permit) = hub.refreshes.acquire().await else { return };
+            // A newer refresh of the same room came in while this one waited.
+            if hub.state.locked().reads.get(&id) != Some(&seq) {
+                return;
+            }
             let needs_draft = !hub.state.locked().drafts_loaded.contains(&id);
             if needs_draft {
                 let draft = room.load_composer_draft(None).await.ok().flatten().map(|d| d.plain_text);
@@ -264,6 +306,7 @@ impl RoomListHub {
                 my_name: &my_name,
                 mode,
                 draft,
+                has_threads: hub.core.threaded.contains(&id),
             };
             let mut summary = build_summary(&room, cx).await;
             let is_edit = latest_is_edit(&room);
@@ -351,6 +394,32 @@ impl RoomListHub {
         }
     }
 
+    /// A room's first thread reply (from sync) brings its Threads button.
+    pub(crate) fn watch_thread_replies(self: &Arc<Self>, client: &matrix_sdk::Client) {
+        use matrix_sdk::ruma::{events::AnySyncTimelineEvent, serde::Raw};
+        // Weak: the client keeps its handlers, and the hub keeps the client.
+        let hub = Arc::downgrade(self);
+        let handle = client.add_event_handler(move |event: Raw<AnySyncTimelineEvent>, room: Room| {
+            let hub = hub.clone();
+            async move {
+                if !threaded::is_thread_reply(&event) {
+                    return;
+                }
+                if let Some(hub) = hub.upgrade() {
+                    hub.learn_threads(room.room_id().as_str()).await;
+                }
+            }
+        });
+        *self.thread_handler.locked() = Some(handle);
+    }
+
+    /// The room has threads: remembered, and its summary says so.
+    pub(crate) async fn learn_threads(self: &Arc<Self>, room_id: &str) {
+        if self.core.threaded.learn(&self.core.client, room_id).await {
+            self.refresh(room_id);
+        }
+    }
+
     /// Rebuilds one room's summary by ID, if it's in the list.
     pub(crate) fn refresh(self: &Arc<Self>, room_id: &str) {
         let room = self.state.locked().rooms.iter().find(|r| r.room_id().as_str() == room_id).cloned();
@@ -362,13 +431,19 @@ impl RoomListHub {
     fn publish(&self) {
         let (snapshot, loaded) = {
             let mut state = self.state.locked();
-            let rooms: Vec<ConversationSummary> =
-                state.rooms.iter().filter_map(|room| state.summaries.get(room.room_id().as_str()).cloned()).collect();
+            let current = || state.rooms.iter().filter_map(|room| state.summaries.get(room.room_id().as_str()));
+            let count = current().count();
             // Loaded means every room has its summary, so an empty list really is empty.
-            let loaded = state.loaded && rooms.len() == state.rooms.len();
-            if state.published && rooms == *state.snapshot && state.published_loaded == loaded {
+            let loaded = state.loaded
+                && count == state.rooms.len()
+                && is_settled(count, state.expects_rooms, state.waited_for_rooms);
+            // A summary's version changes with its content, so comparing versions is enough.
+            let unchanged = count == state.snapshot.len()
+                && current().zip(state.snapshot.iter()).all(|(a, b)| a.id == b.id && a.version == b.version);
+            if state.published && unchanged && state.published_loaded == loaded {
                 return;
             }
+            let rooms: Vec<ConversationSummary> = current().cloned().collect();
             state.published = true;
             state.published_loaded = loaded;
             state.snapshot = Arc::new(rooms);
@@ -404,6 +479,9 @@ impl RoomListHub {
         self.stopped.store(true, Ordering::Relaxed);
         self.tasks.locked().clear();
         self.look_back_tasks.locked().clear();
+        if let Some(handle) = self.thread_handler.locked().take() {
+            self.core.client.remove_event_handler(handle);
+        }
     }
 }
 
@@ -416,4 +494,17 @@ impl Drop for RoomListHub {
 /// The room's view of the client's event cache, unless the client was built without one.
 pub(crate) async fn event_cache(room: &Room) -> Option<(RoomEventCache, Arc<EventCacheDropHandles>)> {
     room.client().event_cache()?.room(room.room_id()).await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_settled;
+
+    #[test]
+    fn a_list_the_server_says_has_rooms_is_not_empty_until_they_arrive() {
+        assert!(!is_settled(0, true, false), "rooms promised, none yet: still loading");
+        assert!(is_settled(3, true, false));
+        assert!(is_settled(0, false, false), "the server says there are none");
+        assert!(is_settled(0, true, true), "every room it had was hidden");
+    }
 }

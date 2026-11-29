@@ -243,6 +243,13 @@ typedef void (*UniffiForeignFutureCompleteVoid)(uint64_t, UniffiForeignFutureRes
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOG_SINK_METHOD0
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_LOG_SINK_METHOD0
+typedef void (*UniffiCallbackInterfaceLogSinkMethod0)(uint64_t, RustBuffer, RustBuffer, RustBuffer, RustBuffer, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_MESSENGER_LISTENER_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_MESSENGER_LISTENER_METHOD0
 typedef void (*UniffiCallbackInterfaceMessengerListenerMethod0)(uint64_t, RustBuffer, void* _Nonnull, 
@@ -333,13 +340,22 @@ typedef void (*UniffiCallbackInterfaceVerificationListenerMethod0)(uint64_t, Rus
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LOG_SINK
+#define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_LOG_SINK
+typedef struct UniffiVTableCallbackInterfaceLogSink {
+    UniffiCallbackInterfaceFree _Nonnull uniffiFree;
+    UniffiCallbackInterfaceClone _Nonnull uniffiClone;
+    UniffiCallbackInterfaceLogSinkMethod0 _Nonnull log;
+} UniffiVTableCallbackInterfaceLogSink;
+
+#endif
 #ifndef UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_MESSENGER_LISTENER
 #define UNIFFI_FFIDEF_V_TABLE_CALLBACK_INTERFACE_MESSENGER_LISTENER
 typedef struct UniffiVTableCallbackInterfaceMessengerListener {
     UniffiCallbackInterfaceFree _Nonnull uniffiFree;
     UniffiCallbackInterfaceClone _Nonnull uniffiClone;
     UniffiCallbackInterfaceMessengerListenerMethod0 _Nonnull onAccountsChanged;
-    UniffiCallbackInterfaceMessengerListenerMethod1 _Nonnull onListChanged;
+    UniffiCallbackInterfaceMessengerListenerMethod1 _Nonnull onListsChanged;
     UniffiCallbackInterfaceMessengerListenerMethod2 _Nonnull onIncomingMessage;
     UniffiCallbackInterfaceMessengerListenerMethod3 _Nonnull onEncryptionChanged;
     UniffiCallbackInterfaceMessengerListenerMethod4 _Nonnull onVerificationRequest;
@@ -514,6 +530,26 @@ uint64_t uniffi_xenia_core_fn_method_matrixaccount_verify_session(uint64_t ptr, 
 uint64_t uniffi_xenia_core_fn_method_matrixaccount_verify_this_device(uint64_t ptr, uint64_t listener
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_CLONE_LOGSINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_CLONE_LOGSINK
+uint64_t uniffi_xenia_core_fn_clone_logsink(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FREE_LOGSINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FREE_LOGSINK
+void uniffi_xenia_core_fn_free_logsink(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_INIT_CALLBACK_VTABLE_LOGSINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_INIT_CALLBACK_VTABLE_LOGSINK
+void uniffi_xenia_core_fn_init_callback_vtable_logsink(const UniffiVTableCallbackInterfaceLogSink* _Nonnull vtable
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_LOGSINK_LOG
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_LOGSINK_LOG
+void uniffi_xenia_core_fn_method_logsink_log(uint64_t ptr, RustBuffer level, RustBuffer target, RustBuffer location, RustBuffer message, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_CLONE_MESSENGER
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_CLONE_MESSENGER
 uint64_t uniffi_xenia_core_fn_clone_messenger(uint64_t handle, RustCallStatus *_Nonnull out_status
@@ -619,6 +655,11 @@ uint64_t uniffi_xenia_core_fn_method_messenger_start(uint64_t ptr
 uint64_t uniffi_xenia_core_fn_method_messenger_update_account(uint64_t ptr, RustBuffer account_id, RustBuffer appearance
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_XMPP_PASSWORD
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_XMPP_PASSWORD
+uint64_t uniffi_xenia_core_fn_method_messenger_xmpp_password(uint64_t ptr, RustBuffer account_id
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_ACCEPT_INVITE
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_ACCEPT_INVITE
 uint64_t uniffi_xenia_core_fn_method_messenger_accept_invite(uint64_t ptr, RustBuffer conversation
@@ -701,7 +742,7 @@ uint64_t uniffi_xenia_core_fn_method_messenger_load_media(uint64_t ptr, RustBuff
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_LOAD_THUMBNAIL
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_LOAD_THUMBNAIL
-uint64_t uniffi_xenia_core_fn_method_messenger_load_thumbnail(uint64_t ptr, RustBuffer account_id, RustBuffer source, uint32_t width_px, uint32_t height_px
+uint64_t uniffi_xenia_core_fn_method_messenger_load_thumbnail(uint64_t ptr, RustBuffer account_id, RustBuffer source, uint32_t width_px, uint32_t height_px, int8_t force
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_MARK_ALL_READ
@@ -814,6 +855,11 @@ uint64_t uniffi_xenia_core_fn_method_messenger_set_notification_mode(uint64_t pt
 uint64_t uniffi_xenia_core_fn_method_messenger_set_pinned(uint64_t ptr, RustBuffer conversation, int8_t pinned
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_START_CONVERSATION
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_START_CONVERSATION
+uint64_t uniffi_xenia_core_fn_method_messenger_start_conversation(uint64_t ptr, RustBuffer account_id, RustBuffer user_ids, RustBuffer name, RustBuffer first_message
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_START_DIRECT_CHAT
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_START_DIRECT_CHAT
 uint64_t uniffi_xenia_core_fn_method_messenger_start_direct_chat(uint64_t ptr, RustBuffer account_id, RustBuffer user_id
@@ -837,6 +883,16 @@ uint64_t uniffi_xenia_core_fn_method_messenger_unblock(uint64_t ptr, RustBuffer 
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_UNREGISTER_PUSH
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_UNREGISTER_PUSH
 uint64_t uniffi_xenia_core_fn_method_messenger_unregister_push(uint64_t ptr, RustBuffer push_key, RustBuffer app_id
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_UPLOAD_LIMIT
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_UPLOAD_LIMIT
+uint64_t uniffi_xenia_core_fn_method_messenger_upload_limit(uint64_t ptr, RustBuffer account_id
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_FIND_CONVERSATION
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_FIND_CONVERSATION
+uint64_t uniffi_xenia_core_fn_method_messenger_find_conversation(uint64_t ptr, RustBuffer account_id, RustBuffer user_ids
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGER_ADD_CATEGORY
@@ -929,9 +985,9 @@ void uniffi_xenia_core_fn_init_callback_vtable_messengerlistener(const UniffiVTa
 void uniffi_xenia_core_fn_method_messengerlistener_on_accounts_changed(uint64_t ptr, RustBuffer accounts, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGERLISTENER_ON_LIST_CHANGED
-#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGERLISTENER_ON_LIST_CHANGED
-void uniffi_xenia_core_fn_method_messengerlistener_on_list_changed(uint64_t ptr, RustBuffer state, RustCallStatus *_Nonnull out_status
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGERLISTENER_ON_LISTS_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGERLISTENER_ON_LISTS_CHANGED
+void uniffi_xenia_core_fn_method_messengerlistener_on_lists_changed(uint64_t ptr, RustBuffer change, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_MESSENGERLISTENER_ON_INCOMING_MESSAGE
@@ -1031,12 +1087,12 @@ uint32_t uniffi_xenia_core_fn_method_pushdecoder_flagged_unread_rooms(uint64_t p
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_PUSHDECODER_LOAD_AVATAR
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_PUSHDECODER_LOAD_AVATAR
-uint64_t uniffi_xenia_core_fn_method_pushdecoder_load_avatar(uint64_t ptr, RustBuffer mxc_url, uint32_t size_px
+uint64_t uniffi_xenia_core_fn_method_pushdecoder_load_avatar(uint64_t ptr, RustBuffer mxc_url, uint32_t size_px, RustBuffer max_bytes
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_PUSHDECODER_LOAD_THUMBNAIL
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_PUSHDECODER_LOAD_THUMBNAIL
-uint64_t uniffi_xenia_core_fn_method_pushdecoder_load_thumbnail(uint64_t ptr, RustBuffer source, uint32_t width_px, uint32_t height_px
+uint64_t uniffi_xenia_core_fn_method_pushdecoder_load_thumbnail(uint64_t ptr, RustBuffer source, uint32_t width_px, uint32_t height_px, RustBuffer max_bytes
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_METHOD_PUSHDECODER_RECENT_MESSAGES
@@ -1369,9 +1425,19 @@ void uniffi_xenia_core_fn_method_verificationlistener_on_state(uint64_t ptr, Rus
 RustBuffer uniffi_xenia_core_fn_func_saved_accounts(uint64_t secrets, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_PARSE_ADDRESS
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_PARSE_ADDRESS
+RustBuffer uniffi_xenia_core_fn_func_parse_address(RustBuffer network, RustBuffer input, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_PARSE_MATRIX_LINK
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_PARSE_MATRIX_LINK
 RustBuffer uniffi_xenia_core_fn_func_parse_matrix_link(RustBuffer url, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_SET_LOG_SINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_SET_LOG_SINK
+void uniffi_xenia_core_fn_func_set_log_sink(uint64_t sink, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_NETWORK_CAPABILITIES
@@ -1444,19 +1510,9 @@ RustBuffer uniffi_xenia_core_fn_func_initials(RustBuffer name, RustCallStatus *_
 int8_t uniffi_xenia_core_fn_func_is_jumbo_emoji(RustBuffer text, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_MARK_MATCHES
-#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_MARK_MATCHES
-RustBuffer uniffi_xenia_core_fn_func_mark_matches(RustBuffer text, RustBuffer query, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_NORMALIZE_FOR_SEARCH
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_NORMALIZE_FOR_SEARCH
 RustBuffer uniffi_xenia_core_fn_func_normalize_for_search(RustBuffer text, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_SEARCH_SNIPPET
-#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_SEARCH_SNIPPET
-RustBuffer uniffi_xenia_core_fn_func_search_snippet(RustBuffer text, RustBuffer query, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_FN_FUNC_COMPOSE_MESSAGE
@@ -1740,9 +1796,21 @@ uint16_t uniffi_xenia_core_checksum_func_saved_accounts(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_PARSE_ADDRESS
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_PARSE_ADDRESS
+uint16_t uniffi_xenia_core_checksum_func_parse_address(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_PARSE_MATRIX_LINK
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_PARSE_MATRIX_LINK
 uint16_t uniffi_xenia_core_checksum_func_parse_matrix_link(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_SET_LOG_SINK
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_SET_LOG_SINK
+uint16_t uniffi_xenia_core_checksum_func_set_log_sink(void
     
 );
 #endif
@@ -1830,21 +1898,9 @@ uint16_t uniffi_xenia_core_checksum_func_is_jumbo_emoji(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_MARK_MATCHES
-#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_MARK_MATCHES
-uint16_t uniffi_xenia_core_checksum_func_mark_matches(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_NORMALIZE_FOR_SEARCH
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_NORMALIZE_FOR_SEARCH
 uint16_t uniffi_xenia_core_checksum_func_normalize_for_search(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_SEARCH_SNIPPET
-#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_FUNC_SEARCH_SNIPPET
-uint16_t uniffi_xenia_core_checksum_func_search_snippet(void
     
 );
 #endif
@@ -1998,6 +2054,12 @@ uint16_t uniffi_xenia_core_checksum_method_matrixaccount_verify_this_device(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_LOGSINK_LOG
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_LOGSINK_LOG
+uint16_t uniffi_xenia_core_checksum_method_logsink_log(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_ACCOUNTS
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_ACCOUNTS
 uint16_t uniffi_xenia_core_checksum_method_messenger_accounts(void
@@ -2103,6 +2165,12 @@ uint16_t uniffi_xenia_core_checksum_method_messenger_start(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_UPDATE_ACCOUNT
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_UPDATE_ACCOUNT
 uint16_t uniffi_xenia_core_checksum_method_messenger_update_account(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_XMPP_PASSWORD
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_XMPP_PASSWORD
+uint16_t uniffi_xenia_core_checksum_method_messenger_xmpp_password(void
     
 );
 #endif
@@ -2340,6 +2408,12 @@ uint16_t uniffi_xenia_core_checksum_method_messenger_set_pinned(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_START_CONVERSATION
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_START_CONVERSATION
+uint16_t uniffi_xenia_core_checksum_method_messenger_start_conversation(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_START_DIRECT_CHAT
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_START_DIRECT_CHAT
 uint16_t uniffi_xenia_core_checksum_method_messenger_start_direct_chat(void
@@ -2367,6 +2441,18 @@ uint16_t uniffi_xenia_core_checksum_method_messenger_unblock(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_UNREGISTER_PUSH
 #define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_UNREGISTER_PUSH
 uint16_t uniffi_xenia_core_checksum_method_messenger_unregister_push(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_UPLOAD_LIMIT
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_UPLOAD_LIMIT
+uint16_t uniffi_xenia_core_checksum_method_messenger_upload_limit(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_FIND_CONVERSATION
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGER_FIND_CONVERSATION
+uint16_t uniffi_xenia_core_checksum_method_messenger_find_conversation(void
     
 );
 #endif
@@ -2460,9 +2546,9 @@ uint16_t uniffi_xenia_core_checksum_method_messengerlistener_on_accounts_changed
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGERLISTENER_ON_LIST_CHANGED
-#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGERLISTENER_ON_LIST_CHANGED
-uint16_t uniffi_xenia_core_checksum_method_messengerlistener_on_list_changed(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGERLISTENER_ON_LISTS_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_XENIA_CORE_CHECKSUM_METHOD_MESSENGERLISTENER_ON_LISTS_CHANGED
+uint16_t uniffi_xenia_core_checksum_method_messengerlistener_on_lists_changed(void
     
 );
 #endif

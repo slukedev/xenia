@@ -176,6 +176,7 @@ impl Lists {
             | XmppEvent::PresenceChanged { .. }
             | XmppEvent::Typing { .. }
             | XmppEvent::BlocklistChanged
+            | XmppEvent::ServerDiscovered
             | XmppEvent::Error(_) => {}
         }
     }
@@ -233,6 +234,7 @@ impl Lists {
                 is_public: is_group && state == EncryptionState::Unavailable,
                 // Only a group's owner renames it for everyone; others rename their bookmark.
                 renames_only_for_me: !is_group || !self.account.is_room_owner(&bare),
+                join_failed: is_group && self.account.room_join_error(&bare).is_some(),
             });
             seen.insert(id);
             rows.push(summary);
@@ -251,11 +253,13 @@ impl Lists {
                 Some(row) => {
                     row.is_invite = true;
                     row.inviter_name = request.nickname.clone();
+                    row.inviter_id = Some(request.from.to_string());
                 }
                 None => rows.push(convert::invite_summary(
                     &self.account_id,
                     &Jid::from(request.from.clone()),
                     request.nickname.clone(),
+                    Some(request.from.to_string()),
                     false,
                     request.received_ms,
                 )),
@@ -274,8 +278,14 @@ impl Lists {
                 .get(&invite.from)
                 .map(xenia_xmpp::Contact::display_name)
                 .or_else(|| invite.from.node().map(|n| n.to_string()));
-            let mut row =
-                convert::invite_summary(&self.account_id, &Jid::from(room.clone()), inviter, true, invite.received_ms);
+            let mut row = convert::invite_summary(
+                &self.account_id,
+                &Jid::from(room.clone()),
+                inviter,
+                Some(invite.from.to_string()),
+                true,
+                invite.received_ms,
+            );
             match invite_names.get(&id) {
                 Some(Some(name)) => row.name = name.clone(),
                 Some(None) => {}

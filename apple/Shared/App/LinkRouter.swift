@@ -63,11 +63,17 @@ final class LinkRouter {
     /// An XMPP link that needs an account, with none to use.
     var needsXMPPAccount = false
     var error: String?
+    /// A link whose words name another place than it goes, waiting for a yes.
+    var mismatchedLink: URL?
     private(set) var isWorking = false
     @ObservationIgnored weak var model: AppModel?
 
     /// For `openURL`: Matrix and XMPP links are handled here, everything else goes to the system.
     func handle(_ url: URL) -> OpenURLAction.Result {
+        if let wrapped = Self.unwrapConfirmation(url) {
+            mismatchedLink = wrapped
+            return .handled
+        }
         if url.scheme?.lowercased() == "xmpp" {
             Task { await openOnboarding(url.absoluteString) }
             return .handled
@@ -75,6 +81,24 @@ final class LinkRouter {
         guard let link = parseMatrixLink(url: url.absoluteString) else { return .systemAction }
         Task { await open(link) }
         return .handled
+    }
+
+    private static let confirmScheme = "xenia-confirm"
+
+    /// A link to ask about before opening, for a message's text to carry.
+    static func confirmation(for url: URL) -> URL {
+        var parts = URLComponents()
+        parts.scheme = confirmScheme
+        parts.path = "open"
+        parts.queryItems = [URLQueryItem(name: "url", value: url.absoluteString)]
+        return parts.url ?? url
+    }
+
+    private static func unwrapConfirmation(_ url: URL) -> URL? {
+        guard url.scheme == confirmScheme,
+              let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value
+        else { return nil }
+        return URL(string: value)
     }
 
     func open(_ link: MatrixLink) async {
@@ -341,6 +365,7 @@ extension View {
 
 private struct AppLinksModifier: ViewModifier {
     @Bindable var router: LinkRouter
+    @Environment(\.openURL) private var systemOpenURL
 
     func body(content: Content) -> some View {
         content
@@ -350,18 +375,18 @@ private struct AppLinksModifier: ViewModifier {
                 Button("Cancel", role: .cancel) {}
                 switch prompt {
                 case .message:
-                    Button("Message") { router.confirm(prompt) }
+                    Button(OnboardingCopy.message) { router.confirm(prompt) }
                         .keyboardShortcut(.defaultAction)
                 case .join:
-                    Button("Join") { router.confirm(prompt) }
+                    Button(OnboardingCopy.join) { router.confirm(prompt) }
                         .keyboardShortcut(.defaultAction)
                 }
             } message: { prompt in
                 switch prompt {
                 case .message(let userID, let name, _):
-                    Text(name == userID ? "Start a conversation with \(userID)." : "Start a conversation with \(name) (\(userID)).")
+                    Text(OnboardingCopy.startConversation(name: name, address: userID))
                 case .join:
-                    Text("You’re not in this room yet. Once you join, people in it can see you’re there.")
+                    Text(OnboardingCopy.joinRoomMessage)
                 }
             }
             .confirmationDialog(
@@ -377,15 +402,31 @@ private struct AppLinksModifier: ViewModifier {
                 }
                 Button("Cancel", role: .cancel) {}
             }
+            .alert(
+                Text(OnboardingCopy.linkTitle(router.mismatchedLink?.host() ?? router.mismatchedLink?.absoluteString ?? "")),
+                isPresented: Binding(get: { router.mismatchedLink != nil }, set: { if !$0 { router.mismatchedLink = nil } }),
+                presenting: router.mismatchedLink
+            ) { url in
+                Button("Cancel", role: .cancel) {}
+                Button(OnboardingCopy.open) {
+                    if url.scheme?.lowercased() == "xmpp" || parseMatrixLink(url: url.absoluteString) != nil {
+                        _ = router.handle(url)
+                    } else {
+                        systemOpenURL(url)
+                    }
+                }
+            } message: { url in
+                Text(verbatim: url.absoluteString)
+            }
             .modifier(XMPPLinkPrompts(router: router))
             .errorAlert("Couldn’t Open the Link", message: $router.error)
     }
 
     private var title: Text {
         switch router.prompt {
-        case .message(_, let name, _): Text("Message \(name)?")
-        case .join(let address, _, _, _): Text("Join \(address)?")
-        case nil: Text("")
+        case .message(_, let name, _): Text(OnboardingCopy.messageTitle(name))
+        case .join(let address, _, _, _): Text(OnboardingCopy.joinTitle(address))
+        case nil: Text(verbatim: "")
         }
     }
 

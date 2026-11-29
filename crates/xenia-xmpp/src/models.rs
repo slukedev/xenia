@@ -356,9 +356,12 @@ pub struct MessageEncryption {
     /// How far I trusted that device when the message arrived. `None` when it couldn't be
     /// decrypted or is my own.
     pub sender_trust: Option<DeviceTrust>,
-    /// It couldn't be decrypted here (not encrypted for this device, or a broken session that
-    /// is being repaired). The body is a placeholder.
+    /// It couldn't be decrypted here. The body is a placeholder.
     pub failed: bool,
+    /// A message that failed is tried again, as its session may still arrive (a key exchange
+    /// read later, an unknown room member's devices). Without it, this device can never read
+    /// the message: it wasn't encrypted for it, or its keys are gone.
+    pub retrying: bool,
 }
 
 impl MessageEncryption {
@@ -568,6 +571,8 @@ pub enum XmppEvent {
     AvatarChanged {
         jid: BareJid,
     },
+    /// What the server offers was learned again after a connect; read `server_info`.
+    ServerDiscovered,
     /// An archive finished catching up after a connect or join.
     HistorySynced {
         archive: BareJid,

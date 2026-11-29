@@ -110,6 +110,8 @@ private struct TimelineScroll: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var isNearBottom = true
     @State private var previewer = AttachmentPreviewer()
     #if os(macOS)
@@ -120,11 +122,16 @@ private struct TimelineScroll: View {
     @State private var insets = EdgeInsets()
     @State private var isVisible = false
 
+    private var ownBubble: BubblePalette {
+        .of(conversation.ref.accountId, in: model, dark: colorScheme == .dark, increasedContrast: colorSchemeContrast == .increased)
+    }
+
     var body: some View {
         let room = model.conversation(conversation.ref)
         let context = ConversationContext(
             isGroup: !(room?.isDm ?? false),
             isThread: conversation.threadRoot != nil,
+            ownBubble: ownBubble,
             openThread: openThread,
             scrollToEvent: scrollToEvent,
             previewer: previewer
@@ -164,10 +171,10 @@ private struct TimelineScroll: View {
                 }
             }
             .dropDestination(for: URL.self) { urls, _ in
-                // Files dropped on the conversation are sent, as in Messages.
+                // Files dropped on the conversation wait in the field for Send, as in Messages.
                 // A bubble dragged out and let go over the conversation again isn't a new file.
                 let files = urls.filter { $0.isFileURL && !AttachmentActions.isOwnDrag($0) }
-                conversation.sendFiles(files)
+                conversation.staged.stage(files: files)
                 return !files.isEmpty
             }
             .onAppear {
@@ -248,13 +255,10 @@ private struct TimelineScroll: View {
         .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets = $0 }
     }
 
-    /// Bubbles give as they scroll on iPhone, as in Messages; the Mac's Messages keeps them still.
+    /// Bubbles give as they scroll, as in Messages: under the finger on iPhone, the trackpad's
+    /// pointer on the Mac.
     private var springsBubbles: Bool {
-        #if os(iOS)
         !reduceMotion
-        #else
-        false
-        #endif
     }
 
     #if os(macOS)
@@ -288,7 +292,7 @@ private struct TimelineScroll: View {
             // A jump into the past: reopen live.
             conversation.loadNewer()
         }
-        scrollToBottom(animated: true)
+        scrollToBottom(animated: !reduceMotion)
         conversation.resetNewMessages()
     }
 
@@ -313,6 +317,9 @@ private struct JumpToLatestButton: View {
             Image(systemName: "arrow.down")
                 .font(.body.weight(.semibold))
                 .frame(width: Self.side, height: Self.side)
+                // The whole circle takes the click, not just the arrow: a plain button's label
+                // is only as hittable as what it draws.
+                .contentShape(.circle)
                 .overlay(alignment: .topTrailing) {
                     if count > 0 {
                         Text(count, format: .number)
@@ -362,7 +369,7 @@ private struct InvitationBar: View {
 
     var body: some View {
         VStack(spacing: Theme.Spacing.s) {
-            Text(Copy.invitation(from: room.inviterName, isDirect: room.isDm))
+            Text(Copy.invitation(from: Copy.inviterLabel(name: room.inviterName, id: room.inviterId), isDirect: room.isDm))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

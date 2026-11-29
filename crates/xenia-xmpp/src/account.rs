@@ -10,6 +10,7 @@ use std::{
 
 use jid::{BareJid, FullJid, ResourcePart};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
     config::AccountConfig,
@@ -67,6 +68,18 @@ pub(crate) struct Runtime {
     /// When device lists were last read again to vouch for a room sender's new device
     /// (`omemo::listed_by_its_account`).
     pub device_lists_checked: HashMap<BareJid, std::time::Instant>,
+    /// Messages that failed to decrypt are about to be tried again (`chat::retry_decryptions_soon`).
+    pub decryption_retry_due: bool,
+    /// When this device last introduced itself to a contact whose messages weren't encrypted
+    /// for it (`omemo::introduce`).
+    pub introduced: HashMap<BareJid, std::time::Instant>,
+    /// Why each group that should be joined isn't (`muc::rejoin_all`).
+    pub room_errors: HashMap<BareJid, XmppError>,
+    /// The own archive is being read back (`mam::backfill`).
+    pub backfilling: bool,
+    /// Own messages a room refused for coming too fast: how often, and when last
+    /// (`chat::retry_rate_limited`).
+    pub rate_limited: HashMap<i64, (u32, std::time::Instant)>,
 }
 
 pub(crate) struct Inner {
@@ -80,6 +93,11 @@ pub(crate) struct Inner {
     pub resource: String,
     /// Delivery receipts and read markers go to the people I talk to (on by default).
     pub send_receipts: AtomicBool,
+    /// Background work that writes to the stores, so a pause can wait for it.
+    pub work: TaskTracker,
+    /// Cancelled by a pause: tracked work stops at its next await, and work started meanwhile
+    /// doesn't run.
+    pub quiet: Mutex<CancellationToken>,
 }
 
 impl Inner {
@@ -114,10 +132,48 @@ impl Inner {
     pub fn sends_receipts(&self) -> bool {
         self.send_receipts.load(Ordering::Relaxed)
     }
+
+    /// Where background work starts, so a pause can wait for it (or cut it short).
+    pub fn spawner(&self) -> Spawner {
+        let quiet = self.quiet.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Spawner { work: self.work.clone(), quiet }
+    }
+
+    /// After a pause, background work may run again.
+    fn wake(&self) {
+        let mut quiet = self.quiet.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if quiet.is_cancelled() {
+            *quiet = CancellationToken::new();
+        }
+    }
 }
 
 /// The OMEMO store's file name in the account folder.
 const OMEMO_STORE: &str = "omemo.sqlite3";
+/// Starts tracked background work: see [`Inner::spawner`].
+pub(crate) struct Spawner {
+    work: TaskTracker,
+    quiet: CancellationToken,
+}
+
+impl Spawner {
+    pub fn spawn<F>(self, work: F)
+    where
+        F: std::future::Future + Send + 'static,
+    {
+        let quiet = self.quiet;
+        self.work.spawn(async move {
+            tokio::select! {
+                biased;
+                () = quiet.cancelled() => {}
+                _ = work => {}
+            }
+        });
+    }
+}
+
+/// How long a pause waits for background work to stop at its next await.
+const PAUSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// How often OMEMO housekeeping runs (signed prekey rotation, prekey refills).
 const OMEMO_MAINTENANCE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
@@ -152,6 +208,10 @@ impl XmppAccount {
         let omemo = xenia_omemo::Omemo::open(config.data_dir.join(OMEMO_STORE), config.jid.clone())
             .await
             .map_err(|e| XmppError::Storage { message: e.to_string() })?;
+        if let Some(since) = omemo.created_at() {
+            let since_ms = since.saturating_mul(1000);
+            store.call(move |c| store::note_device_since(c, since_ms).map(|_| ())).await?;
+        }
         // The resource stays the same across launches, so the server can recognise this device
         // (and offline messages and carbons follow it).
         let tag = crate::limits::clean_line(&config.resource_tag, 32).unwrap_or_else(|| "xenia".into());
@@ -180,6 +240,8 @@ impl XmppAccount {
             omemo,
             resource,
             send_receipts: AtomicBool::new(true),
+            work: TaskTracker::new(),
+            quiet: Mutex::new(CancellationToken::new()),
         });
         tokio::spawn(run_handler(Arc::downgrade(&inner), inbound_rx));
         tokio::spawn(forward_connection_state(Arc::downgrade(&inner), inner.link.watch_state()));
@@ -228,6 +290,7 @@ impl XmppAccount {
 
     /// Starts connecting in the background (at launch with a saved account).
     pub fn start(&self) {
+        self.inner.wake();
         self.inner.link.start();
     }
 
@@ -235,6 +298,7 @@ impl XmppAccount {
     /// failed (wrong password, untrusted certificate, unreachable). After a transient failure
     /// retries continue in the background.
     pub async fn connect(&self) -> Result<()> {
+        self.inner.wake();
         self.inner.link.connect().await
     }
 
@@ -263,12 +327,36 @@ impl XmppAccount {
 
     /// The app is going to the background: drop the connection but keep the session resumable
     /// (XEP-0198), so [`resume`](Self::resume) within the server's window loses nothing.
-    pub fn pause(&self) {
-        self.inner.link.pause();
+    ///
+    /// Returns once nothing writes to the stores any more: iOS kills an app suspended in the
+    /// middle of a write to a shared container.
+    pub async fn pause(&self) {
+        let inner = &self.inner;
+        inner.link.pause();
+        inner.quiet.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel();
+        inner.work.close();
+        if tokio::time::timeout(PAUSE_WAIT, inner.work.wait()).await.is_err() {
+            tracing::warn!("background work was still running when the account paused");
+        }
+        inner.work.reopen();
+        // Work cut short leaves these set; nothing runs now to clear them.
+        {
+            let mut rt = inner.rt();
+            rt.displayed_sending = false;
+            rt.bundles_pending.clear();
+            rt.decryption_retry_due = false;
+            rt.in_flight.clear();
+        }
+        // Both stores run jobs in order: these come back once the writes queued before them are done.
+        if let Err(error) = inner.store.call(|_| Ok(())).await {
+            tracing::debug!(%error, "the store had closed");
+        }
+        inner.omemo.flush().await;
     }
 
     /// The app is back: reconnect (resuming the session when the server still has it).
     pub fn resume(&self) {
+        self.inner.wake();
         self.inner.link.resume();
     }
 
@@ -376,6 +464,7 @@ async fn check_rooms_periodically(inner: Weak<Inner>) {
         interval.tick().await;
         let Some(inner) = inner.upgrade() else { return };
         if inner.link.state().is_connected() {
+            let _busy = inner.work.token();
             crate::muc::self_ping_all(&inner).await;
         }
     }
@@ -388,10 +477,11 @@ async fn maintain_omemo_periodically(inner: Weak<Inner>) {
     loop {
         interval.tick().await;
         let Some(inner) = inner.upgrade() else { return };
-        if inner.link.state().is_connected()
-            && let Err(error) = crate::omemo::maintain(&inner).await
-        {
-            tracing::info!(%error, "OMEMO housekeeping failed");
+        if inner.link.state().is_connected() {
+            let _busy = inner.work.token();
+            if let Err(error) = crate::omemo::maintain(&inner).await {
+                tracing::info!(%error, "OMEMO housekeeping failed");
+            }
         }
     }
 }
@@ -399,6 +489,52 @@ async fn maintain_omemo_periodically(inner: Weak<Inner>) {
 async fn run_handler(inner: Weak<Inner>, mut inbound: mpsc::Receiver<Inbound>) {
     while let Some(item) = inbound.recv().await {
         let Some(inner) = inner.upgrade() else { return };
+        // Busy until the queue is empty: a pause waits for what arrived before the cut.
+        let _busy = inner.work.token();
         crate::handler::handle(&inner, item).await;
+        while let Ok(item) = inbound.try_recv() {
+            crate::handler::handle(&inner, item).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    fn spawner(work: &TaskTracker, quiet: &CancellationToken) -> Spawner {
+        Spawner { work: work.clone(), quiet: quiet.clone() }
+    }
+
+    #[tokio::test]
+    async fn a_pause_cuts_waiting_work_short_and_waits_for_it() {
+        let (work, quiet) = (TaskTracker::new(), CancellationToken::new());
+        let finished = Arc::new(AtomicUsize::new(0));
+        let done = Arc::clone(&finished);
+        spawner(&work, &quiet).spawn(async move {
+            std::future::pending::<()>().await;
+            done.fetch_add(1, Ordering::SeqCst);
+        });
+        quiet.cancel();
+        work.close();
+        tokio::time::timeout(std::time::Duration::from_secs(1), work.wait()).await.expect("stops at its next await");
+        assert_eq!(finished.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn work_started_while_paused_never_runs() {
+        let (work, quiet) = (TaskTracker::new(), CancellationToken::new());
+        quiet.cancel();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        spawner(&work, &quiet).spawn(async move {
+            tokio::task::yield_now().await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        work.close();
+        work.wait().await;
+        assert!(!ran.load(Ordering::SeqCst));
     }
 }

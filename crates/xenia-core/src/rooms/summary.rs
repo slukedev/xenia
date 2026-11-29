@@ -37,6 +37,7 @@ pub(crate) struct SummaryContext<'a> {
     /// The user-defined mode from the push rules, if any (the room's cached one lags behind).
     pub mode: Option<matrix_sdk::notification_settings::RoomNotificationMode>,
     pub draft: Option<String>,
+    pub has_threads: bool,
 }
 
 pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> ConversationSummary {
@@ -49,15 +50,10 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> Conver
 
     let name = room_name(room, hero.and_then(|h| h.display_name.as_deref()));
 
-    let inviter_name = if is_invite {
-        room.invite_details()
-            .await
-            .ok()
-            .and_then(|d| d.inviter)
-            .map(|m| m.display_name().map(str::to_owned).unwrap_or_else(|| m.user_id().to_string()))
-    } else {
-        None
-    };
+    let inviter = if is_invite { room.invite_details().await.ok().and_then(|d| d.inviter) } else { None };
+    let inviter_name =
+        inviter.as_ref().map(|m| m.display_name().map(str::to_owned).unwrap_or_else(|| m.user_id().to_string()));
+    let inviter_id = inviter.as_ref().map(|m| m.user_id().to_string());
 
     let has_own_notification_mode = cx.mode.is_some();
     // No rule of its own: the defaults in `effective_notification_mode` apply.
@@ -123,6 +119,9 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> Conver
         draft: cx.draft.clone().filter(|d| !d.trim().is_empty()),
         last_send_state,
         renames_only_for_me: false,
+        inviter_id,
+        has_threads: cx.has_threads && !is_invite,
+        join_failed: false,
         id,
         name,
     }

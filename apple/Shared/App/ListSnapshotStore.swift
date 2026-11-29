@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import XeniaCore
 
 /// The lists as they last looked, kept so the next launch draws them on the first frame as
@@ -6,50 +7,16 @@ import XeniaCore
 /// message's preview), so they live in the app's own container, protected like its other files,
 /// and go away with the last account.
 nonisolated enum ListSnapshotStore {
-    /// Version 4: every account's conversations. Earlier versions held one session's and are
-    /// removed rather than read.
-    private static let name = "List Snapshot v4"
-    private static let legacyPrefix = "List Snapshot "
-    private static var folder: URL { URL.applicationSupportDirectory }
-    private static var url: URL { folder.appending(path: name, directoryHint: .notDirectory) }
+    static let files = ListSnapshotFiles(folder: URL.applicationSupportDirectory, shareTargets: ShareTargetCache.url)
 
     /// The saved lists, only for accounts still on this device.
-    static func load(accounts: Set<AccountId>) -> ListSnapshot? {
-        guard let data = try? Data(contentsOf: url), let snapshot = decodeListSnapshot(bytes: data) else { return nil }
-        let kept = snapshot.accounts.filter { accounts.contains($0.account.id) }
-        return kept.isEmpty ? nil : ListSnapshot(accounts: kept)
-    }
+    static func load(accounts: Set<AccountId>) -> ListSnapshot? { files.load(accounts: accounts) }
 
-    /// Writes off the main thread.
-    static func save(_ snapshot: ListSnapshot) {
-        let url = url
-        let folder = folder
-        Task.detached(priority: .utility) {
-            let data = encodeListSnapshot(snapshot: snapshot)
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            #if os(iOS)
-            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            #else
-            try? data.write(to: url, options: .atomic)
-            #endif
-            removeLegacy()
-        }
-    }
+    static func save(_ snapshot: ListSnapshot) { files.save(snapshot) }
 
-    /// The last account went: every saved list goes, whatever version.
-    static func remove() {
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        for file in files where file.lastPathComponent.hasPrefix(legacyPrefix) {
-            try? FileManager.default.removeItem(at: file)
-        }
-    }
+    static func forget(accounts: Set<AccountId>) { files.forget(accounts: accounts) }
 
-    private static func removeLegacy() {
-        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        for file in files where file.lastPathComponent.hasPrefix(legacyPrefix) && file.lastPathComponent != name {
-            try? FileManager.default.removeItem(at: file)
-        }
-    }
+    static func remove() { files.remove() }
 
     /// The snapshot of what the lists hold now, built off the main thread.
     @concurrent
@@ -153,5 +120,95 @@ nonisolated struct OrganizeMirror: Codable, Equatable, Sendable {
 
     static func remove(from defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: key)
+    }
+}
+
+/// The snapshot and the share sheet's targets on disk. Writes happen off the main thread, one at a
+/// time, and a write started before the lists were forgotten never lands after.
+nonisolated final class ListSnapshotFiles: Sendable {
+    /// Version 4: every account's conversations. Earlier versions held one session's and are
+    /// removed rather than read.
+    private static let name = "List Snapshot v4"
+    private static let legacyPrefix = "List Snapshot "
+
+    let folder: URL
+    let shareTargets: URL?
+    /// Bumped by every forget; a write holds it while it writes and skips once it moved on.
+    private let generation = Mutex(0)
+
+    init(folder: URL, shareTargets: URL?) {
+        self.folder = folder
+        self.shareTargets = shareTargets
+    }
+
+    var url: URL { folder.appending(path: Self.name, directoryHint: .notDirectory) }
+
+    func load(accounts: Set<AccountId>) -> ListSnapshot? {
+        guard let data = try? Data(contentsOf: url), let snapshot = decodeListSnapshot(bytes: data) else { return nil }
+        let kept = snapshot.accounts.filter { accounts.contains($0.account.id) }
+        return kept.isEmpty ? nil : ListSnapshot(accounts: kept)
+    }
+
+    @discardableResult
+    func save(_ snapshot: ListSnapshot) -> Task<Void, Never> {
+        let started = generation.withLock { $0 }
+        return Task.detached(priority: .utility) { [self] in
+            let data = encodeListSnapshot(snapshot: snapshot)
+            let targets = ShareTargetCache.make(snapshot)
+            generation.withLock { current in
+                guard current == started else { return }
+                write(data)
+                removeLegacy()
+                ShareTargetCache.save(targets, to: shareTargets)
+            }
+        }
+    }
+
+    /// Accounts removed from this device leave both files at once; a write already on its way
+    /// with them in it is dropped.
+    @discardableResult
+    func forget(accounts removed: Set<AccountId>) -> Task<Void, Never> {
+        generation.withLock { $0 += 1 }
+        return Task.detached(priority: .utility) { [self] in
+            generation.withLock { _ in
+                if let data = try? Data(contentsOf: url), let snapshot = decodeListSnapshot(bytes: data) {
+                    let kept = snapshot.accounts.filter { !removed.contains($0.account.id) }
+                    if kept.count != snapshot.accounts.count { write(encodeListSnapshot(snapshot: ListSnapshot(accounts: kept))) }
+                }
+                if let saved = ShareTargetCache.load(from: shareTargets) {
+                    let kept = saved.without(accounts: removed)
+                    if kept != saved { ShareTargetCache.save(kept, to: shareTargets) }
+                }
+            }
+        }
+    }
+
+    /// The last account went: every saved list goes, whatever version, and no write in flight
+    /// brings one back.
+    func remove() {
+        generation.withLock { current in
+            current += 1
+            ShareTargetCache.remove(at: shareTargets)
+            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            for file in files where file.lastPathComponent.hasPrefix(Self.legacyPrefix) {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+
+    private func write(_ data: Data) {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        #if os(iOS)
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try? data.write(to: url, options: .atomic)
+        #endif
+    }
+
+    private func removeLegacy() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.lastPathComponent.hasPrefix(Self.legacyPrefix) && file.lastPathComponent != Self.name {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 }

@@ -189,7 +189,7 @@ async fn pausing_and_resuming_keeps_the_session() {
     let server = quark_or_skip!();
     let (mut alice, bob) = pair(&server).await;
 
-    alice.account.pause();
+    alice.account.pause().await;
     assert_eq!(alice.account.connection_state(), xenia_xmpp::ConnectionState::Paused);
     bob.account.send_message(&alice.jid(), "while paused", SendOptions::default()).await.expect("sends");
     alice.account.resume();

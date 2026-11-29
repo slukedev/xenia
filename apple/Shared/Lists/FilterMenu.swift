@@ -5,6 +5,8 @@ import SwiftUI
 /// shows.
 struct FilterMenu: View {
     let source: ListSource
+    /// On a Chats or Rooms page, which is already one kind.
+    var isKindPage = false
 
     @Environment(AppModel.self) private var model
 
@@ -18,12 +20,14 @@ struct FilterMenu: View {
                 }
             }
             .pickerStyle(.inline)
-            Picker(AccountsCopy.chatsAndRooms, selection: Binding(get: { query.kind }, set: { model.setQuery(kind: .some($0)) })) {
-                Label(AccountsCopy.chatsAndRooms, systemImage: "tray.2").tag(Scope?.none)
-                Label(AccountsCopy.chats, systemImage: Self.symbol(.chats)).tag(Scope?.some(.chats))
-                Label(AccountsCopy.rooms, systemImage: Self.symbol(.rooms)).tag(Scope?.some(.rooms))
+            if !isKindPage {
+                Picker(AccountsCopy.chatsAndRooms, selection: Binding(get: { query.kind }, set: { model.setQuery(kind: .some($0)) })) {
+                    Label(AccountsCopy.chatsAndRooms, systemImage: "tray.2").tag(Scope?.none)
+                    Label(AccountsCopy.chats, systemImage: Self.symbol(.chats)).tag(Scope?.some(.chats))
+                    Label(AccountsCopy.rooms, systemImage: Self.symbol(.rooms)).tag(Scope?.some(.rooms))
+                }
+                .pickerStyle(.inline)
             }
-            .pickerStyle(.inline)
             Section {
                 Button(AccountsCopy.markAllRead, systemImage: "checkmark.message") {
                     RoomActions(model: model).markAllRead(model.accounts(in: source).map(\.id), kind: query.kind)
@@ -31,7 +35,8 @@ struct FilterMenu: View {
                 .disabled(unread == 0)
             }
         } label: {
-            Label(AccountsCopy.filter, systemImage: query.isPlain ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+            let isPlain = query.filter == .all && (isKindPage || query.kind == nil)
+            Label(AccountsCopy.filter, systemImage: isPlain ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
                 .contentTransition(.symbolEffect(.replace))
         }
     }

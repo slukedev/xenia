@@ -34,11 +34,11 @@ struct VerificationView: View {
     @Environment(AppModel.self) private var model
     @State private var finished = 0
     @State private var failed = 0
+    @State private var recoveryKey = ""
+    @FocusState private var keyFocused: Bool
 
     var body: some View {
-        let words = SettingsCopy.verification(
-            verification.state, target: verification.target, isIncoming: verification.isIncoming
-        )
+        let words = words
         VStack(spacing: Theme.Spacing.xl) {
             Spacer(minLength: 0)
             if !isComparing {
@@ -46,6 +46,13 @@ struct VerificationView: View {
                     .frame(minHeight: 96)
             }
             VStack(spacing: Theme.Spacing.s) {
+                // With several accounts, whose device or contact this is.
+                if model.hasSeveralAccounts, let account = model.account(verification.accountID) {
+                    Text(account.displayTitle)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Text(words.title)
                     .font(.title2.bold())
                     .multilineTextAlignment(.center)
@@ -61,6 +68,19 @@ struct VerificationView: View {
             if isComparing {
                 artwork
                     .padding(.top, Theme.Spacing.s)
+            }
+            if isEnteringKey {
+                SecureField("Recovery Key", text: $recoveryKey)
+                    .font(.body.monospaced())
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .textFieldStyle(.roundedBorder)
+                    .focused($keyFocused)
+                    .onSubmit(unlock)
+                    .frame(maxWidth: 420)
+                    .onAppear { keyFocused = true }
             }
             Spacer(minLength: 0)
             actions
@@ -93,8 +113,33 @@ struct VerificationView: View {
         .errorAlert("Couldn’t Verify", message: $verification.errorMessage)
     }
 
+    private var words: (title: String, message: String) {
+        if isEnteringKey { return SettingsCopy.recoveryKeyStep }
+        var words = SettingsCopy.verification(
+            verification.state, target: verification.target, isIncoming: verification.isIncoming
+        )
+        if let failure = verification.startFailure { words.message = failure }
+        return words
+    }
+
     private var isComparing: Bool {
         if case .compare = verification.state { true } else { false }
+    }
+
+    private var isEnteringKey: Bool {
+        verification.isUsingRecoveryKey && verification.state == nil
+    }
+
+    /// Only when a recovery key exists: chat backup set up, here or elsewhere.
+    private var canUseRecoveryKey: Bool {
+        guard verification.offersRecoveryKey, let backup = model.encryption[verification.accountID]?.backup else { return false }
+        return backup == .needsKey || backup == .on
+    }
+
+    private func unlock() {
+        let key = recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        verification.unlock(with: key)
     }
 
     private var isPerson: Bool {
@@ -104,7 +149,7 @@ struct VerificationView: View {
     /// Changes whenever the step does, for animation and haptics.
     private var stateKey: String {
         switch verification.state {
-        case nil: "none"
+        case nil: verification.isUsingRecoveryKey ? "key" : "none"
         case .requested?: "requested"
         case .incoming?: "incoming"
         case .starting?: "starting"
@@ -131,6 +176,8 @@ struct VerificationView: View {
         case .ended(let reason)?:
             Glyph(systemImage: reason == .mismatch ? "exclamationmark.triangle.fill" : "xmark.seal.fill",
                   tint: reason == .mismatch ? .orange : .secondary)
+        case nil where verification.isUsingRecoveryKey:
+            Glyph(systemImage: "key.fill", tint: .teal)
         case .incoming?:
             Glyph(systemImage: isPerson ? "person.badge.shield.checkmark.fill" : "checkmark.shield.fill", tint: .blue)
         default:
@@ -170,8 +217,18 @@ struct VerificationView: View {
                         model.verify(verification.kind, account: verification.accountID, fromSettings: verification.fromSettings)
                     }
                 }
+                if canUseRecoveryKey {
+                    secondary("Use Recovery Key", isCancel: false) { verification.useRecoveryKey() }
+                }
                 secondary("Close") { dismiss() }
+            case nil where verification.isUsingRecoveryKey:
+                primary("Verify") { unlock() }
+                    .disabled(recoveryKey.trimmingCharacters(in: .whitespaces).isEmpty || verification.isWorking)
+                secondary("Cancel") { dismiss() }
             default:
+                if canUseRecoveryKey {
+                    secondary("Use Recovery Key", isCancel: false) { verification.useRecoveryKey() }
+                }
                 secondary("Cancel") {
                     verification.cancel()
                     dismiss()
@@ -190,13 +247,13 @@ struct VerificationView: View {
         .disabled(verification.isWorking)
     }
 
-    private func secondary(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
+    private func secondary(_ title: LocalizedStringKey, isCancel: Bool = true, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title).frame(maxWidth: .infinity)
         }
         .buttonStyle(.bordered)
         .controlSize(.large)
-        .keyboardShortcut(.cancelAction)
+        .keyboardShortcut(isCancel ? .cancelAction : nil)
     }
 }
 
@@ -265,6 +322,46 @@ private struct EmojiGrid: View {
 #Preview("Both Asked at Once") {
     let verification = VerificationModel(kind: .thisDevice, accountID: "preview")
     verification.apply(.ended(reason: .crossed))
+    return VerificationView(verification: verification)
+        .environment(AppModel())
+}
+
+#Preview("Waiting") {
+    VerificationView(verification: VerificationModel(kind: .thisDevice, accountID: "preview"))
+        .environment(AppModel())
+}
+
+#Preview("Incoming") {
+    let peer = VerificationPeer(flowId: "f", userId: "@luke:localhost", deviceName: "Xenia on Mac", deviceId: "MAC", isSelf: true)
+    return VerificationView(verification: VerificationModel(kind: .incoming(peer), accountID: "preview"))
+        .environment(AppModel())
+}
+
+#Preview("Compare") {
+    let verification = VerificationModel(kind: .thisDevice, accountID: "preview")
+    let emoji = [("🐶", "Dog"), ("🔑", "Key"), ("🎸", "Guitar"), ("🚀", "Rocket"), ("🌵", "Cactus"), ("🍕", "Pizza"), ("⏰", "Clock")]
+    verification.apply(.compare(emojis: emoji.map { SasEmoji(symbol: $0.0, description: $0.1) }, decimals: [1234, 5678, 9012]))
+    return VerificationView(verification: verification)
+        .environment(AppModel())
+}
+
+#Preview("Recovery Key") {
+    let verification = VerificationModel(kind: .thisDevice, accountID: "preview")
+    verification.useRecoveryKey()
+    return VerificationView(verification: verification)
+        .environment(AppModel())
+}
+
+#Preview("Done") {
+    let verification = VerificationModel(kind: .thisDevice, accountID: "preview")
+    verification.apply(.done)
+    return VerificationView(verification: verification)
+        .environment(AppModel())
+}
+
+#Preview("Timed Out") {
+    let verification = VerificationModel(kind: .thisDevice, accountID: "preview")
+    verification.apply(.ended(reason: .timedOut))
     return VerificationView(verification: verification)
         .environment(AppModel())
 }

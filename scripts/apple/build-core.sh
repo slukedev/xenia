@@ -42,19 +42,35 @@ cd "$ROOT"
 clean_cargo build -p xenia-core --lib --target "$TARGET" "${PROFILE_ARGS[@]}"
 
 LIB="$ROOT/target/$TARGET/$PROFILE_DIR/libxenia_core.a"
-STAMP="$GENERATED/.source"
 
-# Bindings: regenerated only when the library changed, so Swift doesn't recompile needlessly.
-if [[ ! -f "$GENERATED/XeniaCore.swift" || ! -f "$STAMP" || "$LIB" -nt "$STAMP" ]]; then
-  clean_cargo build -p uniffi-bindgen --quiet
-  OUT="$(mktemp -d)"
-  "$ROOT/target/debug/uniffi-bindgen" generate --library "$LIB" --language swift --out-dir "$OUT" >/dev/null
-  mkdir -p "$GENERATED/include"
-  # Only touch files whose content changed.
-  for pair in "XeniaCore.swift:XeniaCore.swift" "XeniaCoreFFI.h:include/XeniaCoreFFI.h" "XeniaCoreFFI.modulemap:include/module.modulemap"; do
-    src="$OUT/${pair%%:*}"; dst="$GENERATED/${pair##*:}"
-    if ! cmp -s "$src" "$dst" 2>/dev/null; then cp "$src" "$dst"; fi
-  done
-  rm -rf "$OUT"
-  touch "$STAMP"
+# A second checkout sharing this target folder can leave its own build of the library there,
+# which cargo then takes as up to date for this one. Build again from these sources if so.
+DEPS="$ROOT/target/$TARGET/$PROFILE_DIR/deps/xenia_core.d"
+if [[ -f "$DEPS" && "$(head -c ${#ROOT} "$DEPS")" != "$ROOT" ]]; then
+  touch "$ROOT/crates/xenia-core/src/lib.rs"
+  clean_cargo build -p xenia-core --lib --target "$TARGET" "${PROFILE_ARGS[@]}"
 fi
+
+# Bindings come from the library cargo just built for this target, every time: a timestamp
+# check against other files missed changes when sources came back with old modification times.
+# Generating takes seconds; files are replaced only when their content changed, so Swift doesn't
+# recompile needlessly, and each one is swapped in whole so a build reading them never sees half.
+clean_cargo build -p uniffi-bindgen --quiet
+OUT="$(mktemp -d)"
+trap 'rm -rf "$OUT"' EXIT
+"$ROOT/target/debug/uniffi-bindgen" generate --library "$LIB" --language swift --out-dir "$OUT" >/dev/null
+mkdir -p "$GENERATED/include"
+
+# Two builds at once (the iPhone and Mac apps) take turns writing.
+LOCK="$GENERATED/.writing"
+for _ in {1..600}; do
+  mkdir "$LOCK" 2>/dev/null && break
+  sleep 0.1
+done
+trap 'rm -rf "$OUT"; rmdir "$LOCK" 2>/dev/null' EXIT
+for pair in "XeniaCore.swift:XeniaCore.swift" "XeniaCoreFFI.h:include/XeniaCoreFFI.h" "XeniaCoreFFI.modulemap:include/module.modulemap"; do
+  src="$OUT/${pair%%:*}"; dst="$GENERATED/${pair##*:}"
+  if ! cmp -s "$src" "$dst" 2>/dev/null; then
+    cp "$src" "$dst.tmp.$$" && mv -f "$dst.tmp.$$" "$dst"
+  fi
+done

@@ -249,7 +249,7 @@ private struct SearchEverythingPalette: View {
                 .environment(\.accountID, found.account)
                 .accountCaption(found.account)
         case .message(let hit):
-            MessageHitRow(hit: hit, query: search.trimmed, roomName: model.conversation(ConversationRef(accountId: hit.accountId, id: hit.roomId))?.name)
+            MessageHitRow(hit: hit, room: model.conversation(hit.ref))
                 .environment(\.accountID, hit.accountId)
         case .action(let action):
             ActionRow(action: action)

@@ -18,6 +18,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     // the process and then giving up on it before any push arrived here.
     override init() {
         super.init()
+        setLogSink(sink: CoreLog())
         Self.log.notice("Extension started")
     }
 
@@ -317,6 +318,14 @@ private actor Decoders {
     private var decoders: [AccountId: Opened] = [:]
     private var opening: [AccountId: (session: String, task: Task<PushDecoder?, Error>)] = [:]
 
+    /// The extension has about 24 MB: a picture past this would get it killed, and the plain
+    /// alert iOS shows then ignores a quiet or hidden conversation.
+    private static let mediaLimit: UInt64 = 3_000_000
+
+    private static func fits(_ data: Data?) -> Data? {
+        data.flatMap { $0.count <= mediaLimit ? $0 : nil }
+    }
+
     func flaggedUnread(account: AccountId, except roomID: String) -> Int {
         Int(decoders[account]?.decoder.flaggedUnreadRooms(exceptRoomId: roomID) ?? 0)
     }
@@ -358,10 +367,10 @@ private actor Decoders {
             if fetched.gaveUp { return .gaveUp }
             guard !fetched.messages.isEmpty else { return .nothing }
             return .messages(fetched.messages, NotificationMedia(
-                avatar: { url, size in try? await decoder.loadAvatar(mxcUrl: url, sizePx: size) },
+                avatar: { url, size in Self.fits(try? await decoder.loadAvatar(mxcUrl: url, sizePx: size, maxBytes: Self.mediaLimit)) },
                 picture: { source in
                     let side = NotificationExtras.picturePixels
-                    return try? await decoder.loadThumbnail(source: source, widthPx: side, heightPx: side)
+                    return Self.fits(try? await decoder.loadThumbnail(source: source, widthPx: side, heightPx: side, maxBytes: Self.mediaLimit))
                 }
             ))
         } catch {
@@ -385,10 +394,10 @@ private actor Decoders {
                 return .hide
             }
             return .show(pushed, NotificationMedia(
-                avatar: { mxc, size in try? await decoder.loadAvatar(mxcUrl: mxc, sizePx: size) },
+                avatar: { mxc, size in Self.fits(try? await decoder.loadAvatar(mxcUrl: mxc, sizePx: size, maxBytes: Self.mediaLimit)) },
                 picture: { source in
                     let side = NotificationExtras.picturePixels
-                    return try? await decoder.loadThumbnail(source: source, widthPx: side, heightPx: side)
+                    return Self.fits(try? await decoder.loadThumbnail(source: source, widthPx: side, heightPx: side, maxBytes: Self.mediaLimit))
                 }
             ))
         } catch {

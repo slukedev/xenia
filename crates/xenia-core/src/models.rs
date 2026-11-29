@@ -39,6 +39,10 @@ pub enum SignOutReason {
     /// The saved session couldn't be opened on this device just now. It's kept, and the next
     /// launch tries again; signing in replaces it.
     RestoreFailed,
+    /// This device's encryption keys aren't the ones its account knows it by (another copy of
+    /// the app, or a reinstall, made new ones), so nothing it sends could be read or verified.
+    /// It isn't used; signing in again makes a new device and ends this one.
+    KeysChanged,
 }
 
 /// An account's connection to its server, for the "Connecting…" and offline indicators.
@@ -184,6 +188,20 @@ pub struct ConversationSummary {
     #[uniffi(default = false)]
     #[serde(default)]
     pub renames_only_for_me: bool,
+    /// For invitations: who invited me, by address (a Matrix user ID, an XMPP address), shown
+    /// beside `inviter_name` since anyone can take any name.
+    #[uniffi(default = None)]
+    #[serde(default)]
+    pub inviter_id: Option<String>,
+    /// The conversation has at least one thread. Matrix only; false for invitations.
+    #[uniffi(default = false)]
+    #[serde(default)]
+    pub has_threads: bool,
+    /// A group I should be in that couldn't be joined (refused, gone, or unreachable), shown
+    /// as such. XMPP only.
+    #[uniffi(default = false)]
+    #[serde(default)]
+    pub join_failed: bool,
 }
 
 /// The archived conversations in a list, for the row that leads to them.

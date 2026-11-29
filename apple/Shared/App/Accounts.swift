@@ -15,6 +15,10 @@ extension ConversationSummary {
     nonisolated var isRoom: Bool { !isDirect }
 
     nonisolated var isEncrypted: Bool { encryption.isEncrypted }
+
+    /// Mentions are worth listing only with more than two people in it: with one other person,
+    /// every message is to me.
+    nonisolated var hasMentionsList: Bool { !isDm && !isInvite && memberCount > 2 }
 }
 
 extension EncryptionState {
@@ -80,6 +84,16 @@ extension AccountInfo {
     var tint: Color { AccountStyle.color(color) }
 
     var symbolName: String { AccountStyle.symbol(symbol, network: network) }
+
+    /// Its name in a list or tab: what it's called, else the person's name on it (when no other
+    /// account shares it), else its address.
+    func listName(among accounts: [AccountInfo]) -> String {
+        if !title.isEmpty { return title }
+        guard let name = displayName, !name.isEmpty,
+              !accounts.contains(where: { $0.id != id && ($0.title.isEmpty ? $0.displayName : $0.title) == name })
+        else { return displayTitle }
+        return name
+    }
 
     /// Picks the color of the person's own photo when it has none.
     var seed: String { address ?? id }

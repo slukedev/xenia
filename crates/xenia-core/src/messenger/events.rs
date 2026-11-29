@@ -138,7 +138,9 @@ fn remember(record: &mut crate::accounts::AccountRecord, account: &Account) -> b
     let address = Some(account.user_id.clone()).filter(|a| !a.is_empty());
     let server = Some(account.homeserver.clone()).filter(|s| !s.is_empty());
     let name = account.display_name.clone().filter(|n| !n.trim().is_empty());
-    let before = (record.address.clone(), record.server.clone(), record.display_name.clone());
+    let before =
+        (record.address.clone(), record.server.clone(), record.display_name.clone(), record.avatar_url.clone());
+    record.avatar_url = account.avatar_url.clone();
     if address.is_some() {
         record.address = address;
     }
@@ -148,5 +150,31 @@ fn remember(record: &mut crate::accounts::AccountRecord, account: &Account) -> b
     if name.is_some() {
         record.display_name = name;
     }
-    before != (record.address.clone(), record.server.clone(), record.display_name.clone())
+    before != (record.address.clone(), record.server.clone(), record.display_name.clone(), record.avatar_url.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{accounts::AccountRecord, ids::Network};
+
+    fn account(avatar: Option<&str>) -> Account {
+        Account {
+            user_id: "@luke:x".into(),
+            display_name: Some("Luke".into()),
+            avatar_url: avatar.map(str::to_owned),
+            device_id: "D".into(),
+            homeserver: "https://x".into(),
+        }
+    }
+
+    #[test]
+    fn the_extensions_label_carries_the_accounts_photo_and_loses_it_when_removed() {
+        let mut record = AccountRecord::new(AccountId::new_random(), Network::Matrix);
+        assert!(remember(&mut record, &account(Some("mxc://x/me"))));
+        assert_eq!(record.label().avatar_url.as_deref(), Some("mxc://x/me"));
+        assert!(remember(&mut record, &account(None)), "removed");
+        assert_eq!(record.label().avatar_url, None);
+        assert!(!remember(&mut record, &account(None)), "nothing new");
+    }
 }

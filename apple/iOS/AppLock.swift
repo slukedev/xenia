@@ -34,6 +34,7 @@ final class AppLock {
             defaults.set(requiresUnlock, forKey: Keys.requiresUnlock)
             AppGroup.isAppLockOn = requiresUnlock
             Notifier.registerCategories()
+            XeniaAppDelegate.model?.lockChanged()
         }
     }
     var hidesInAppSwitcher: Bool {

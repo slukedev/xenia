@@ -17,6 +17,18 @@ pub const MAX_REACTION_BYTES: usize = 64;
 pub const MAX_MAM_PAGE: usize = 250;
 /// How many pages one catch-up reads before stopping, so a huge backlog can't stall a connect.
 pub const MAX_MAM_PAGES: usize = 40;
+/// On a fresh sign-in, the archive is read back until this many conversations are known (or
+/// [`MAX_MAM_PAGES`] pages were read, over as many launches as that takes).
+pub const BACKFILL_CONVERSATIONS: usize = 50;
+/// Contacts whose newest archived message is asked for one by one after that, so a chat older
+/// than the pages read back still shows.
+pub const MAX_ARCHIVE_PROBES: usize = 500;
+/// Archive requests in flight at once while probing contacts.
+pub const ARCHIVE_PROBE_CONCURRENCY: usize = 4;
+/// Groups joined at once after a connect.
+pub const ROOM_JOIN_CONCURRENCY: usize = 8;
+/// Groups joined after a connect; the rest are listed as not joined.
+pub const MAX_JOINED_ROOMS: usize = 1_000;
 /// File names shown to people and sent to upload services, in characters.
 pub const MAX_FILE_NAME_CHARS: usize = 128;
 /// The largest avatar we fetch or publish.

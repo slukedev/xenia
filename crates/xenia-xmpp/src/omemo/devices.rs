@@ -255,7 +255,7 @@ pub(crate) fn republish_bundle_soon(inner: &Arc<Inner>, version: Version) {
         return;
     }
     let inner = inner.clone();
-    tokio::spawn(async move {
+    inner.spawner().spawn(async move {
         tokio::time::sleep(REPUBLISH_GATHER).await;
         inner.rt().bundles_pending.remove(&version);
         if let Err(error) = publish_bundle(&inner, version).await {
@@ -346,7 +346,7 @@ pub(crate) async fn on_device_list_event(
         // Another client replaced the list without us: put ourselves back, or nobody encrypts
         // for this device.
         let inner = inner.clone();
-        tokio::spawn(async move {
+        inner.spawner().spawn(async move {
             let published = async {
                 publish_bundle(&inner, version).await?;
                 publish_list(&inner, version).await

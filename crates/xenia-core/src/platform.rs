@@ -58,6 +58,11 @@ pub struct ClientConfig {
     /// resolver.
     #[uniffi(default = None)]
     pub srv_resolver: Option<std::sync::Arc<dyn SrvResolver>>,
+    /// A folder only the app opens, outside any shared container, for the message search index:
+    /// iOS kills an app suspended while it holds a lock on a file in a shared container, and the
+    /// index locks its files as it writes. `None` keeps it beside the stores.
+    #[uniffi(default = None)]
+    pub index_dir: Option<String>,
 }
 
 impl std::fmt::Debug for ClientConfig {
@@ -69,6 +74,7 @@ impl std::fmt::Debug for ClientConfig {
             .field("user_agent", &self.user_agent)
             .field("default_server", &self.default_server)
             .field("srv_resolver", &self.srv_resolver.as_ref().map(|_| "the platform's"))
+            .field("index_dir", &self.index_dir)
             .finish()
     }
 }

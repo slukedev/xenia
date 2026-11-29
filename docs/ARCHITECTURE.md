@@ -309,7 +309,8 @@ Generated into `apple/XeniaCore/Generated`; the Rust doc comments are the refere
   session from before accounts), restores every account. `accounts()`, `add_account(credentials,
   appearance)`, `sign_in_again(account, credentials)`, `remove_account`, `update_account`,
   `reorder_accounts`, `check_matrix_server`, `check_xmpp_server`, `matrix(account)`.
-- Device: `pause`, `resume`, `network_changed`, `set_notification_context` (with the open
+- Device: `pause` (returns once sync has stopped, the search index is parked and XMPP's
+  background writes have drained, so iOS can suspend the app holding no lock), `resume`, `network_changed`, `set_notification_context` (with the open
   `ConversationRef`), `set_send_read_receipts`, `set_show_membership_changes`,
   `register_push`, `unregister_push`, `storage_usage`, `clear_media_cache`,
   `send_handed_off` (an extension left something in the outbox).
@@ -458,8 +459,10 @@ lost, bringing back only accounts whose session secret is still there. An entry 
 wrote that this one can't read is kept as it is.
 
 Each Matrix account's session gets a folder under the app's data directory with the SDK's SQLite
-stores (state, crypto, event cache) and the search index, all encrypted with a random 32-byte
-passphrase. The passphrase and the session tokens live in the secret store under the account's
+stores (state, crypto, event cache), and the search index gets one in the app's own container
+(`index_dir`, outside the App Group: iOS kills an app suspended while it holds a lock on a file in
+a shared container, and the index locks its files as it writes). Both are encrypted with a random
+32-byte passphrase. The passphrase and the session tokens live in the secret store under the account's
 own key (`xenia.session.v1.<account id>`). Files saved for Quick Look and sharing live in
 `<cache>/files/<account id>`. Removing an account deletes its folder, its files, its secret and
 its outbox entries, and nothing of any other account's.

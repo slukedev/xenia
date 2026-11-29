@@ -237,22 +237,29 @@ struct CreateAccountSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            CreateAccountForm(form: CreateAccountModel(prefill: prefill)) { account in
-                // From the welcome screen, the first account swaps it for the app: the sheet's
-                // state goes too, so the app doesn't open it again.
-                model.navigation.sheet = nil
-                dismiss()
-                model.navigation.page = account.id
-            }
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel) { dismiss() }
-                }
-            }
-        }
         #if os(macOS)
-        .frame(width: 460, height: 560)
+        form
+            .environment(\.closeSheet, dismiss)
+            .macSheetSize()
+        #else
+        NavigationStack {
+            form
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel", role: .cancel) { dismiss() }
+                    }
+                }
+        }
         #endif
+    }
+
+    private var form: some View {
+        CreateAccountForm(form: CreateAccountModel(prefill: prefill)) { account in
+            // From the welcome screen, the first account swaps it for the app: the sheet's
+            // state goes too, so the app doesn't open it again.
+            model.navigation.sheet = nil
+            dismiss()
+            model.navigation.page = account.id
+        }
     }
 }

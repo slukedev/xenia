@@ -125,6 +125,7 @@ pub(crate) const CAPABILITIES: AccountCapabilities = AccountCapabilities {
     notification_keywords: false,
     matrix_links: false,
     push: true,
+    group_service_available: true,
 };
 
 /// How long the app waits for an extension to let go of the session lock.
@@ -163,6 +164,8 @@ pub(crate) struct XmppNetwork {
     push_available: Arc<AtomicBool>,
     /// The server takes files (an upload service), as of the last connect.
     uploads: Arc<AtomicBool>,
+    /// The server has a group chat service, as of the last connect.
+    rooms_service: Arc<AtomicBool>,
     /// Where pushes go, once the app has said; registered after every connect.
     push_target: Arc<Mutex<Option<PushTarget>>>,
     paused: AtomicBool,
@@ -181,6 +184,7 @@ impl XmppNetwork {
             snapshot: Arc::default(),
             push_available: Arc::new(AtomicBool::new(true)),
             uploads: Arc::new(AtomicBool::new(true)),
+            rooms_service: Arc::new(AtomicBool::new(true)),
             push_target: Arc::default(),
             paused: AtomicBool::new(false),
         })
@@ -231,6 +235,7 @@ impl XmppNetwork {
         let mut tasks = lists.start();
         tasks.push(self.watch_connection(account.clone(), Arc::clone(&state)));
         tasks.push(self.watch_outbox(account.clone()));
+        tasks.push(self.watch_server(account.clone()));
         let live = Arc::new(Live {
             account: account.clone(),
             state,
@@ -276,6 +281,38 @@ impl XmppNetwork {
         })
     }
 
+    /// Follows what the server offers, learned after each connect: Attach comes and goes with
+    /// its upload service.
+    fn watch_server(self: &Arc<Self>, account: XmppAccount) -> TaskGuard {
+        let me = Arc::downgrade(self);
+        let mut events = account.subscribe();
+        TaskGuard::spawn(async move {
+            loop {
+                use tokio::sync::broadcast::error::RecvError;
+                match events.recv().await {
+                    Ok(xenia_xmpp::XmppEvent::ServerDiscovered) | Err(RecvError::Lagged(_)) => {}
+                    Ok(_) => continue,
+                    Err(RecvError::Closed) => return,
+                }
+                let Some(network) = me.upgrade() else { return };
+                let uploads = account.server_info().upload_service.is_some();
+                // A server that can't be asked keeps what was known.
+                let rooms = account
+                    .find_room_service()
+                    .await
+                    .map_or(network.rooms_service.load(Ordering::Acquire), |s| s.is_some());
+                let uploads_changed = network.uploads.swap(uploads, Ordering::AcqRel) != uploads;
+                let rooms_changed = network.rooms_service.swap(rooms, Ordering::AcqRel) != rooms;
+                if uploads_changed || rooms_changed {
+                    let jid = account.jid().clone();
+                    let name = account.fetch_nickname(&jid).await.ok().flatten();
+                    let avatar = account.avatar(&jid).await.ok().flatten().map(|a| a.hash);
+                    network.events.on_account_changed(Self::profile_of(&account, name, avatar.as_deref()));
+                }
+            }
+        })
+    }
+
     /// Looks for what an extension handed over while the app runs the session: when the
     /// outbox changed, and again a while after something couldn't be sent.
     fn watch_outbox(self: &Arc<Self>, account: XmppAccount) -> TaskGuard {
@@ -310,7 +347,6 @@ impl XmppNetwork {
     /// handed over.
     async fn after_connect(&self, account: &XmppAccount, state: &LocalState) {
         self.drain_outbox(account).await;
-        self.uploads.store(account.server_info().upload_service.is_some(), Ordering::Release);
         let me = account.jid().clone();
         let name = account.fetch_nickname(&me).await.ok().flatten();
         let avatar = account.avatar(&me).await.ok().flatten().map(|a| a.hash);
@@ -443,6 +479,7 @@ impl NetworkAccount for Arc<XmppNetwork> {
         AccountCapabilities {
             push: self.push_available.load(Ordering::Acquire),
             attachments: self.uploads.load(Ordering::Acquire),
+            group_service_available: self.rooms_service.load(Ordering::Acquire),
             ..CAPABILITIES
         }
     }
@@ -501,7 +538,7 @@ impl NetworkAccount for Arc<XmppNetwork> {
         self.paused.store(true, Ordering::Release);
         let Ok(live) = self.live().await else { return };
         live.account.set_active(false);
-        live.account.pause();
+        live.account.pause().await;
         // An extension may run the session while the app is away.
         live.lock.lock().await.take();
     }
@@ -545,6 +582,10 @@ impl NetworkAccount for Arc<XmppNetwork> {
     async fn clear_media_cache(&self) -> Result<()> {
         remove_folder(&session::media_folder(&self.config, &self.id)).await;
         Ok(())
+    }
+
+    async fn upload_limit(&self) -> Option<u64> {
+        self.account().await.ok()?.server_info().upload_max_bytes
     }
 
     async fn mark_read(&self, id: String) -> Result<()> {
@@ -726,6 +767,11 @@ impl NetworkAccount for Arc<XmppNetwork> {
     async fn set_topic(&self, id: String, topic: String) -> Result<()> {
         let account = self.account().await?;
         account.set_subject(&bare_of(&id)?, topic.trim()).await.map_err(convert::error)
+    }
+
+    /// Occupants and contacts are already here: nothing is asked of the server.
+    async fn known_members(&self, id: String) -> Option<Vec<Member>> {
+        self.members(id).await.ok()
     }
 
     async fn members(&self, id: String) -> Result<Vec<Member>> {
@@ -943,6 +989,14 @@ impl NetworkAccount for Arc<XmppNetwork> {
             uri = XmppAccount::resolve_invite_page(&self.engine_config(account.jid().clone()), &link)
                 .await
                 .map_err(convert::error)?;
+            // A web page speaks only for its own server's contacts: it mustn't join groups or
+            // start chats elsewhere on my behalf.
+            let page_host = url::Url::parse(&link).ok().and_then(|u| u.host_str().map(str::to_owned));
+            let allowed = matches!(&uri, xenia_xmpp::XmppUri::Roster { jid, .. }
+                if page_host.as_deref().is_some_and(|host| page_vouches_for(host, jid.domain().as_str())));
+            if !allowed {
+                return Err(XeniaError::InviteInvalid);
+            }
         }
         match uri {
             xenia_xmpp::XmppUri::Roster { jid, name, preauth, .. } => {
@@ -1058,22 +1112,25 @@ impl NetworkAccount for Arc<XmppNetwork> {
         account.avatar(&jid).await.map_err(convert::error)?.map(|a| a.bytes).ok_or(XeniaError::NotFound)
     }
 
-    async fn load_thumbnail(&self, source: String, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+    async fn load_thumbnail(&self, source: String, width_px: u32, height_px: u32, force: bool) -> Result<Vec<u8>> {
         // XMPP servers don't scale files (and can't, for encrypted ones): the photo comes whole
         // and is scaled down here, once per size, with bounded decoding.
         let account = self.account().await?;
-        thumbnail(&account, &source, &session::media_folder(&self.config, &self.id), width_px, height_px).await
+        let folder = session::media_folder(&self.config, &self.id);
+        thumbnail(&account, &source, &folder, Thumbnail { width_px, height_px, force }).await
     }
 
     async fn load_media(&self, source: String) -> Result<Vec<u8>> {
         let account = self.account().await?;
-        let path = download(&account, &source, &session::media_folder(&self.config, &self.id)).await?;
+        let path =
+            download(&account, &source, &session::media_folder(&self.config, &self.id), MAX_DOWNLOAD_BYTES).await?;
         tokio::fs::read(&path).await.map_err(XeniaError::from)
     }
 
     async fn save_media(&self, source: String, filename: String) -> Result<String> {
         let account = self.account().await?;
-        let cached = download(&account, &source, &session::media_folder(&self.config, &self.id)).await?;
+        let cached =
+            download(&account, &source, &session::media_folder(&self.config, &self.id), MAX_DOWNLOAD_BYTES).await?;
         let folder = crate::media::saved_files_dir(&self.config.cache_dir, &self.id);
         tokio::fs::create_dir_all(&folder).await?;
         let name = xenia_xmpp::limits::sanitize_file_name(&filename);
@@ -1156,6 +1213,13 @@ impl XmppNetwork {
     }
 }
 
+/// Whether an invite page on `host` may name a contact on `domain`: its own, or one under it.
+fn page_vouches_for(host: &str, domain: &str) -> bool {
+    let (host, domain) =
+        (host.trim_end_matches('.').to_ascii_lowercase(), domain.trim_end_matches('.').to_ascii_lowercase());
+    domain == host || domain.ends_with(&format!(".{host}")) || host.ends_with(&format!(".{domain}"))
+}
+
 /// My nickname in groups: my name on the network's address.
 fn my_nick(account: &XmppAccount) -> String {
     account.jid().node().map(|n| n.to_string()).unwrap_or_else(|| "me".into())
@@ -1223,13 +1287,27 @@ async fn move_pins_to_marks(account: &XmppAccount, state: &LocalState) {
 /// A downscaled copy of a photo for showing in a conversation: made once per size from the
 /// downloaded file and cached beside it. Only photos get one; a format that can't be decoded
 /// here (HEIC) comes whole, as before, when it's small enough.
-pub(crate) async fn thumbnail(
-    account: &XmppAccount,
-    source: &str,
-    folder: &Path,
-    width_px: u32,
-    height_px: u32,
-) -> Result<Vec<u8>> {
+/// The size a thumbnail is asked for, and whether the person asked for it (a tap) rather than
+/// the conversation showing it by itself.
+pub(crate) struct Thumbnail {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub force: bool,
+}
+
+pub(crate) async fn thumbnail(account: &XmppAccount, source: &str, folder: &Path, asked: Thumbnail) -> Result<Vec<u8>> {
+    if let Some(key) = convert::parse_upload_handle(source) {
+        // Mine, still on its way: shown from the copy here.
+        let path = timeline::upload_path(folder, key);
+        let size = crate::thumbnails::Size::bucket(asked.width_px, asked.height_px);
+        let cached = crate::thumbnails::cached_path(&path, size);
+        if let Ok(bytes) = tokio::fs::read(&cached).await {
+            return Ok(bytes);
+        }
+        return tokio::task::spawn_blocking(move || crate::thumbnails::make(&path, None, size, &cached))
+            .await
+            .map_err(XeniaError::generic)?;
+    }
     let id = parse_file_handle(source).ok_or(XeniaError::NotFound)?;
     let message = account.message(id).await.map_err(convert::error)?.ok_or(XeniaError::NotFound)?;
     let attachment = message.attachment.as_ref().ok_or(XeniaError::NotFound)?;
@@ -1240,8 +1318,12 @@ pub(crate) async fn thumbnail(
     if attachment.size.is_some_and(|s| s > crate::thumbnails::MAX_SOURCE_BYTES) {
         return Err(XeniaError::TooLarge);
     }
-    let size = crate::thumbnails::Size::bucket(width_px, height_px);
-    let path = download(account, source, folder).await?;
+    let size = crate::thumbnails::Size::bucket(asked.width_px, asked.height_px);
+    let cached_already = tokio::fs::try_exists(folder.join(download_name(&attachment.url))).await.unwrap_or(false);
+    if !asked.force && !cached_already && from_stranger(account, &message).await {
+        return Err(XeniaError::FromStranger);
+    }
+    let path = download(account, source, folder, crate::thumbnails::MAX_SOURCE_BYTES).await?;
     let cached = crate::thumbnails::cached_path(&path, size);
     if let Ok(bytes) = tokio::fs::read(&cached).await {
         return Ok(bytes);
@@ -1252,20 +1334,49 @@ pub(crate) async fn thumbnail(
         .map_err(XeniaError::generic)?
 }
 
-/// Downloads the file behind a handle into the media folder once, returning where it is.
-pub(crate) async fn download(account: &XmppAccount, source: &str, folder: &Path) -> Result<std::path::PathBuf> {
+/// A photo arriving in a one-to-one chat from someone I haven't accepted as a contact: a
+/// stranger could otherwise make the app fetch whatever they like, from wherever they like.
+async fn from_stranger(account: &XmppAccount, message: &xenia_xmpp::Message) -> bool {
+    if message.is_outgoing {
+        return false;
+    }
+    let jid = message.conversation.to_bare();
+    let kind = account.conversation(&jid).await.ok().flatten().map(|c| c.kind);
+    if kind != Some(ConversationKind::Chat) {
+        return false;
+    }
+    let contact = account.contact(&jid).await.ok().flatten();
+    !contact.is_some_and(|c| c.subscription.shares_ours())
+}
+
+/// The media folder's name for a file, from its address.
+pub(crate) fn download_name(url: &str) -> String {
     use sha2::Digest;
+    let digest = sha2::Sha256::digest(url.as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Downloads the file behind a handle into the media folder once, returning where it is.
+/// Refuses one larger than `max` bytes, whatever it claimed.
+pub(crate) async fn download(
+    account: &XmppAccount,
+    source: &str,
+    folder: &Path,
+    max: u64,
+) -> Result<std::path::PathBuf> {
+    if let Some(key) = convert::parse_upload_handle(source) {
+        let path = timeline::upload_path(folder, key);
+        return if tokio::fs::try_exists(&path).await.unwrap_or(false) { Ok(path) } else { Err(XeniaError::NotFound) };
+    }
     let id = parse_file_handle(source).ok_or(XeniaError::NotFound)?;
     let message = account.message(id).await.map_err(convert::error)?.ok_or(XeniaError::NotFound)?;
     let attachment = message.attachment.ok_or(XeniaError::NotFound)?;
-    let digest = sha2::Sha256::digest(attachment.url.as_bytes());
-    let name: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    let path = folder.join(name);
+    let path = folder.join(download_name(&attachment.url));
     if tokio::fs::try_exists(&path).await.unwrap_or(false) {
         return Ok(path);
     }
     tokio::fs::create_dir_all(folder).await?;
-    account.download_to(&attachment.url, &path, MAX_DOWNLOAD_BYTES, None).await.map_err(convert::error)?;
+    account.download_to(&attachment.url, &path, max, None).await.map_err(convert::error)?;
     Ok(path)
 }
 
