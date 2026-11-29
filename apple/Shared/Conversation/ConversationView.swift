@@ -204,7 +204,7 @@ private struct TimelineScroll: View {
                 if thread == nil, isNearBottom { markReadIfVisible() }
             }
             .task(id: conversation.ref) {
-                await model.gate.wait(for: ref.accountId)
+                await model.gate.wait(for: conversation.ref.accountId)
                 guard !Task.isCancelled else { return }
                 members = (try? await model.messenger.members(conversation: conversation.ref)) ?? []
             }

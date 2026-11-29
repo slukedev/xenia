@@ -336,7 +336,7 @@ struct DevicesList: View {
                 ForEach(arrangement.others) { owner in
                     Section {
                         ForEach(owner.devices, id: \.deviceId) { identity in
-                            DeviceRow(identity: identity, devices: devices)
+                            EncryptionDeviceRow(identity: identity, devices: devices)
                         }
                     } header: {
                         Text(verbatim: ownerName(owner.owner))
@@ -344,10 +344,10 @@ struct DevicesList: View {
                 }
                 Section {
                     if let mine = arrangement.thisDevice {
-                        DeviceRow(identity: mine, devices: devices, isThisDevice: true)
+                        EncryptionDeviceRow(identity: mine, devices: devices, isThisDevice: true)
                     }
                     ForEach(arrangement.myOtherDevices, id: \.deviceId) { identity in
-                        DeviceRow(identity: identity, devices: devices)
+                        EncryptionDeviceRow(identity: identity, devices: devices)
                     }
                 } header: {
                     Text(EncryptionCopy.myDevices)
@@ -409,7 +409,7 @@ struct DevicesSheet: View {
 
 /// One device: whose and which, its fingerprint in groups to compare aloud, how it stands, and
 /// the decisions. A new device asks plainly; the others keep theirs in a menu.
-struct DeviceRow: View {
+struct EncryptionDeviceRow: View {
     let identity: EncryptionIdentity
     let devices: EncryptionDevices
     var isThisDevice = false
@@ -546,7 +546,7 @@ struct NewDevicesSheet: View {
             Form {
                 Section {
                     ForEach(devices.identities, id: \.self) { identity in
-                        DeviceRow(identity: identity, devices: devices)
+                        EncryptionDeviceRow(identity: identity, devices: devices)
                     }
                 } footer: {
                     Text(EncryptionCopy.newDevicesFooter)

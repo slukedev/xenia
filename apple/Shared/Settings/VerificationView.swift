@@ -263,7 +263,7 @@ private struct EmojiGrid: View {
 }
 
 #Preview("Both Asked at Once") {
-    let verification = VerificationModel(kind: .thisDevice)
+    let verification = VerificationModel(kind: .thisDevice, accountID: "preview")
     verification.apply(.ended(reason: .crossed))
     return VerificationView(verification: verification)
         .environment(AppModel())

@@ -332,8 +332,8 @@ final class ConversationModel {
                 } else {
                     try await controller.send(message: message, replyTo: replyID)
                 }
-            } giveBack: { [weak self] in
-                self?.giveBack(typed)
+            } giveBack: {
+                self.giveBack(typed)
             }
         }
     }
