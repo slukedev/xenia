@@ -19,6 +19,8 @@ import tls from 'node:tls';
 import { spawnSync } from 'node:child_process';
 
 const HOST = '127.0.0.1';
+// Certificate checks are skipped only for the local dev server on this machine (below).
+const LOOPBACK = ['127.0.0.1', '::1', 'localhost'].includes(HOST);
 const DOMAIN = 'localhost';
 const GROUPS = 'rooms.localhost';
 const PASSWORD = 'relay-dev-password';
@@ -65,8 +67,10 @@ class Client {
     this.n = 0;
   }
   async connect() {
-    // The local server's certificate comes from mkcert or Quark's self-signed fallback.
-    this.sock = tls.connect({ host: HOST, port: 5223, servername: DOMAIN, rejectUnauthorized: false });
+    // The local server's certificate comes from mkcert or Quark's self-signed fallback, so it isn't
+    // checked; any other host would be, and this script refuses to talk to one anyway.
+    if (!LOOPBACK) throw new Error(`${HOST} isn't this machine; the seed script only fills a local Quark`);
+    this.sock = tls.connect({ host: HOST, port: 5223, servername: DOMAIN, rejectUnauthorized: !LOOPBACK });
     await new Promise((ok, fail) => this.sock.once('secureConnect', ok).once('error', fail));
     this.sock.setEncoding('utf8');
     this.sock.on('data', (d) => {
