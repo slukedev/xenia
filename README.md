@@ -8,7 +8,8 @@
 
 <p align="center">A <a href="https://matrix.org">Matrix</a> and <a href="https://xmpp.org">XMPP</a> messenger for iPhone and Mac, with one Rust engine underneath.</p>
 
-<p align="center">TestFlight here: <a href="https://testflight.apple.com/join/2mnCHzFs">https://testflight.apple.com/join/2mnCHzFs</a></p>
+<p align="center">Matrix-Only TestFlight Here (beta): <a href="https://testflight.apple.com/join/2mnCHzFs">https://testflight.apple.com/join/2mnCHzFs</a></p>
+<p align="center">Matrix+XMPP TestFlight Here (pre-alpha): <a href="https://testflight.apple.com/join/5K3Fnk1N">https://testflight.apple.com/join/5K3Fnk1N</a></p>
 
 <p align="center">
   <img src="docs/images/pr4/mac-conversation-dark.png" width="820" alt="Xenia on the Mac: the conversations beside an open group chat">
