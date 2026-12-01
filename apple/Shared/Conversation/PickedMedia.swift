@@ -1,9 +1,6 @@
 import CoreTransferable
 import Foundation
 import UniformTypeIdentifiers
-#if os(iOS)
-import UIKit
-#endif
 
 /// A photo or video from the Photos picker, received as a file (the originals can be large, so
 /// they're never loaded into memory whole).
@@ -28,7 +25,7 @@ struct PickedMedia: Transferable {
         try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
     }
 
-    /// A picture pasted as data, written to a file of its own to send.
+    /// A picture shared as data, written to a file of its own to send.
     @concurrent
     static func saving(_ data: Data, as type: UTType) async throws -> PickedMedia {
         let folder = Self.folder.appending(path: UUID().uuidString, directoryHint: .isDirectory)
@@ -47,23 +44,4 @@ struct PickedMedia: Transferable {
         try FileManager.default.copyItem(at: file, to: destination)
         return destination
     }
-
-    #if os(iOS)
-    /// A photo or video was copied. Asking doesn't read it, so iOS shows no paste banner.
-    static var isOnPasteboard: Bool {
-        let pasteboard = UIPasteboard.general
-        return pasteboard.hasImages || pasteboard.contains(pasteboardTypes: [UTType.movie, .mpeg4Movie, .quickTimeMovie].map(\.identifier), inItemSet: nil)
-    }
-
-    static func canLoad(from provider: NSItemProvider) -> Bool {
-        provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
-            || provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
-    }
-
-    static func load(from provider: NSItemProvider) async throws -> PickedMedia {
-        try await withCheckedThrowingContinuation { continuation in
-            _ = provider.loadTransferable(type: PickedMedia.self) { continuation.resume(with: $0) }
-        }
-    }
-    #endif
 }

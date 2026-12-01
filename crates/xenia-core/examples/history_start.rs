@@ -4,58 +4,19 @@
 //!
 //!   cargo run -p xenia-core --example history_start -- <user> <password> <room id>
 //!
-//! Uses a throwaway data folder and signs out at the end.
+//! Uses a throwaway data folder and removes the account at the end.
 
 #![recursion_limit = "256"]
 
+#[path = "common/mod.rs"]
+mod common;
+
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use xenia_core::*;
-
-#[derive(Default)]
-struct Memory(Mutex<HashMap<String, String>>);
-
-impl SecretStore for Memory {
-    fn load(&self, key: String) -> Option<String> {
-        self.0.lock().unwrap().get(&key).cloned()
-    }
-    fn save(&self, key: String, value: String) -> bool {
-        self.0.lock().unwrap().insert(key, value);
-        true
-    }
-    fn delete(&self, key: String) {
-        self.0.lock().unwrap().remove(&key);
-    }
-}
-
-#[derive(Default)]
-struct Events {
-    rooms: Mutex<Vec<RoomSummary>>,
-}
-
-impl ClientListener for Events {
-    fn on_session_changed(&self, state: SessionState) {
-        println!("session: {state:?}");
-    }
-    fn on_account_changed(&self, _: Account) {}
-    fn on_connection_changed(&self, state: ConnectionState) {
-        println!("connection: {state:?}");
-    }
-    fn on_rooms_changed(&self, rooms: Vec<RoomSummary>, is_loaded: bool) {
-        if is_loaded {
-            *self.rooms.lock().unwrap() = rooms;
-        }
-    }
-    fn on_incoming_message(&self, _: IncomingMessage) {}
-    fn on_encryption_changed(&self, _: EncryptionStatus) {}
-    fn on_verification_request(&self, peer: VerificationPeer) {
-        println!("verification request from {}", peer.user_id);
-    }
-}
 
 #[derive(Default)]
 struct Rows(Mutex<Option<TimelineUpdate>>);
@@ -72,22 +33,15 @@ async fn main() {
     let mut args = std::env::args().skip(1);
     let (user, password, room_id) = (args.next().unwrap(), args.next().unwrap(), args.next().unwrap());
     let dir = tempfile::tempdir().unwrap();
-    let config = ClientConfig {
-        data_dir: dir.path().join("data").to_string_lossy().into(),
-        cache_dir: dir.path().join("cache").to_string_lossy().into(),
-        device_name: "Xenia history check".into(),
-        user_agent: "Xenia/history".into(),
-        default_server: "localhost:8008".into(),
-    };
-    let events = Arc::new(Events::default());
-    let client = XeniaClient::new(config, Arc::new(Memory::default()), events.clone());
-    client.clone().sign_in("localhost:8008".into(), user, password).await.unwrap();
-    while !events.rooms.lock().unwrap().iter().any(|r| r.id == room_id) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let (messenger, heard) =
+        common::messenger(common::config(dir.path(), "history check"), Arc::new(common::Memory::default()));
+    messenger.clone().start().await;
+    let account = messenger.clone().add_account(common::matrix(&user, &password), common::plain()).await.unwrap();
+    heard.conversations(|rooms| rooms.iter().any(|r| r.id == room_id)).await;
 
     let rows = Arc::new(Rows::default());
-    let timeline = client.timeline(room_id, TimelineFocus::Live, rows.clone()).await.unwrap();
+    let conversation = ConversationRef { account_id: account.id.clone(), id: room_id };
+    let timeline = messenger.timeline(conversation, TimelineFocus::Live, rows.clone()).await.unwrap();
     let mut requests = 0;
     let started = std::time::Instant::now();
     loop {
@@ -108,5 +62,5 @@ async fn main() {
             timeline.load_older().await;
         }
     }
-    client.sign_out().await;
+    messenger.remove_account(account.id).await.unwrap();
 }

@@ -293,6 +293,45 @@ struct SettingsToggleSection: View {
     }
 }
 
+/// One switch in a `SettingsToggleGroup`.
+struct SettingsToggle {
+    var title: LocalizedStringKey
+    var detail: String
+    var isOn: Binding<Bool>
+}
+
+/// Related switches: one group on the Mac, as System Settings sets them, each explaining itself
+/// under its name; on iPhone a section each, so every footer sits under its own switch.
+struct SettingsToggleGroup: View {
+    var header: LocalizedStringKey?
+    let toggles: [SettingsToggle]
+
+    var body: some View {
+        #if os(macOS)
+        Section {
+            ForEach(toggles.indices, id: \.self) { index in
+                let toggle = toggles[index]
+                SettingsDetailRow(title: Text(toggle.title), detail: Text(toggle.detail)) {
+                    Toggle(toggle.title, isOn: toggle.isOn)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                }
+            }
+        } header: {
+            if let header { Text(header) }
+        }
+        #else
+        ForEach(toggles.indices, id: \.self) { index in
+            let toggle = toggles[index]
+            SettingsToggleSection(
+                title: toggle.title, detail: toggle.detail, isOn: toggle.isOn,
+                header: index == 0 ? header : nil
+            )
+        }
+        #endif
+    }
+}
+
 /// A button's title that turns into a small spinner while its work runs, without the row moving.
 struct WorkingLabel: View {
     let title: LocalizedStringKey
@@ -350,7 +389,7 @@ extension View {
 /// The height comes from the form's ideal size, never from anything measured and stored, so
 /// AppKit has nothing to loop on.
 struct SettingsPaneLayout: Layout {
-    static let width: CGFloat = 540
+    static let width: CGFloat = 660
 
     private var tallest: CGFloat {
         max(420, (NSScreen.main?.visibleFrame.height ?? 900) - 160)

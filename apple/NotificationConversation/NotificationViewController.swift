@@ -1,4 +1,5 @@
 import SwiftUI
+import XeniaCore
 import UIKit
 import UserNotifications
 import UserNotificationsUI
@@ -11,12 +12,13 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     private let replyBar = ReplyBar()
     private static let replyAction = "xenia.reply"
     private static let markReadAction = "xenia.markRead"
-    /// Xenia's lock is on: the notification shows what the banner did, with no history and no
-    /// reply field, until Xenia itself is unlocked.
-    private let isLocked = AppGroup.isAppLockOn
+    /// Xenia's lock is on, or the iPhone itself is locked: the notification shows what the
+    /// banner did, with no history and no reply field, until both are unlocked.
+    private let isLocked = AppGroup.isAppLockOn || AppGroup.isDeviceLocked
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        setLogSink(sink: CoreLog())
         let host = UIHostingController(rootView: ConversationPreview(model: model))
         host.view.backgroundColor = .clear
         addChild(host)

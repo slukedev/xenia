@@ -35,6 +35,8 @@ struct SharedContent {
     var pieces: [Piece] = []
     /// Some providers couldn't be read; the rest still go.
     var hadFailures = false
+    /// The page's title, when the app that shared a link said it (Safari does).
+    var title: String?
 
     var items: [SharedItem] { pieces.map(\.item) }
 
@@ -43,6 +45,11 @@ struct SharedContent {
     /// Reads every attachment of every shared item, in order.
     static func load(_ inputItems: [NSExtensionItem]) async -> SharedContent {
         var content = SharedContent()
+        content.title = inputItems.lazy.compactMap { item in
+            (item.attributedTitle ?? item.attributedContentText)?.string
+                .split(whereSeparator: \.isNewline).first
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+        }.first { !$0.isEmpty }
         for provider in inputItems.flatMap({ $0.attachments ?? [] }) {
             do {
                 if let piece = try await piece(from: provider) {

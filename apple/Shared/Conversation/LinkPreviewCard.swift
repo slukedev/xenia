@@ -9,6 +9,7 @@ struct LinkPreviewCard: View {
     let message: TimelineMessage
 
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     @Environment(\.openURL) private var openURL
     @Environment(\.conversationContext) private var context
     @State private var image: PlatformImage?
@@ -44,7 +45,7 @@ struct LinkPreviewCard: View {
                         .multilineTextAlignment(.leading)
                     Text(host)
                         .font(.footnote)
-                        .foregroundStyle(message.isOwn ? AnyShapeStyle(.white.opacity(0.8)) : AnyShapeStyle(.secondary))
+                        .foregroundStyle(message.isOwn ? AnyShapeStyle(context.ownBubble.inkColor.opacity(0.8)) : AnyShapeStyle(.secondary))
                         .lineLimit(1)
                 }
                 .padding(.horizontal, Theme.Spacing.m)
@@ -54,16 +55,16 @@ struct LinkPreviewCard: View {
             // The tail hangs into the margin, as text bubbles' tails do.
             .padding(message.isOwn ? .trailing : .leading, tailWidth)
             // The bubble's own color, as the text above it wears.
-            .background(BubbleFill(isOwn: message.isOwn, mentionsMe: message.mentionsMe))
+            .background(BubbleFill(isOwn: message.isOwn, mentionsMe: message.mentionsMe, own: context.ownBubble))
             .clipShape(BubbleShape(radius: Theme.Metrics.bubbleRadius, tail: tail, tailInside: true))
             .padding(message.isOwn ? .trailing : .leading, -tailWidth)
-            .foregroundStyle(message.isOwn ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+            .foregroundStyle(message.isOwn ? AnyShapeStyle(context.ownBubble.inkColor) : AnyShapeStyle(.primary))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .task(id: preview.image) {
             guard let source = preview.image, image == nil else { return }
-            image = await model.linkPreviews.image(for: source)
+            image = await model.linkPreviews.image(for: source, account: accountID)
         }
         #if os(macOS)
         .help(preview.url)

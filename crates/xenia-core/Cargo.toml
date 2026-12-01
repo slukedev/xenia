@@ -1,6 +1,6 @@
 [package]
 name = "xenia-core"
-description = "Xenia's shared engine: the Matrix client, its state and every rule the apps agree on."
+description = "Xenia's shared engine: every account on the device (Matrix and XMPP), its state and every rule the apps agree on."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "../../README.md"
-keywords = ["matrix", "messaging", "chat", "uniffi", "e2ee"]
+keywords = ["matrix", "xmpp", "messaging", "chat", "uniffi"]
 categories = ["network-programming"]
 # An app's engine, built with the apps rather than published on its own.
 publish = false
@@ -21,28 +21,44 @@ crate-type = ["lib", "staticlib", "cdylib"]
 name = "xenia_core"
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-eyeball = "0.8"
-eyeball-im = "0.9"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-matrix-sdk = { version = "0.19.1", features = ["bundled-sqlite", "markdown", "experimental-search"] }
-matrix-sdk-ui = { version = "0.19.1" }
-mime = "0.3"
-mime_guess = "2"
-regex = "1"
-ruma = { version = "0.17.2", features = ["html"] }
-serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
-serde_json = "1"
-thiserror = "2"
-tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-unicode-normalization = "0.1"
-uniffi = { workspace = true, features = ["tokio"] }
-url = "2"
-uuid = { version = "1", features = ["v4"] }
+async-trait = "0.1.92"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+eyeball = "0.8.8"
+eyeball-im = "0.9.1"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+# Thumbnails of photos received over XMPP, decoded with hard limits. Only the formats phones
+# send that are safe to decode in Rust; no threads (rayon) or native codecs.
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+matrix-sdk = { version = "0.20.0", features = ["bundled-sqlite", "markdown", "experimental-search"] }
+matrix-sdk-ui = { version = "0.20.0" }
+# Only for `crypto::AttachmentDecryptor`, which matrix-sdk doesn't re-export: capped media
+# downloads for the notification extension decrypt what they streamed.
+matrix-sdk-base = { version = "0.20.0", default-features = false, features = ["e2e-encryption"] }
+mime = "0.3.18"
+mime_guess = "2.0.5"
+regex = "1.13.2"
+ruma = { version = "0.18.0", features = ["html"] }
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.2"
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+# Not called directly: compiles `log` trace and debug records (raw stanzas from tokio-xmpp) out
+# of release builds, whatever a logger asks for. See `RELEASE_LOG_LIMITS`.
+log = { version = "0.4.29", features = ["release_max_level_info"] }
+unicode-normalization = "0.1.26"
+uniffi = { workspace = true, features = ["macro-scaffolding", "tokio"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }
+# The XMPP network: connection, history, OMEMO and files.
+xenia-xmpp = { path = "../xenia-xmpp" }
 
 [dev-dependencies]
-tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "test-util"] }
-tempfile = "3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "test-util"] }
+tempfile = "3.27.0"
+# The local search index itself, to prove what the app asks it finds the right messages.
+matrix-sdk-search = "0.20.0"
+# Real Quark servers for the XMPP adapter's tests.
+xenia-xmpp = { path = "../xenia-xmpp", features = ["testkit"] }

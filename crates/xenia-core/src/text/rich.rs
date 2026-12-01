@@ -21,6 +21,9 @@ pub struct RichSpan {
     pub code: bool,
     /// An http(s) or mailto link.
     pub link: Option<String>,
+    /// The words of the link read as an address somewhere other than where it goes
+    /// ("example.org" leading to another site): ask before opening it, showing where it goes.
+    pub link_mismatch: bool,
     /// A person mentioned with a pill: their Matrix ID.
     pub mention: Option<String>,
 }
@@ -36,6 +39,7 @@ impl RichSpan {
             && self.strike == other.strike
             && self.code == other.code
             && self.link == other.link
+            && self.link_mismatch == other.link_mismatch
             && self.mention == other.mention
     }
 }
@@ -87,6 +91,7 @@ struct Style {
     strike: bool,
     code: bool,
     link: Option<String>,
+    link_mismatch: bool,
     mention: Option<String>,
 }
 
@@ -157,6 +162,7 @@ impl Builder {
             strike: style.strike,
             code: style.code,
             link: style.link.clone(),
+            link_mismatch: style.link_mismatch,
             mention: style.mention.clone(),
         });
     }
@@ -308,7 +314,13 @@ impl Builder {
                         s.link = None;
                     })
                 } else if is_safe_link(&href) {
-                    styled(&|s| s.link = Some(href.clone()))
+                    let mut visible = String::new();
+                    collect_text(node, &mut visible);
+                    let mismatch = link_text_mismatch(&visible, &href);
+                    styled(&|s| {
+                        s.link = Some(href.clone());
+                        s.link_mismatch = mismatch;
+                    })
                 } else {
                     style.clone()
                 };
@@ -377,6 +389,44 @@ fn trim_edges(spans: &mut Vec<RichSpan>) {
     if let Some(last) = spans.last_mut() {
         last.text = last.text.trim_end().to_owned();
     }
+}
+
+/// Whether a link's words name a site (or address) other than the one it opens. Words that
+/// aren't an address ("the docs") never do.
+pub(crate) fn link_text_mismatch(visible: &str, href: &str) -> bool {
+    let words = visible.trim().trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '\'', '"']);
+    if words.is_empty() || words.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let lower = href.to_ascii_lowercase();
+    if let Some(address) = lower.strip_prefix("mailto:") {
+        let shown = words.strip_prefix("mailto:").unwrap_or(words);
+        let address = address.split('?').next().unwrap_or_default();
+        return shown.contains('@') && !shown.eq_ignore_ascii_case(address);
+    }
+    let Some(shown) = host_of_words(words) else { return false };
+    let opened = url::Url::parse(href).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_owned()));
+    opened.is_none_or(|opened| opened != shown)
+}
+
+/// The host that words like "www.Example.org/page" or "https://example.org" name, normalized
+/// as a URL's would be.
+fn host_of_words(words: &str) -> Option<String> {
+    let lower = words.to_ascii_lowercase();
+    let rest = ["https://", "http://"].iter().find_map(|scheme| lower.strip_prefix(scheme)).unwrap_or(&lower);
+    let host = rest.split(['/', '?', '#']).next()?;
+    let name = host.rsplit_once(':').map_or(
+        host,
+        |(name, port)| {
+            if port.chars().all(|c| c.is_ascii_digit()) { name } else { host }
+        },
+    );
+    let tld = name.rsplit_once('.')?.1;
+    if tld.chars().count() < 2 || !tld.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    let parsed = url::Url::parse(&format!("http://{host}")).ok()?;
+    parsed.host_str().map(|h| h.trim_start_matches("www.").to_owned())
 }
 
 fn is_safe_link(href: &str) -> bool {
@@ -503,6 +553,28 @@ pub fn linkify(text: &str) -> Vec<TextSegment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_whose_words_name_another_site_is_flagged() {
+        assert!(link_text_mismatch("paypal.com", "https://paypal.com.evil.example/login"));
+        assert!(link_text_mismatch("https://bank.example/", "https://attacker.example"));
+        assert!(link_text_mismatch("alice@example.org", "mailto:mallory@example.net"));
+    }
+
+    #[test]
+    fn a_link_whose_words_match_or_are_prose_is_not_flagged() {
+        assert!(!link_text_mismatch("www.Example.org/page", "https://example.org/page"));
+        assert!(!link_text_mismatch("the docs", "https://docs.example.org"));
+        assert!(!link_text_mismatch("click", "https://anywhere.example"));
+        assert!(!link_text_mismatch("example.org:8448", "https://example.org:8448/x"));
+    }
+
+    #[test]
+    fn the_mismatch_covers_a_link_split_across_styles() {
+        let blocks = parse_html(r#"<a href="https://evil.example"><b>bank</b>.example</a>"#);
+        let RichBlock::Paragraph { spans } = &blocks[0] else { panic!("a paragraph") };
+        assert!(spans.iter().all(|span| span.link_mismatch), "{spans:?}");
+    }
 
     fn para(spans: Vec<RichSpan>) -> RichBlock {
         RichBlock::Paragraph { spans }

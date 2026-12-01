@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security problem
-    url: https://github.com/reallukedev/xenia/security/advisories/new
+    url: https://github.com/slukedev/xenia/security/advisories/new
     about: Please report vulnerabilities privately, not in a public issue.

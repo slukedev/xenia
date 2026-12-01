@@ -9,8 +9,9 @@ use matrix_sdk::{
 };
 
 use crate::{
-    client::{ClientListener, XeniaClient},
-    error::{XeniaError, Result},
+    client::MatrixAccount,
+    error::{Result, XeniaError},
+    network::AccountEvents,
     runtime::{TaskGuard, run},
 };
 
@@ -52,7 +53,7 @@ fn status(client: &Client) -> EncryptionStatus {
 }
 
 /// Reports every change to backup or verification.
-pub(crate) fn watch_encryption(client: &Client, listener: Arc<dyn ClientListener>) -> TaskGuard {
+pub(crate) fn watch_encryption(client: &Client, listener: Arc<dyn AccountEvents>) -> TaskGuard {
     let client = client.clone();
     TaskGuard::spawn(async move {
         let encryption = client.encryption();
@@ -73,8 +74,32 @@ pub(crate) fn watch_encryption(client: &Client, listener: Arc<dyn ClientListener
     })
 }
 
+/// Whether the server publishes this device with this store's identity keys: `None` while it
+/// can't tell (the keys not uploaded yet, the server unreachable).
+pub(crate) async fn own_keys_match(client: &Client) -> Option<bool> {
+    use matrix_sdk::ruma::api::client::keys::get_keys;
+    let me = client.user_id()?.to_owned();
+    let device = client.device_id()?.to_owned();
+    let ed25519 = client.encryption().ed25519_key().await?;
+    let curve25519 = client.encryption().curve25519_key().await?.to_base64();
+    let mut request = get_keys::v3::Request::new();
+    request.device_keys.insert(me.clone(), vec![device.clone()]);
+    let response = client.send(request).await.ok()?;
+    let published = response.device_keys.get(&me)?.get(&device)?.deserialize().ok()?;
+    let keys: Vec<(String, String)> =
+        published.keys.iter().map(|(id, key)| (id.algorithm().to_string(), key.clone())).collect();
+    Some(keys_match(&keys, &ed25519, &curve25519))
+}
+
+/// Published `(algorithm, key)` pairs against this device's own keys. Both must be there and
+/// equal: a server holding other keys for this device means another copy made them.
+fn keys_match(published: &[(String, String)], ed25519: &str, curve25519: &str) -> bool {
+    let key = |algorithm: &str| published.iter().find(|(a, _)| a == algorithm).map(|(_, k)| k.as_str());
+    key("ed25519") == Some(ed25519) && key("curve25519") == Some(curve25519)
+}
+
 #[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Where backup and verification stand right now.
     pub async fn encryption_status(&self) -> Result<EncryptionStatus> {
         let core = self.core().await?;
@@ -127,5 +152,22 @@ impl XeniaClient {
     pub async fn reset_recovery_key(&self) -> Result<String> {
         let core = self.core().await?;
         run(async move { core.client.encryption().recovery().reset_key().await.map_err(XeniaError::generic) }).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn published(ed: &str, curve: &str) -> Vec<(String, String)> {
+        vec![("curve25519".into(), curve.into()), ("ed25519".into(), ed.into())]
+    }
+
+    #[test]
+    fn a_device_matches_only_with_both_of_its_keys() {
+        assert!(keys_match(&published("ED", "CU"), "ED", "CU"));
+        assert!(!keys_match(&published("OTHER", "CU"), "ED", "CU"), "signing key made elsewhere");
+        assert!(!keys_match(&published("ED", "OTHER"), "ED", "CU"), "identity key made elsewhere");
+        assert!(!keys_match(&[("ed25519".into(), "ED".into())], "ED", "CU"), "half the keys isn't a match");
     }
 }

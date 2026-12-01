@@ -13,7 +13,7 @@ enum MentionDestination: Equatable {
 
 /// Messages in one conversation that mention you, newest first. Choosing one goes to it.
 struct MentionListView: View {
-    let roomID: String
+    let ref: ConversationRef
     let open: (MentionDestination) -> Void
 
     @Environment(AppModel.self) private var model
@@ -39,7 +39,7 @@ struct MentionListView: View {
                         Text(failure)
                     } actions: {
                         Button("Try Again") {
-                            Task { await mentions.load(roomID: roomID, model: model) }
+                            Task { await mentions.load(ref, model: model) }
                         }
                     }
                 } else if !mentions.hasLoaded {
@@ -54,7 +54,8 @@ struct MentionListView: View {
                 }
             }
         }
-        .task(id: roomID) { await mentions.load(roomID: roomID, model: model) }
+        .environment(\.accountID, ref.accountId)
+        .task(id: ref) { await mentions.load(ref, model: model) }
     }
 }
 
@@ -123,7 +124,7 @@ final class MentionListModel {
     /// Why the list couldn't load (offline, say), until Try Again.
     private(set) var failure: String?
 
-    func load(roomID: String, model: AppModel) async {
+    func load(_ ref: ConversationRef, model: AppModel) async {
         failure = nil
         hasLoaded = false
         isSlow = false
@@ -133,7 +134,7 @@ final class MentionListModel {
         }
         defer { slow.cancel() }
         do {
-            hits = try await model.client.mentions(roomId: roomID, limit: 100)
+            hits = try await model.messenger.mentions(conversation: ref, limit: 100)
         } catch {
             // Not "No Mentions": say what happened, and let Try Again ask again.
             hits = []

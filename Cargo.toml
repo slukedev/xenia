@@ -1,17 +1,28 @@
 [workspace]
 resolver = "3"
-members = ["crates/xenia-core", "crates/uniffi-bindgen"]
+members = ["crates/xenia-core", "crates/uniffi-bindgen", "crates/xenia-omemo", "crates/xenia-xmpp"]
+# Vendored upstream code is built as a path dependency but not linted or tested as ours.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
 rust-version = "1.96"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/reallukedev/xenia"
-homepage = "https://github.com/reallukedev/xenia"
+repository = "https://github.com/slukedev/xenia"
+homepage = "https://github.com/slukedev/xenia"
+
+[patch.crates-io]
+# tokio-xmpp's stanza types, with one fix: `h` on a stream management `<failed/>` is optional
+# (XEP-0198), and Quark omits it. See third_party/xmpp-parsers/README.md.
+xmpp-parsers = { path = "third_party/xmpp-parsers" }
+# Search indexing off the async runtime, with fewer tantivy threads, and searches that don't
+# wait for it. See third_party/matrix-sdk/README.xenia.md.
+matrix-sdk = { path = "third_party/matrix-sdk" }
+matrix-sdk-search = { path = "third_party/matrix-sdk-search" }
 
 [workspace.dependencies]
-uniffi = { version = "0.31.0", default-features = false }
+uniffi = { version = "0.33.0", default-features = false }
 
 [profile.dev]
 # Keeps debug builds small; the matrix-sdk dependency tree is large.

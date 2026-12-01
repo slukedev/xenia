@@ -1,0 +1,2 @@
+# Upstream libsignal formatting, kept so the vendored sources stay byte-identical to upstream.
+edition = "2024"

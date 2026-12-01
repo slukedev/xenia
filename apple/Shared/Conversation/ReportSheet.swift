@@ -16,37 +16,29 @@ struct ReportSheet: View {
     @FocusState private var reasonFocused: Bool
 
     private var server: String {
-        model.account?.userId.split(separator: ":", maxSplits: 1).last.map(String.init) ?? String(localized: "your server")
+        model.account(conversation.ref.accountId)?.server.map(SignInModel.display) ?? String(localized: "your server")
     }
 
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: Theme.Spacing.m) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                Text("Report Message")
-                    .font(.title2.bold())
-                Text(explanation)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        MacSheet {
+            MacSheetHeader("Report Message", subtitle: explanation)
+            VStack(alignment: .leading, spacing: Theme.Spacing.m) {
+                TextField("Reason (Optional)", text: $reason, axis: .vertical)
+                    .lineLimit(3...6)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($reasonFocused)
+                Toggle("Block \(message.senderName)", isOn: $alsoBlock)
             }
-            TextField("Reason (Optional)", text: $reason, axis: .vertical)
-                .lineLimit(3...6)
-                .textFieldStyle(.roundedBorder)
-            Toggle("Block \(message.senderName)", isOn: $alsoBlock)
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Report", action: report)
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(isSending)
-            }
-            .padding(.top, Theme.Spacing.s)
+            .padding(.horizontal, MacSheetMetrics.margin)
+            .padding(.top, Theme.Spacing.xs)
+        } actions: {
+            SheetCancelButton { dismiss() }
+            Button("Report", action: report)
+                .sheetPrimaryAction()
+                .disabled(isSending)
         }
-        .padding(Theme.Spacing.xl)
-        .frame(width: 420)
+        .defaultFocus($reasonFocused, true)
         .errorAlert("Couldn’t Report the Message", message: $error)
         #else
         NavigationStack {
@@ -82,7 +74,7 @@ struct ReportSheet: View {
     }
 
     private var explanation: String {
-        if model.room(conversation.roomID)?.isEncrypted == true {
+        if conversation.encryption.isEncrypted {
             // The server only ever had the encrypted message.
             return String(localized: "The administrators of \(server) will see who sent this message and your reason. It’s encrypted, so they can’t read it. \(message.senderName) won’t be told.")
         }
@@ -107,7 +99,7 @@ struct ReportSheet: View {
             }
             if alsoBlock {
                 do {
-                    try await model.client.block(userId: message.senderId)
+                    try await model.messenger.block(accountId: conversation.ref.accountId, userId: message.senderId)
                 } catch {
                     isSending = false
                     self.error = String(localized: "The message was reported, but \(message.senderName) couldn’t be blocked. Try again.")

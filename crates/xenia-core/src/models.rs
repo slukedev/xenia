@@ -1,29 +1,25 @@
 //! The records apps read. They're view-ready: an app draws them without asking the SDK anything.
 
-use crate::content::{Body, Note};
+use crate::{
+    content::{Body, Note},
+    ids::AccountId,
+};
 
-/// The signed-in person.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
-pub struct Account {
+/// Who a network engine is signed in as, as it reports it to the account layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Account {
     pub user_id: String,
     pub display_name: Option<String>,
-    /// An `mxc://` URL; load it with `XeniaClient::load_avatar`.
+    /// A media handle; load it with `Messenger::load_avatar`.
     pub avatar_url: Option<String>,
     pub device_id: String,
-    /// The homeserver's address, like "https://matrix.example.org".
+    /// The server's address, like "https://matrix.example.org".
     pub homeserver: String,
 }
 
-impl Account {
-    /// The display name, or the user ID when there isn't one.
-    pub fn name(&self) -> String {
-        self.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| self.user_id.clone())
-    }
-}
-
-/// Where the session stands.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
-pub enum SessionState {
+/// Where a network engine's session stands, as it reports it to the account layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionState {
     /// Reading the saved session at launch.
     Restoring,
     /// No one is signed in. `reason` says why the last session ended, when it ended by itself.
@@ -35,6 +31,7 @@ pub enum SessionState {
     },
 }
 
+/// Why an account stopped being signed in by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum SignOutReason {
     /// The server revoked the session: signed out from another device, or the password changed.
@@ -42,9 +39,13 @@ pub enum SignOutReason {
     /// The saved session couldn't be opened on this device just now. It's kept, and the next
     /// launch tries again; signing in replaces it.
     RestoreFailed,
+    /// This device's encryption keys aren't the ones its account knows it by (another copy of
+    /// the app, or a reinstall, made new ones), so nothing it sends could be read or verified.
+    /// It isn't used; signing in again makes a new device and ends this one.
+    KeysChanged,
 }
 
-/// The connection to the server, for the "Connecting…" and offline indicators.
+/// An account's connection to its server, for the "Connecting…" and offline indicators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ConnectionState {
     /// Starting up, or catching up after a pause.
@@ -70,7 +71,7 @@ pub enum Scope {
 pub enum ListFilter {
     All,
     Unread,
-    Favourites,
+    Pinned,
     /// Only archived conversations, which every other filter leaves out.
     Archived,
 }
@@ -92,10 +93,46 @@ pub enum NotificationMode {
     Mute,
 }
 
+/// Whether a conversation is end-to-end encrypted, in any network's terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize)]
+pub enum EncryptionState {
+    /// Only the people in it can read it.
+    Encrypted { protocol: EncryptionProtocol },
+    /// The server can read it; it could be turned on (the header shows an open lock).
+    NotEncrypted,
+    /// It can't be encrypted here: the other side publishes no keys, or the group is public.
+    Unavailable,
+    /// Not known yet (a conversation that hasn't finished loading).
+    Unknown,
+}
+
+/// The end-to-end encryption a network uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize)]
+pub enum EncryptionProtocol {
+    /// Matrix's Olm and Megolm.
+    Megolm,
+    /// XMPP's OMEMO 0.3 (`eu.siacs.conversations.axolotl`).
+    Omemo,
+    /// XMPP's OMEMO 2 (`urn:xmpp:omemo:2`), used when every device in the conversation has it.
+    Omemo2,
+}
+
+impl EncryptionState {
+    pub fn is_encrypted(self) -> bool {
+        matches!(self, Self::Encrypted { .. })
+    }
+}
+
 /// A conversation, as the lists show it.
 #[derive(Debug, Clone, PartialEq, uniffi::Record, serde::Serialize, serde::Deserialize)]
-pub struct RoomSummary {
+pub struct ConversationSummary {
+    /// The account it belongs to: with `id`, the conversation's `ConversationRef`.
+    pub account_id: AccountId,
+    /// The network's own ID for it (a Matrix room ID, an XMPP address).
     pub id: String,
+    /// Changes whenever anything in this record does, and never repeats in a process: two
+    /// summaries with the same account, ID and version are the same.
+    pub version: u64,
     pub name: String,
     /// An `mxc://` URL: the room's photo, or for a DM the other person's.
     pub avatar_url: Option<String>,
@@ -108,10 +145,12 @@ pub struct RoomSummary {
     pub is_direct: bool,
     /// A direct chat with exactly one other person.
     pub is_dm: bool,
-    pub is_encrypted: bool,
-    pub is_favourite: bool,
-    /// Where the person put this pin among the others: the favourite tag's `order`, from 0 to 1.
-    pub favourite_order: Option<f64>,
+    pub encryption: EncryptionState,
+    /// Pinned above the list (a Matrix favourite).
+    pub is_pinned: bool,
+    /// Where the person put this pin among the others, from 0 to 1 (Matrix: the favourite tag's
+    /// `order`). Pins without one follow, by name.
+    pub pin_order: Option<f64>,
     pub is_low_priority: bool,
     /// Put away in Archived, out of the main list and its badges, on every device.
     pub is_archived: bool,
@@ -143,6 +182,26 @@ pub struct RoomSummary {
     pub draft: Option<String>,
     /// The latest message I sent is still sending, or failed.
     pub last_send_state: Option<SendState>,
+    /// Renaming it changes only what I call it (an XMPP contact's name, or a group's bookmark
+    /// when I don't own the group), not its name for everyone in it. The app says so beside
+    /// the name field.
+    #[uniffi(default = false)]
+    #[serde(default)]
+    pub renames_only_for_me: bool,
+    /// For invitations: who invited me, by address (a Matrix user ID, an XMPP address), shown
+    /// beside `inviter_name` since anyone can take any name.
+    #[uniffi(default = None)]
+    #[serde(default)]
+    pub inviter_id: Option<String>,
+    /// The conversation has at least one thread. Matrix only; false for invitations.
+    #[uniffi(default = false)]
+    #[serde(default)]
+    pub has_threads: bool,
+    /// A group I should be in that couldn't be joined (refused, gone, or unreachable), shown
+    /// as such. XMPP only.
+    #[uniffi(default = false)]
+    #[serde(default)]
+    pub join_failed: bool,
 }
 
 /// The archived conversations in a list, for the row that leads to them.
@@ -182,6 +241,17 @@ pub enum SendState {
     Sending,
     Sent,
     Failed,
+}
+
+impl ConversationSummary {
+    pub(crate) fn reference(&self) -> crate::ids::ConversationRef {
+        crate::ids::ConversationRef::new(&self.account_id, self.id.clone())
+    }
+
+    /// The same summary, ignoring its version, for deciding whether anything changed.
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
+        self.version == other.version || Self { version: other.version, ..self.clone() } == *other
+    }
 }
 
 /// Someone in a conversation or the server's directory.

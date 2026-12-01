@@ -24,6 +24,7 @@ enum ShareCopy {
     static let someUnreadable = String(localized: "Xenia couldn’t read some of what you’re sharing. The rest will be sent.")
     static let sendsLater = String(localized: "This is too large to send from here. Xenia will send it the next time you open it.")
 
+    static let accountBusy = String(localized: "Xenia couldn’t connect this account from here. Try again, or send it from Xenia.")
     static let failedTitle = String(localized: "Couldn’t Send")
     static let tryAgain = String(localized: "Try Again")
     static let sendLater = String(localized: "Send When Xenia Opens")

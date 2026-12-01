@@ -1,0 +1,50 @@
+[package]
+name = "xenia-omemo"
+description = "OMEMO 2 (urn:xmpp:omemo:2) and OMEMO 0.3 (eu.siacs.conversations.axolotl) end-to-end encryption for Xenia's XMPP engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["xmpp", "omemo", "e2ee", "signal"]
+categories = ["cryptography", "network-programming"]
+publish = false
+
+[dependencies]
+aes = "0.9.4"
+aes-gcm = "0.11.1"
+async-trait = "0.1.92"
+base64 = "0.22.1"
+cbc = { version = "0.2.1", features = ["alloc"] }
+curve25519-dalek = "5.0.0"
+ed25519-dalek = "3.0.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+hkdf = "0.13.0"
+hmac = "0.13.0"
+lru = { version = "0.18.5", default-features = false }
+libsignal-protocol = { path = "../../third_party/libsignal/protocol" }
+# The same prost libsignal uses; only its derive is needed for OMEMO 2's three messages.
+prost = { version = "0.13.5", default-features = false, features = ["derive", "std"] }
+# Held at 0.9: libsignal 0.74.1 takes rand_core 0.9 RNGs, and the same RNG feeds both.
+rand = { version = "0.9.5", default-features = false, features = ["os_rng", "std"] }
+# Only one libsqlite3-sys may be linked, so this follows matrix-sdk-sqlite: 0.40 with
+# matrix-sdk 0.19, 0.41 with matrix-sdk 0.20. Tighten to "0.41.1" once 0.20 has landed.
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+sha2 = "0.11.2"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "sync"] }
+tracing = "0.1.44"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+xmpp-parsers = "0.23.0"
+zeroize = "1.9"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3.27"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"

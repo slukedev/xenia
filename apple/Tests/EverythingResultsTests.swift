@@ -34,10 +34,10 @@ struct EverythingResultsTests {
         let rooms = [
             Self.room("Invite", at: 900, invite: true),
             Self.room("Maya", at: 800),
-            Self.room("Launch", at: 700, favourite: true),
+            Self.room("Launch", at: 700),
             Self.room("Sam", at: 600),
         ]
-        let sections = EverythingResults.sections(query: "  ", found: .init(), rooms: rooms, actions: PaletteAction.allCases)
+        let sections = EverythingResults.sections(query: "  ", found: .init(), pins: [rooms[2]], recent: rooms, actions: PaletteAction.allCases)
         #expect(sections.map(\.kind) == [.pinned, .recent, .actions])
         #expect(sections[0].items == [.conversation(rooms[2])])
         #expect(sections[1].items == [.conversation(rooms[1]), .conversation(rooms[3])])
@@ -49,7 +49,7 @@ struct EverythingResultsTests {
         let maya = Self.room("Maya", at: 100)
         let mayaTeam = Self.room("Maya's Team", at: 900)
         let found = EverythingResults.Found(conversations: [mayaTeam, maya])
-        let sections = EverythingResults.sections(query: "maya", found: found, rooms: [], actions: PaletteAction.allCases)
+        let sections = EverythingResults.sections(query: "maya", found: found, pins: [], recent: [], actions: PaletteAction.allCases)
         #expect(sections.map(\.kind) == [.topHit, .conversations])
         #expect(sections[0].items == [.conversation(maya)])
         #expect(sections[1].items == [.conversation(mayaTeam)])
@@ -58,7 +58,7 @@ struct EverythingResultsTests {
     @Test("Searches still running show their heading with nothing under it; a failed message search keeps its heading")
     func loadingAndFailedSections() {
         let found = EverythingResults.Found(isSearchingDirectory: true, messagesFailed: true)
-        let sections = EverythingResults.sections(query: "zz", found: found, rooms: [], actions: PaletteAction.allCases)
+        let sections = EverythingResults.sections(query: "zz", found: found, pins: [], recent: [], actions: PaletteAction.allCases)
         #expect(sections.map(\.kind) == [.people, .publicRooms, .messages])
         #expect(sections.map(\.items.count) == [0, 0, 0])
         #expect(sections.map(\.isLoading) == [true, true, false])
@@ -68,7 +68,7 @@ struct EverythingResultsTests {
     @Test("Matching actions come ahead of messages, whose list grows as it scrolls")
     func actionsBeforeMessages() {
         let found = EverythingResults.Found(messages: [Self.hit("$1", "a new idea")])
-        let sections = EverythingResults.sections(query: "new", found: found, rooms: [], actions: PaletteAction.allCases)
+        let sections = EverythingResults.sections(query: "new", found: found, pins: [], recent: [], actions: PaletteAction.allCases)
         #expect(sections.map(\.kind) == [.actions, .messages])
         #expect(sections[0].items == [.action(.newMessage), .action(.newGroup)])
     }
@@ -111,22 +111,18 @@ struct EverythingResultsTests {
 
     // MARK: Fixtures
 
-    private static func room(_ name: String, at timestamp: Int64, favourite: Bool = false, invite: Bool = false) -> RoomSummary {
-        RoomSummary(
-            id: "!\(name):localhost", name: name, avatarUrl: nil, avatarSeed: name, dmUserId: nil, scope: .rooms,
-            isDirect: false, isDm: false, isEncrypted: false, isFavourite: favourite, favouriteOrder: nil, isLowPriority: false, isArchived: false,
-            isInvite: invite, isPublic: false, inviterName: nil, topic: nil, alias: nil,
-            memberCount: 3, unreadCount: 0, mentionCount: 0, isMarkedUnread: false, isMuted: false,
-            notificationMode: .allMessages, hasOwnNotificationMode: false, isUnread: false, unreadKind: .none,
-            pinnedEventIds: [], preview: .message(sender: nil, body: .text(text: ""), mentionsMe: false, isOwn: false),
-            timestampMs: timestamp, draft: nil, lastSendState: nil
+    private static func room(_ name: String, at timestamp: Int64, invite: Bool = false, account: AccountId = "a") -> ConversationSummary {
+        .standIn(
+            name, account: account, id: "!\(name):localhost", direct: false, invite: invite,
+            preview: .message(sender: nil, body: .text(text: ""), mentionsMe: false, isOwn: false), timestampMs: timestamp
         )
     }
 
     private static func hit(_ eventID: String, _ text: String) -> MessageHit {
         MessageHit(
-            roomId: "!room:localhost", eventId: eventID, senderId: "@maya:localhost", senderName: "Maya",
-            senderAvatarUrl: nil, isOwn: false, body: .text(text: text), text: text, timestampMs: 0
+            accountId: "a", roomId: "!room:localhost", eventId: eventID, senderId: "@maya:localhost", senderName: "Maya",
+            senderAvatarUrl: nil, isOwn: false, body: .text(text: text), text: text, timestampMs: 0,
+            score: 0, snippet: [TextMark(text: text, isMatch: false)]
         )
     }
 }

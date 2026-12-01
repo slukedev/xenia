@@ -4,8 +4,8 @@
 use matrix_sdk::ruma::{MatrixToUri, MatrixUri, matrix_uri::MatrixId};
 
 use crate::{
-    client::XeniaClient,
-    error::{XeniaError, Result},
+    client::MatrixAccount,
+    error::{Result, XeniaError},
     runtime::run,
 };
 
@@ -51,7 +51,7 @@ pub fn parse_matrix_link(url: String) -> Option<MatrixLink> {
 }
 
 #[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// The joined room a link's address names (an ID, or an alias any joined room carries), or
     /// `None` when I'm not in it.
     pub async fn joined_room(&self, address: String) -> Result<Option<String>> {

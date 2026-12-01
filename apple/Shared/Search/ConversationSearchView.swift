@@ -6,7 +6,7 @@ import SwiftUI
 /// On the Mac it sits beside the conversation and each result scrolls the timeline to it; on
 /// iPhone choosing one opens the conversation there.
 struct ConversationSearchView: View {
-    let roomID: String
+    let ref: ConversationRef
     /// Kept by the conversation on the Mac, so the words and results outlive the panel moving
     /// between beside and over the conversation, or a thread opening in its place.
     var state: ConversationSearchState?
@@ -26,14 +26,14 @@ struct ConversationSearchView: View {
     private var refinements: SearchRefinements { current.refinements }
 
     var body: some View {
-        let room = model.room(roomID)
+        let room = model.conversation(ref)
         content(room)
             .task(id: SearchKey(query: search.query, refinements: refinements)) {
                 search.filters = refinements.filters()
-                await search.run(model: model, scope: .room(roomId: roomID))
+                await search.run(model: model, conversation: ref)
             }
-            .task(id: roomID) {
-                members = (try? await model.client.members(roomId: roomID)) ?? []
+            .task(id: ref) {
+                members = (try? await model.messenger.members(conversation: ref)) ?? []
             }
             .onChange(of: search.query) { _, query in absorbTypedFilters(query, isDirect: room?.isDm == true) }
             // A new search's results replace the old: a selection among them goes too.
@@ -43,7 +43,7 @@ struct ConversationSearchView: View {
     }
 
     @ViewBuilder
-    private func content(_ room: RoomSummary?) -> some View {
+    private func content(_ room: ConversationSummary?) -> some View {
         #if os(macOS)
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: Theme.Spacing.s) {
@@ -121,7 +121,7 @@ struct ConversationSearchView: View {
     }
     #endif
 
-    private func results(_ room: RoomSummary?) -> some View {
+    private func results(_ room: ConversationSummary?) -> some View {
         List(selection: $selection) {
             ForEach(search.messages, id: \.eventId) { hit in
                 row(hit)
@@ -170,13 +170,13 @@ struct ConversationSearchView: View {
         Button {
             if selection == hit.eventId { openMessage(hit.eventId) } else { selection = hit.eventId }
         } label: {
-            ConversationHitRow(hit: hit, query: search.trimmed)
+            ConversationHitRow(hit: hit)
         }
         .buttonStyle(.plain)
         .tag(hit.eventId)
         #else
         Button { openMessage(hit.eventId) } label: {
-            ConversationHitRow(hit: hit, query: search.trimmed)
+            ConversationHitRow(hit: hit)
         }
         .buttonStyle(.plain)
         #endif
@@ -211,14 +211,13 @@ private struct SearchKey: Equatable {
 /// file without words says what it is.
 private struct ConversationHitRow: View {
     let hit: MessageHit
-    let query: String
 
     var body: some View {
         HStack(alignment: .top, spacing: Theme.Spacing.m) {
             AvatarView(name: hit.senderName, seed: hit.senderId, url: hit.senderAvatarUrl, size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(hit.isOwn ? String(localized: "You") : hit.senderName)
+                    Text(hit.isOwn ? SearchCopy.you : hit.senderName)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: Theme.Spacing.s)
@@ -234,7 +233,7 @@ private struct ConversationHitRow: View {
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                     }
-                    Text(words)
+                    Text(HitText.line(hit, sender: nil))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(3)
@@ -244,20 +243,6 @@ private struct ConversationHitRow: View {
         .padding(.vertical, 2)
         .contentShape(.rect)
         .accessibilityElement(children: .combine)
-    }
-
-    private var words: AttributedString {
-        guard !hit.text.isEmpty else { return AttributedString(Copy.preview(of: hit.body)) }
-        var out = AttributedString()
-        for mark in markMatches(text: searchSnippet(text: hit.text, query: query), query: query) {
-            var piece = AttributedString(mark.text)
-            if mark.isMatch {
-                piece.foregroundColor = .primary
-                piece.font = .subheadline.weight(.semibold)
-            }
-            out.append(piece)
-        }
-        return out
     }
 }
 
@@ -269,7 +254,7 @@ private struct SearchStatusRow: View {
 
     var body: some View {
         HStack(spacing: Theme.Spacing.s) {
-            if search.isSearchingMessages {
+            if search.showsMessageProgress {
                 ProgressView().controlSize(.small)
             }
             Text(status)
@@ -312,7 +297,7 @@ private struct SearchStatusRow: View {
 
 /// Before anything's typed: what search can do, with the common filters a click away.
 private struct SearchSuggestions: View {
-    let room: RoomSummary?
+    let room: ConversationSummary?
     @Binding var refinements: SearchRefinements
 
     var body: some View {

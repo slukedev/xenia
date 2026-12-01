@@ -16,7 +16,8 @@ nonisolated struct NotificationMedia: Sendable {
 /// with their photo (and the group's photo), and a photo in the message attached to it.
 nonisolated enum NotificationExtras {
     private static let log = Logger(subsystem: "dev.xenia.matrix", category: "notifications")
-    private static let avatarPixels: UInt32 = 256
+    /// The share sheet draws suggestions from these; Apple asks for 360 px at least.
+    private static let avatarPixels: UInt32 = 360
     /// Big enough for the expanded notification, small enough for the extension's memory.
     static let picturePixels: UInt32 = 1200
 
@@ -26,7 +27,8 @@ nonisolated enum NotificationExtras {
         _ content: UNMutableNotificationContent,
         message: IncomingMessage,
         preferences: NotificationContent.Preferences,
-        media: NotificationMedia
+        media: NotificationMedia,
+        accountAvatarURL: String? = nil
     ) async -> UNNotificationContent {
         guard preferences.showPreviews else { return content }
         // Its own copy: the caller may hand `content` over as it is if time runs out.
@@ -38,11 +40,15 @@ nonisolated enum NotificationExtras {
         #else
         let groupPhoto: Data? = nil
         #endif
+        // Each account has its own photo: "me" in a group is the account the message came to.
+        async let accountPhoto = load(message.isDirect ? nil : accountAvatarURL, media)
         async let picture = loadPicture(message.picture, media)
         if let data = await picture, let attachment = attachment(data) {
             content.attachments = [attachment]
         }
-        return await asCommunication(content, message: message, senderPhoto: senderPhoto, groupPhoto: groupPhoto)
+        return await asCommunication(
+            content, message: message, senderPhoto: senderPhoto, groupPhoto: groupPhoto, accountPhoto: accountPhoto
+        )
     }
 
     private static func load(_ mxc: String?, _ media: NotificationMedia) async -> Data? {
@@ -62,8 +68,11 @@ nonisolated enum NotificationExtras {
         _ content: UNMutableNotificationContent,
         message: IncomingMessage,
         senderPhoto: Data?,
-        groupPhoto: Data?
+        groupPhoto: Data?,
+        accountPhoto: Data?
     ) async -> UNNotificationContent {
+        // Behind Xenia's lock nothing is donated, so suggestions don't name who wrote.
+        guard !AppGroup.isAppLockOn else { return content }
         let senderID = message.senderId ?? message.roomId
         let senderName = message.senderFullName ?? message.senderName ?? message.roomName
         let sender = INPerson(
@@ -76,8 +85,8 @@ nonisolated enum NotificationExtras {
         )
         let me = INPerson(
             personHandle: INPersonHandle(value: nil, type: .unknown),
-            nameComponents: nil, displayName: nil, image: nil, contactIdentifier: nil, customIdentifier: nil,
-            isMe: true, suggestionType: .none
+            nameComponents: nil, displayName: nil, image: accountPhoto.map { INImage(imageData: $0) },
+            contactIdentifier: nil, customIdentifier: nil, isMe: true, suggestionType: .none
         )
         let intent = INSendMessageIntent(
             // A group needs more than one recipient to be drawn as a group.
@@ -87,7 +96,7 @@ nonisolated enum NotificationExtras {
             // system keeps (for suggestions) needn't hold the message.
             content: nil,
             speakableGroupName: message.isDirect ? nil : INSpeakableString(spokenPhrase: message.roomName),
-            conversationIdentifier: message.roomId,
+            conversationIdentifier: ConversationRef(accountId: message.accountId, id: message.roomId).key,
             serviceName: nil,
             sender: sender,
             attachments: nil
@@ -100,7 +109,7 @@ nonisolated enum NotificationExtras {
         let interaction = INInteraction(intent: intent, response: nil)
         interaction.direction = .incoming
         // So leaving the conversation takes it out of suggestions (`MessageDonation.forget`).
-        interaction.groupIdentifier = message.roomId
+        interaction.groupIdentifier = ConversationRef(accountId: message.accountId, id: message.roomId).key
         do {
             try await interaction.donate()
             return try content.updating(from: intent)

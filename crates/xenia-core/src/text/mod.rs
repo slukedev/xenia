@@ -5,12 +5,14 @@
 
 mod compose;
 mod rich;
+mod styling;
 
 use std::sync::LazyLock;
 
 pub use compose::*;
 use regex::Regex;
 pub use rich::*;
+pub use styling::*;
 use unicode_normalization::UnicodeNormalization;
 
 // One emoji: a pictograph with its variation selector or skin tone, zero-width-joined parts
@@ -92,62 +94,6 @@ pub struct TextMark {
     pub is_match: bool,
 }
 
-fn query_terms(query: &str) -> Vec<String> {
-    query.split_whitespace().map(regex::escape).collect()
-}
-
-/// Splits text into runs, marking every occurrence of any query word (ignoring case).
-#[uniffi::export]
-pub fn mark_matches(text: &str, query: &str) -> Vec<TextMark> {
-    let terms = query_terms(query);
-    let whole = || vec![TextMark { text: text.to_owned(), is_match: false }];
-    if terms.is_empty() {
-        return whole();
-    }
-    let Ok(pattern) = Regex::new(&format!("(?i)(?:{})", terms.join("|"))) else {
-        return whole();
-    };
-    let mut out = Vec::new();
-    let mut last = 0;
-    for m in pattern.find_iter(text) {
-        if m.start() > last {
-            out.push(TextMark { text: text[last..m.start()].to_owned(), is_match: false });
-        }
-        out.push(TextMark { text: m.as_str().to_owned(), is_match: true });
-        last = m.end();
-    }
-    if last < text.len() {
-        out.push(TextMark { text: text[last..].to_owned(), is_match: false });
-    }
-    if out.is_empty() { whole() } else { out }
-}
-
-/// Starts the text a few words before the first match when the match would otherwise fall past
-/// the visible lines, with an ellipsis so it reads as a quote from the middle.
-#[uniffi::export]
-pub fn search_snippet(text: &str, query: &str) -> String {
-    const LEAD: usize = 40;
-    let flat = crate::content::one_line(text);
-    let terms = query_terms(query);
-    if terms.is_empty() {
-        return flat;
-    }
-    let Ok(pattern) = Regex::new(&format!("(?i){}", terms.join("|"))) else {
-        return flat;
-    };
-    let Some(m) = pattern.find(&flat) else {
-        return flat;
-    };
-    let chars_before = flat[..m.start()].chars().count();
-    if chars_before <= LEAD {
-        return flat;
-    }
-    // Back up about half the lead, to the start of a word.
-    let target = flat.floor_char_boundary(m.start().saturating_sub(LEAD / 2));
-    let from = flat[..target].rfind(' ').map_or(target, |i| i + 1);
-    format!("…{}", &flat[from..])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,22 +135,5 @@ mod tests {
     fn first_names() {
         assert_eq!(first_name("Maya Okafor"), "Maya");
         assert_eq!(first_name("@maya:localhost"), "maya");
-    }
-
-    #[test]
-    fn marks_every_term() {
-        let marks = mark_matches("Lunch at noon, lunch again", "LUNCH noon");
-        let matched: Vec<_> = marks.iter().filter(|m| m.is_match).map(|m| m.text.as_str()).collect();
-        assert_eq!(matched, vec!["Lunch", "noon", "lunch"]);
-        assert_eq!(marks.iter().map(|m| m.text.as_str()).collect::<String>(), "Lunch at noon, lunch again");
-    }
-
-    #[test]
-    fn snippet_starts_near_the_match() {
-        let text = "This is a long message that goes on and on about many things before finally mentioning the word pineapple somewhere";
-        let s = search_snippet(text, "pineapple");
-        assert!(s.starts_with('…'));
-        assert!(s.contains("pineapple"));
-        assert_eq!(search_snippet("short pineapple", "pineapple"), "short pineapple");
     }
 }

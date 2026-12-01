@@ -53,7 +53,7 @@ extension TimelineMessage {
         case .poll(let question, _, _, _, _, _, _): .poll(question: question)
         case .location: .location
         case .deleted: .deleted
-        case .encrypted: .encrypted
+        case .encrypted, .undecryptable: .encrypted
         case .unsupported: .unsupported
         }
     }

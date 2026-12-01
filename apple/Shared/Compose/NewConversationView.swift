@@ -1,123 +1,83 @@
 import XeniaCore
 import SwiftUI
 
-/// New Message (pick a person, and the chat opens) and New Group (pick people, name it, create).
+/// Add People: picks people to invite to a conversation. New chats and groups start in
+/// `NewMessageView`.
 struct NewConversationView: View {
     enum Mode: Equatable {
-        case message
-        case group
-        /// Adding people to an existing room.
-        case invite(roomID: String)
-
-        var picksMany: Bool { self != .message }
+        case invite(ConversationRef)
     }
 
     let mode: Mode
+    let account: AccountId?
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var directory: [Person] = []
     @State private var isSearching = false
     @State private var selected: [Person] = []
-    @State private var groupName = ""
-    @State private var working: String?
+    @State private var selectedToken: String?
+    @State private var working = false
     @State private var error: String?
     @FocusState private var searchFocused: Bool
+    @State private var knownPeople: [Person] = []
+
+    private var ref: ConversationRef {
+        switch mode { case .invite(let ref): ref }
+    }
 
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                Text(title)
-                    .font(.title2.bold())
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding([.horizontal, .top], Theme.Spacing.xl)
-            .padding(.bottom, Theme.Spacing.m)
+        MacSheet(width: MacSheetMetrics.listWidth, dividesBar: true) {
+            MacSheetHeader(ComposeCopy.addPeople)
             fields
-                .padding(.horizontal, Theme.Spacing.xl)
+                .padding(.horizontal, MacSheetMetrics.margin)
             results
-                .frame(minHeight: 280, maxHeight: 380)
-            Divider()
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                if mode.picksMany {
-                    Button(confirmTitle, action: confirm)
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(selected.isEmpty || working != nil)
-                }
-            }
-            .padding(Theme.Spacing.xl)
+                .frame(height: MacSheetMetrics.listHeight)
+        } actions: {
+            SheetCancelButton { dismiss() }
+            Button("Add", action: invite)
+                .sheetPrimaryAction()
+                .disabled(selected.isEmpty || working)
         }
-        .frame(width: 440)
-        .task(id: query) { await searchDirectory() }
-        .errorAlert("Couldn’t Start the Conversation", message: $error)
+        .task(id: DirectoryQuery(query: query, account: from?.id)) { await searchDirectory() }
+        .errorAlert("Couldn’t Add People", message: $error)
         #else
         NavigationStack {
             VStack(spacing: 0) {
                 fields
-                    .padding(.horizontal, Theme.Spacing.l)
-                    .padding(.vertical, Theme.Spacing.s)
+                    .padding(.horizontal, Theme.Metrics.pageMargin)
+                Divider()
                 results
+                    .listStyle(.plain)
             }
-            .navigationTitle(title)
+            .navigationTitle(ComposeCopy.addPeople)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", role: .cancel) { dismiss() }
                 }
-                if mode.picksMany {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button(confirmTitle, role: .confirm, action: confirm)
-                            .disabled(selected.isEmpty || working != nil)
-                    }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Add", role: .confirm, action: invite)
+                        .disabled(selected.isEmpty || working)
                 }
             }
         }
-        .task(id: query) { await searchDirectory() }
-        .errorAlert("Couldn’t Start the Conversation", message: $error)
+        .task(id: DirectoryQuery(query: query, account: from?.id)) { await searchDirectory() }
+        .errorAlert("Couldn’t Add People", message: $error)
         .sensoryFeedback(.selection, trigger: selected.count)
         #endif
     }
 
-    private var title: LocalizedStringKey {
-        switch mode {
-        case .message: "New Message"
-        case .group: "New Group"
-        case .invite: "Add People"
-        }
-    }
-
-    private var subtitle: LocalizedStringKey {
-        switch mode {
-        case .message: "Choose someone to chat with."
-        case .group: "Choose people, then name the group if you like."
-        case .invite: "They’ll get an invitation to join."
-        }
-    }
-
-    private var confirmTitle: LocalizedStringKey {
-        if case .invite = mode { return "Add" }
-        return "Create"
-    }
-
-    private func confirm() {
-        if case .invite(let roomID) = mode { invite(roomID) } else { createGroup() }
-    }
-
-    private func invite(_ roomID: String) {
-        guard !selected.isEmpty, working == nil else { return }
-        working = "invite"
+    private func invite() {
+        guard !selected.isEmpty, !working else { return }
+        working = true
         Task {
-            defer { working = nil }
+            defer { working = false }
             do {
-                try await model.client.invite(roomId: roomID, userIds: selected.map(\.userId))
+                try await model.messenger.invite(conversation: ref, userIds: selected.map(\.userId))
                 dismiss()
             } catch {
                 self.error = Copy.error(error)
@@ -126,53 +86,43 @@ struct NewConversationView: View {
     }
 
     private var fields: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-            if mode == .group {
-                TextField("Group Name (Optional)", text: $groupName)
-                    .textFieldStyle(.roundedBorder)
-            }
-            if !selected.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack(spacing: Theme.Spacing.xs) {
-                        ForEach(selected, id: \.userId) { person in
-                            Button {
-                                toggle(person)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(person.name).lineLimit(1)
-                                    Image(systemName: "xmark").font(.caption2.weight(.bold))
-                                }
-                                .font(.subheadline)
-                                .padding(.horizontal, Theme.Spacing.s)
-                                .padding(.vertical, 5)
-                                .background(.tint.opacity(0.15), in: .capsule)
+        VStack(alignment: .leading, spacing: 0) {
+            HeaderRow(ComposeCopy.to) {
+                RecipientsLayout {
+                    ForEach(selected, id: \.userId) { person in
+                        RecipientToken(
+                            name: person.name,
+                            isSelected: selectedToken == person.userId,
+                            select: { selectedToken = person.userId },
+                            remove: { toggle(person) }
+                        )
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.85).combined(with: .opacity))
+                    }
+                    HStack(spacing: Theme.Spacing.s) {
+                        TextField(selected.isEmpty ? ComposeCopy.addressPrompt(network) : "", text: $query)
+                            .textFieldStyle(.plain)
+                            .focused($searchFocused)
+                            .onSubmit(chooseFirst)
+                            .onKeyPress(.delete) {
+                                guard query.isEmpty, let last = selected.last else { return .ignored }
+                                if selectedToken == last.userId { toggle(last) } else { selectedToken = last.userId }
+                                return .handled
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(Text("Remove \(person.name)"))
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.emailAddress)
+                            #endif
+                        if isSearching {
+                            ProgressView().controlSize(.small)
                         }
                     }
                 }
-                .scrollIndicators(.hidden)
+                .animation(Theme.Motion.row, value: selected.map(\.userId))
             }
-            HStack(spacing: Theme.Spacing.s) {
-                Text("To:").foregroundStyle(.secondary)
-                TextField("Name or @name:server", text: $query)
-                    .textFieldStyle(.plain)
-                    .focused($searchFocused)
-                    .onSubmit(chooseFirst)
-                    .autocorrectionDisabled()
-                    #if os(iOS)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                if isSearching {
-                    ProgressView().controlSize(.small)
-                }
-            }
-            .padding(.horizontal, Theme.Spacing.m)
-            .padding(.vertical, Theme.Spacing.s)
-            .background(.fill.tertiary, in: .rect(cornerRadius: 10, style: .continuous))
         }
         .onAppear { searchFocused = true }
+        .task(id: from?.id) { loadKnownPeople() }
     }
 
     private var results: some View {
@@ -181,59 +131,64 @@ struct NewConversationView: View {
             if let typed = typedUserID, !people.contains(where: { $0.userId == typed }) {
                 Section {
                     Button { choose(Person(userId: typed, displayName: nil, avatarUrl: nil)) } label: {
-                        PersonRow(person: Person(userId: typed, displayName: nil, avatarUrl: nil), isWorking: working == typed)
+                        PersonRow(person: Person(userId: typed, displayName: nil, avatarUrl: nil), isSelectable: true)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            Section(query.isEmpty ? "Recent" : "People") {
-                ForEach(people, id: \.userId) { person in
-                    Button { choose(person) } label: {
-                        PersonRow(person: person, isWorking: working == person.userId, isSelected: selected.contains(where: { $0.userId == person.userId }))
+            if !people.isEmpty {
+                Section(query.isEmpty ? "Recent" : "People") {
+                    ForEach(people, id: \.userId) { person in
+                        Button { choose(person) } label: {
+                            PersonRow(
+                                person: person,
+                                isSelected: selected.contains(where: { $0.userId == person.userId }),
+                                isSelectable: true
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
+        .environment(\.accountID, from?.id)
         .overlay {
-            if people.isEmpty, typedUserID == nil, !isSearching {
-                if query.trimmingCharacters(in: .whitespaces).count >= 2 {
-                    ContentUnavailableView {
-                        Label("No One Found", systemImage: "person.crop.circle.badge.questionmark")
-                    } description: {
-                        Text("Type their full address, like @maya:matrix.org, to reach someone the directory doesn’t list.")
-                    }
-                } else if query.isEmpty {
-                    ContentUnavailableView {
-                        Label("Find People", systemImage: "person.2")
-                    } description: {
-                        Text("Search by name, or type a full address like @maya:matrix.org.")
-                    }
+            if people.isEmpty, typedUserID == nil, !isSearching,
+               query.trimmingCharacters(in: .whitespaces).count >= 2 {
+                ContentUnavailableView {
+                    Label("No One Found", systemImage: "person.crop.circle.badge.questionmark")
+                } description: {
+                    Text(ComposeCopy.fullAddress(network))
                 }
             }
         }
     }
 
-    /// People you already chat with first, then the directory's matches.
+    private var from: AccountInfo? { model.account(ref.accountId) }
+
+    private var network: Network { from?.network ?? .matrix }
+
+    /// People you already chat with in that account first, then the directory's matches.
     private var candidates: [Person] {
         let term = normalizeForSearch(text: query.trimmingCharacters(in: .whitespaces))
-        let known: [Person] = model.rooms.compactMap { room in
-            guard room.isDm, let user = room.dmUserId else { return nil }
-            return Person(userId: user, displayName: room.name, avatarUrl: room.avatarUrl)
-        }
-        let matchingKnown = term.isEmpty ? Array(known.prefix(12)) : known.filter {
+        let matchingKnown = term.isEmpty ? Array(knownPeople.prefix(12)) : knownPeople.filter {
             normalizeForSearch(text: $0.name).contains(term) || normalizeForSearch(text: $0.userId).contains(term)
         }
         var seen = Set(matchingKnown.map(\.userId))
-        let extra = directory.filter { seen.insert($0.userId).inserted && $0.userId != model.account?.userId }
+        let me = from?.address
+        let extra = directory.filter { seen.insert($0.userId).inserted && $0.userId != me }
         return matchingKnown + extra
     }
 
-    /// A full Matrix ID typed into the field.
     private var typedUserID: String? {
-        let text = query.trimmingCharacters(in: .whitespaces)
-        guard text.hasPrefix("@"), text.contains(":"), text.count > 3, !text.contains(" ") else { return nil }
-        return text
+        RecipientInput.address(query, network: network)
+    }
+
+    private func loadKnownPeople() {
+        knownPeople = model.allConversations.compactMap { room in
+            guard room.accountId == ref.accountId, room.isDm, !room.isInvite, let user = room.dmUserId else { return nil }
+            return Person(userId: user, displayName: room.name, avatarUrl: room.avatarUrl)
+        }
     }
 
     private func searchDirectory() async {
@@ -246,8 +201,7 @@ struct NewConversationView: View {
         isSearching = true
         do {
             try await Task.sleep(for: .milliseconds(250))
-            let found = try await model.client.searchPeople(query: term)
-            // Only the answer for what's typed now counts.
+            let found = try await model.messenger.searchPeople(accountId: ref.accountId, query: term)
             guard !Task.isCancelled, term == query.trimmingCharacters(in: .whitespaces) else { return }
             directory = found
         } catch is CancellationError {
@@ -259,11 +213,10 @@ struct NewConversationView: View {
         isSearching = false
     }
 
-    /// Return takes the top result: a typed address, or the first person listed. With the field
-    /// empty and people chosen, it creates the group (the field would otherwise keep the Return).
+    /// Return takes the top result; with the field empty and people chosen, it adds them.
     private func chooseFirst() {
         if query.trimmingCharacters(in: .whitespaces).isEmpty {
-            if mode.picksMany, !selected.isEmpty { confirm() }
+            if !selected.isEmpty { invite() }
         } else if let typed = typedUserID, !candidates.contains(where: { $0.userId == typed }) {
             choose(Person(userId: typed, displayName: nil, avatarUrl: nil))
         } else if let first = candidates.first {
@@ -277,41 +230,11 @@ struct NewConversationView: View {
         } else {
             selected.append(person)
         }
+        selectedToken = nil
     }
 
     private func choose(_ person: Person) {
-        switch mode {
-        case .group, .invite:
-            toggle(person)
-            query = ""
-        case .message:
-            guard working == nil else { return }
-            working = person.userId
-            Task {
-                defer { working = nil }
-                do {
-                    let roomID = try await model.client.startDirectChat(userId: person.userId)
-                    dismiss()
-                    model.navigation.open(roomID: roomID, scope: .chats)
-                } catch {
-                    self.error = Copy.error(error)
-                }
-            }
-        }
-    }
-
-    private func createGroup() {
-        guard !selected.isEmpty, working == nil else { return }
-        working = "group"
-        Task {
-            defer { working = nil }
-            do {
-                let roomID = try await model.client.createGroup(name: groupName, userIds: selected.map(\.userId))
-                dismiss()
-                model.navigation.open(roomID: roomID, scope: .rooms)
-            } catch {
-                self.error = Copy.error(error)
-            }
-        }
+        toggle(person)
+        query = ""
     }
 }

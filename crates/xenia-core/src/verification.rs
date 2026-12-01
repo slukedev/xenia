@@ -29,8 +29,9 @@ use matrix_sdk::{
 use tracing::warn;
 
 use crate::{
-    client::{ClientListener, XeniaClient},
-    error::{XeniaError, Result},
+    client::MatrixAccount,
+    error::{Result, XeniaError},
+    network::AccountEvents,
     runtime::{TaskGuard, run},
     sync::MutexExt,
 };
@@ -121,7 +122,7 @@ pub enum PersonTrust {
     Unknown,
 }
 
-#[uniffi::export(with_foreign)]
+#[uniffi::export(rust, foreign)]
 pub trait VerificationListener: Send + Sync {
     fn on_state(&self, state: VerificationState);
 }
@@ -181,7 +182,9 @@ type SasStream = Pin<Box<dyn Stream<Item = SasState> + Send>>;
 /// One verification, from request to done. Dropping it stops following; it doesn't cancel.
 #[derive(uniffi::Object)]
 pub struct Verification {
+    client: Client,
     request: VerificationRequest,
+    store: Arc<Mutex<Option<StoreGuard>>>,
     sas: Arc<Mutex<Option<SasVerification>>>,
     peer: VerificationPeer,
     cancelled_here: Arc<AtomicBool>,
@@ -189,12 +192,20 @@ pub struct Verification {
 }
 
 impl Verification {
-    fn new(request: VerificationRequest, listener: Arc<dyn VerificationListener>) -> Arc<Self> {
+    fn new(client: Client, request: VerificationRequest, listener: Arc<dyn VerificationListener>) -> Arc<Self> {
+        let store: Arc<Mutex<Option<StoreGuard>>> = Arc::default();
         let sas: Arc<Mutex<Option<SasVerification>>> = Arc::default();
         let cancelled_here = Arc::new(AtomicBool::new(false));
         let peer = peer_of(&request);
-        let task = TaskGuard::spawn(drive(request.clone(), Arc::clone(&sas), Arc::clone(&cancelled_here), listener));
-        Arc::new(Self { request, sas, peer, cancelled_here, _task: task })
+        let task = TaskGuard::spawn(drive(
+            client.clone(),
+            Arc::clone(&store),
+            request.clone(),
+            Arc::clone(&sas),
+            Arc::clone(&cancelled_here),
+            listener,
+        ));
+        Arc::new(Self { client, request, store, sas, peer, cancelled_here, _task: task })
     }
 
     fn current_sas(&self) -> Option<SasVerification> {
@@ -220,6 +231,8 @@ fn peer_of(request: &VerificationRequest) -> VerificationPeer {
 /// Follows the request, starts or accepts the emoji comparison when it's time, and reports
 /// every step.
 async fn drive(
+    client: Client,
+    store: Arc<Mutex<Option<StoreGuard>>>,
     request: VerificationRequest,
     slot: Arc<Mutex<Option<SasVerification>>>,
     cancelled_here: Arc<AtomicBool>,
@@ -227,6 +240,11 @@ async fn drive(
 ) {
     let mut requests = request.changes();
     let mut sas_changes: Option<SasStream> = None;
+    // Answering a request: the comparison starts here too if the side that asked doesn't.
+    let mut start_unless_they_do: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    // An incoming request holds the store from the start, but not for ever unanswered.
+    let mut let_go_unanswered: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut held_unanswered = false;
 
     let here = || cancelled_here.load(Ordering::Relaxed);
 
@@ -237,15 +255,11 @@ async fn drive(
         done
     };
 
-    // Adopts an emoji comparison, once, and returns its stream.
-    let adopt = |sas: SasVerification| -> Option<(SasVerification, SasStream)> {
-        let mut current = slot.locked();
-        if current.is_some() {
-            return None;
-        }
-        *current = Some(sas.clone());
-        let stream: SasStream = Box::pin(sas.changes());
-        Some((sas, stream))
+    // Follows an emoji comparison from now on. When both sides start one at once, the SDK keeps
+    // one of the two and the request moves to it, so a later one replaces the earlier.
+    let adopt = |sas: SasVerification| -> SasStream {
+        *slot.locked() = Some(sas.clone());
+        Box::pin(sas.changes())
     };
 
     let mut state = request.state();
@@ -255,38 +269,43 @@ async fn drive(
                 report(VerificationState::Requested);
             }
             VerificationRequestState::Requested { .. } => {
+                if !held_unanswered {
+                    held_unanswered = true;
+                    keep_crypto_store(&client, &store).await;
+                    let_go_unanswered = Some(Box::pin(tokio::time::sleep(INCOMING_HOLD)));
+                }
                 report(VerificationState::Incoming);
             }
             VerificationRequestState::Ready { .. } => {
+                let_go_unanswered = None;
+                keep_crypto_store(&client, &store).await;
                 report(VerificationState::Starting);
-                // The side that asked starts the comparison once the other accepts.
+                // The side that asked starts the comparison once the other accepts. Some apps
+                // that ask (Element X) wait for the other side instead, so after a moment the side
+                // that answered starts it. If both start at once, the SDK keeps one of the two.
                 if request.we_started() {
-                    match request.start_sas().await {
-                        Ok(Some(sas)) => {
-                            if let Some((sas, stream)) = adopt(sas) {
-                                sas_changes = Some(stream);
-                                if let Some(s) = sas_state(sas.state(), here())
-                                    && report(s)
-                                {
-                                    return;
-                                }
-                            }
+                    if let Some(sas) = start_emoji(&request).await {
+                        sas_changes = Some(adopt(sas.clone()));
+                        if let Some(s) = sas_state(sas.state(), here())
+                            && report(s)
+                        {
+                            return;
                         }
-                        Ok(None) => {}
-                        Err(error) => warn!("Starting emoji verification failed: {error}"),
                     }
+                } else if slot.locked().is_none() {
+                    start_unless_they_do = Some(Box::pin(tokio::time::sleep(ANSWERER_STARTS_AFTER)));
                 }
             }
             VerificationRequestState::Transitioned { verification } => {
-                if let SdkVerification::SasV1(sas) = verification
-                    && let Some((sas, stream)) = adopt(sas)
-                {
-                    if !sas.we_started()
-                        && let Err(error) = sas.accept().await
-                    {
+                if let SdkVerification::SasV1(sas) = verification {
+                    start_unless_they_do = None;
+                    sas_changes = Some(adopt(sas.clone()));
+                    // Accepts their start; does nothing for one we started. Not `we_started`,
+                    // which says who asked, not who started the comparison: the side that answered
+                    // may start it (Element X does), and the side that asked must then accept.
+                    if let Err(error) = sas.accept().await {
                         warn!("Accepting emoji verification failed: {error}");
                     }
-                    sas_changes = Some(stream);
                     if let Some(s) = sas_state(sas.state(), here())
                         && report(s)
                     {
@@ -324,10 +343,91 @@ async fn drive(
                     }
                     None => sas_changes = None,
                 },
+                () = async {
+                    match let_go_unanswered.as_mut() {
+                        Some(timer) => timer.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    // Accepting takes it again.
+                    let_go_unanswered = None;
+                    store.locked().take();
+                },
+                () = async {
+                    match start_unless_they_do.as_mut() {
+                        Some(timer) => timer.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    start_unless_they_do = None;
+                    if slot.locked().is_none()
+                        && let Some(sas) = start_emoji(&request).await
+                    {
+                        sas_changes = Some(adopt(sas.clone()));
+                        if let Some(s) = sas_state(sas.state(), here())
+                            && report(s)
+                        {
+                            return;
+                        }
+                    }
+                },
             }
         }
     }
 }
+
+/// How long an incoming request nobody has answered keeps the store from the notification
+/// extension.
+const INCOMING_HOLD: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 120 });
+
+/// How long the side that answered waits for the side that asked to start the comparison.
+const ANSWERER_STARTS_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn start_emoji(request: &VerificationRequest) -> Option<SasVerification> {
+    match request.start_sas().await {
+        Ok(sas) => sas,
+        Err(error) => {
+            warn!("Starting emoji verification failed: {error}");
+            None
+        }
+    }
+}
+
+type StoreGuard = matrix_sdk::cross_process_lock::CrossProcessLockGuard;
+
+/// Holds the crypto store for a verification. Its steps live only in this process's memory: the
+/// notification extension taking the store meanwhile would receive (and lose) the other device's
+/// next step, and the app, taking it back, would reload its keys and forget the verification.
+/// Held, the extension skips its own sync for now. An incoming request holds it from the start
+/// (`INCOMING_HOLD` at most while unanswered), one sent from here once the other side answers:
+/// waiting for that can take ten minutes of notifications nobody could read. Without the lock (a
+/// store that isn't shared) there's nothing to hold.
+async fn keep_crypto_store(client: &Client, held: &Mutex<Option<StoreGuard>>) {
+    if held.locked().is_some() {
+        return;
+    }
+    let guard = hold_crypto_store(client).await;
+    let mut held = held.locked();
+    if held.is_none() {
+        *held = guard;
+    }
+}
+
+async fn hold_crypto_store(client: &Client) -> Option<StoreGuard> {
+    match tokio::time::timeout(STORE_WAIT, client.encryption().spin_lock_store(None)).await {
+        Ok(Ok(guard)) => guard,
+        Ok(Err(error)) => {
+            warn!("Couldn't hold the crypto store for verification: {error}");
+            None
+        }
+        Err(_) => {
+            warn!("The crypto store stayed busy; verifying without holding it");
+            None
+        }
+    }
+}
+
+const STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[uniffi::export]
 impl Verification {
@@ -337,8 +437,18 @@ impl Verification {
 
     /// Accepts an incoming request (emoji only; Xenia has no camera flow).
     pub async fn accept(&self) -> Result<()> {
+        let client = self.client.clone();
+        let store = Arc::clone(&self.store);
         let request = self.request.clone();
         run(async move {
+            keep_crypto_store(&client, &store).await;
+            // Taking the store reloads the keys when the extension wrote meanwhile, and the
+            // reloaded keys know nothing of this request.
+            let user = request.other_user_id().to_owned();
+            if client.encryption().get_verification_request(&user, request.flow_id()).await.is_none() {
+                let _ = request.cancel().await;
+                return Err(XeniaError::NotFound);
+            }
             request.accept_with_methods(vec![VerificationMethod::SasV1]).await.map_err(XeniaError::generic)
         })
         .await
@@ -377,7 +487,7 @@ impl Verification {
 // MARK: Incoming requests
 
 /// Tells the app when another device or person asks to verify with this one.
-pub(crate) fn watch_verification_requests(client: &Client, listener: Arc<dyn ClientListener>) {
+pub(crate) fn watch_verification_requests(client: &Client, listener: Arc<dyn AccountEvents>) {
     let to_device = Arc::clone(&listener);
     client.add_event_handler(move |event: ToDeviceKeyVerificationRequestEvent, client: Client| {
         let listener = Arc::clone(&to_device);
@@ -395,7 +505,7 @@ pub(crate) fn watch_verification_requests(client: &Client, listener: Arc<dyn Cli
     });
 }
 
-async fn announce(client: &Client, sender: &UserId, flow_id: &str, listener: Arc<dyn ClientListener>) {
+async fn announce(client: &Client, sender: &UserId, flow_id: &str, listener: Arc<dyn AccountEvents>) {
     let Some(request) = client.encryption().get_verification_request(sender, flow_id).await else { return };
     // Requests I sent, and ones already over, aren't news.
     if request.we_started() || request.is_done() || request.is_cancelled() || request.is_passive() {
@@ -407,7 +517,7 @@ async fn announce(client: &Client, sender: &UserId, flow_id: &str, listener: Arc
 // MARK: Client
 
 #[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// The account's signed-in devices, this one first, then most recently used.
     pub async fn sessions(&self) -> Result<Vec<Session>> {
         let core = self.core().await?;
@@ -456,7 +566,7 @@ impl XeniaClient {
                 .request_verification_with_methods(vec![VerificationMethod::SasV1])
                 .await
                 .map_err(XeniaError::generic)?;
-            Ok(Verification::new(request, listener))
+            Ok(Verification::new(core.client.clone(), request, listener))
         })
         .await
     }
@@ -482,7 +592,7 @@ impl XeniaClient {
                 .request_verification_with_methods(vec![VerificationMethod::SasV1])
                 .await
                 .map_err(XeniaError::generic)?;
-            Ok(Verification::new(request, listener))
+            Ok(Verification::new(core.client.clone(), request, listener))
         })
         .await
     }
@@ -507,7 +617,7 @@ impl XeniaClient {
                 .request_verification_with_methods(vec![VerificationMethod::SasV1])
                 .await
                 .map_err(XeniaError::generic)?;
-            Ok(Verification::new(request, listener))
+            Ok(Verification::new(core.client.clone(), request, listener))
         })
         .await
     }
@@ -524,7 +634,7 @@ impl XeniaClient {
             let user = UserId::parse(&user_id)?;
             let request =
                 core.client.encryption().get_verification_request(&user, &flow_id).await.ok_or(XeniaError::NotFound)?;
-            Ok(Verification::new(request, listener))
+            Ok(Verification::new(core.client.clone(), request, listener))
         })
         .await
     }
@@ -619,11 +729,11 @@ impl XeniaClient {
             let recovery = client.encryption().recovery();
             if let Some(handle) = recovery.reset_identity().await.map_err(XeniaError::generic)? {
                 let session = match handle.auth_type() {
-                    CrossSigningResetAuthType::Uiaa(info) => info.session.clone(),
+                    CrossSigningResetAuthType::Uiaa(info) => info.session().to_owned(),
                     CrossSigningResetAuthType::OAuth(_) => return Err(XeniaError::PasswordLoginUnsupported),
                 };
-                let auth = password_auth(client, Some(password), session)?;
-                handle.reset(Some(auth)).await.map_err(|error| {
+                let auth = password_auth(client, Some(password), Some(session))?;
+                handle.reset(auth).await.map_err(|error| {
                     let text = error.to_string().to_lowercase();
                     if text.contains("password") || text.contains("forbidden") || text.contains("uiaa") {
                         XeniaError::InvalidCredentials
@@ -692,5 +802,263 @@ mod tests {
         assert_eq!(end_reason_for(&CancelCode::Timeout, false, false), VerificationEnd::TimedOut);
         assert_eq!(end_reason_for(&CancelCode::Accepted, false, false), VerificationEnd::AnsweredElsewhere);
         assert_eq!(end_reason_for(&CancelCode::UnknownMethod, false, false), VerificationEnd::Other);
+    }
+
+    #[derive(Default)]
+    struct Steps(Mutex<Vec<VerificationState>>);
+
+    impl VerificationListener for Steps {
+        fn on_state(&self, state: VerificationState) {
+            self.0.locked().push(state);
+        }
+    }
+
+    impl Steps {
+        async fn wait(&self, done: impl Fn(&VerificationState) -> bool) -> VerificationState {
+            for _ in 0..300 {
+                if let Some(state) = self.0.locked().iter().find(|s| done(s)) {
+                    return state.clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("never reached; steps: {:?}", self.0.locked());
+        }
+    }
+
+    /// `device`: its ID, which decides whose comparison the SDK keeps when both sides start one.
+    async fn signed_in(user: &str, register: bool, device: &str) -> Client {
+        use matrix_sdk::ruma::api::client::{account::register::v3::Request, uiaa};
+        let client = Client::builder().homeserver_url("http://localhost:8008").build().await.expect("a client");
+        if register {
+            let mut request = Request::new();
+            request.username = Some(user.to_owned());
+            request.password = Some("relay-dev-password".to_owned());
+            request.auth = Some(AuthData::Dummy(uiaa::Dummy::new()));
+            request.device_id = Some(device.into());
+            client.matrix_auth().register(request).await.expect("registered");
+        } else {
+            client
+                .matrix_auth()
+                .login_username(user, "relay-dev-password")
+                .device_id(device)
+                .send()
+                .await
+                .expect("signed in");
+        }
+        let syncing = client.clone();
+        tokio::spawn(async move {
+            let settings = matrix_sdk::config::SyncSettings::default().timeout(std::time::Duration::from_secs(2));
+            let _ = syncing.sync(settings).await;
+        });
+        client
+    }
+
+    /// Element X asks and then waits for the side that answered to start the emoji: Xenia
+    /// answering must start them itself, or both wait forever after "accepted".
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the local test server (localhost:8008)"]
+    async fn answering_a_request_that_waits_still_reaches_the_emoji() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("now").as_millis();
+        let user = format!("waits{stamp}");
+        let asker = signed_in(&user, true, "ASKER").await;
+        let answerer = signed_in(&user, false, "XENIA").await;
+        let me = asker.user_id().expect("signed in").to_owned();
+        let answerer_device = answerer.device_id().expect("a device").to_owned();
+        let mut device = None;
+        for _ in 0..100 {
+            let _ = asker.encryption().request_user_identity(&me).await;
+            device = asker.encryption().get_device(&me, &answerer_device).await.expect("store");
+            if device.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let asked = device.expect("the asker knows the answerer").request_verification().await.expect("asked");
+        let mut incoming = None;
+        for _ in 0..100 {
+            incoming = answerer.encryption().get_verification_request(&me, asked.flow_id()).await;
+            if incoming.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let steps = Arc::new(Steps::default());
+        let verification = Verification::new(answerer.clone(), incoming.expect("the request arrived"), steps.clone());
+        verification.accept().await.expect("accepted");
+
+        // The asker only follows: it accepts a comparison the other side starts, never starts one.
+        let mut changes = asked.changes();
+        let sas = loop {
+            let next = tokio::time::timeout(std::time::Duration::from_secs(30), changes.next()).await;
+            match next.expect("Xenia started the comparison").expect("the request goes on") {
+                VerificationRequestState::Transitioned { verification: SdkVerification::SasV1(sas) } => break sas,
+                VerificationRequestState::Cancelled(info) => panic!("cancelled: {:?}", info.cancel_code()),
+                _ => {}
+            }
+        };
+        sas.accept().await.expect("the asker accepts");
+        let mine = steps.wait(|s| matches!(s, VerificationState::Compare { .. })).await;
+        let VerificationState::Compare { emojis, .. } = mine else { unreachable!() };
+        let mut theirs = Vec::new();
+        for _ in 0..100 {
+            if let Some(emoji) = sas.emoji() {
+                theirs = emoji.iter().map(|e| e.symbol.to_owned()).collect();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(emojis.iter().map(|e| e.symbol.clone()).collect::<Vec<_>>(), theirs);
+        sas.confirm().await.expect("the asker confirms");
+        verification.confirm().await.expect("confirmed");
+        assert_eq!(steps.wait(is_final).await, VerificationState::Done);
+    }
+
+    /// Two devices of a new account that know each other, the first with the store's lock.
+    async fn locked_pair(name: &str) -> (Client, Client) {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("now").as_millis();
+        let user = format!("{name}{stamp}");
+        let locked = signed_in(&user, true, "XENIA").await;
+        let other = signed_in(&user, false, "OTHER").await;
+        locked.encryption().enable_cross_process_store_lock("main".to_owned()).await.expect("a lock");
+        let me = locked.user_id().expect("signed in").to_owned();
+        let (locked_device, other_device) =
+            (locked.device_id().expect("a device"), other.device_id().expect("a device"));
+        for _ in 0..100 {
+            let _ = locked.encryption().request_user_identity(&me).await;
+            let _ = other.encryption().request_user_identity(&me).await;
+            let knows = locked.encryption().get_device(&me, other_device).await.expect("store").is_some();
+            let known = other.encryption().get_device(&me, locked_device).await.expect("store").is_some();
+            if knows && known {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        (locked, other)
+    }
+
+    async fn arrived(client: &Client, asked: &VerificationRequest) -> VerificationRequest {
+        let me = client.user_id().expect("signed in").to_owned();
+        for _ in 0..100 {
+            if let Some(request) = client.encryption().get_verification_request(&me, asked.flow_id()).await {
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("the request never arrived");
+    }
+
+    /// A request sent from here can wait ten minutes for an answer: the notification extension
+    /// keeps the store until the other side accepts.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the local test server (localhost:8008)"]
+    async fn an_outgoing_request_holds_the_store_once_answered() {
+        let (asker, answerer) = locked_pair("holds").await;
+        let me = asker.user_id().expect("signed in").to_owned();
+        let device = asker.encryption().get_device(&me, answerer.device_id().expect("a device")).await;
+        let asked = device.expect("store").expect("known").request_verification().await.expect("asked");
+        let steps = Arc::new(Steps::default());
+        let verification = Verification::new(asker.clone(), asked.clone(), steps.clone());
+        steps.wait(|s| matches!(s, VerificationState::Requested)).await;
+        assert!(verification.store.locked().is_none(), "free while nobody has answered");
+
+        arrived(&answerer, &asked).await.accept().await.expect("answered");
+        steps.wait(|s| matches!(s, VerificationState::Starting)).await;
+        assert!(verification.store.locked().is_some(), "held from the answer on");
+        verification.cancel().await;
+    }
+
+    /// An incoming request holds the store from the start, so the extension can't take the
+    /// other device's next step (or make the app forget the request) before it's accepted; left
+    /// unanswered it lets go, and accepting takes it again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the local test server (localhost:8008)"]
+    async fn an_incoming_request_holds_the_store_for_a_while_and_again_once_accepted() {
+        let (answerer, asker) = locked_pair("incoming").await;
+        let me = asker.user_id().expect("signed in").to_owned();
+        let device = asker.encryption().get_device(&me, answerer.device_id().expect("a device")).await;
+        let asked = device.expect("store").expect("known").request_verification().await.expect("asked");
+        let steps = Arc::new(Steps::default());
+        let verification = Verification::new(answerer.clone(), arrived(&answerer, &asked).await, steps.clone());
+        steps.wait(|s| matches!(s, VerificationState::Incoming)).await;
+        assert!(verification.store.locked().is_some(), "held as soon as it arrives");
+
+        tokio::time::sleep(INCOMING_HOLD + std::time::Duration::from_millis(500)).await;
+        assert!(verification.store.locked().is_none(), "let go while nobody answers");
+
+        verification.accept().await.expect("accepted");
+        assert!(verification.store.locked().is_some(), "held again once accepted");
+        steps.wait(|s| matches!(s, VerificationState::Starting)).await;
+        verification.cancel().await;
+    }
+
+    /// Element X answering starts the emoji itself, while Xenia, which asked, starts them too:
+    /// Xenia must follow the comparison the SDK keeps and accept it when it's theirs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs the local test server (localhost:8008)"]
+    async fn asking_a_device_that_starts_the_emoji_itself_still_verifies() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("now").as_millis();
+        let user = format!("starts{stamp}");
+        // The answerer's comparison wins when both start ("AAAA" sorts first), so Xenia, which
+        // asked, has to accept one it didn't start.
+        let answerer = signed_in(&user, true, "AAAAANSWER").await;
+        let asker = signed_in(&user, false, "ZZZZXENIA").await;
+        let me = asker.user_id().expect("signed in").to_owned();
+        let answerer_device = answerer.device_id().expect("a device").to_owned();
+        let mut device = None;
+        for _ in 0..100 {
+            let _ = asker.encryption().request_user_identity(&me).await;
+            device = asker.encryption().get_device(&me, &answerer_device).await.expect("store");
+            if device.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // The answerer drops requests from a device it doesn't know yet.
+        let asker_device = asker.device_id().expect("a device").to_owned();
+        for _ in 0..100 {
+            let _ = answerer.encryption().request_user_identity(&me).await;
+            if answerer.encryption().get_device(&me, &asker_device).await.expect("store").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let asked = device.expect("the asker knows the answerer").request_verification().await.expect("asked");
+        let steps = Arc::new(Steps::default());
+        let verification = Verification::new(asker.clone(), asked.clone(), steps.clone());
+
+        let mut incoming = None;
+        for _ in 0..100 {
+            incoming = answerer.encryption().get_verification_request(&me, asked.flow_id()).await;
+            if incoming.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let incoming = incoming.expect("the request arrived");
+        incoming.accept().await.expect("answered");
+        // Starts at once, as Xenia does on its side when the answer arrives.
+        let started = incoming.start_sas().await.expect("started");
+        let mut changes = incoming.changes();
+        let mut followed = started;
+        let compare = loop {
+            tokio::select! {
+                state = steps.wait(|s| matches!(s, VerificationState::Compare { .. })) => break state,
+                Some(VerificationRequestState::Transitioned { verification: SdkVerification::SasV1(sas) }) = changes.next() => {
+                    sas.accept().await.expect("accepts theirs");
+                    followed = Some(sas);
+                }
+            }
+        };
+        assert!(matches!(compare, VerificationState::Compare { .. }));
+        let sas = followed.expect("a comparison on the answerer");
+        for _ in 0..100 {
+            if sas.emoji().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        sas.confirm().await.expect("the answerer confirms");
+        verification.confirm().await.expect("confirmed");
+        assert_eq!(steps.wait(is_final).await, VerificationState::Done);
     }
 }

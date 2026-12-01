@@ -14,6 +14,7 @@ struct MediaBubble: View {
     var isGif = false
 
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     @Environment(\.conversationContext) private var context
     @Environment(\.displayScale) private var scale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -67,6 +68,12 @@ struct MediaBubble: View {
                         ProgressView()
                             .padding(Theme.Spacing.m)
                             .background(.ultraThinMaterial, in: .circle)
+                    } else if isFromStranger {
+                        Label(Copy.error(XeniaError.FromStranger), systemImage: "photo")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, Theme.Spacing.s)
+                            .padding(.vertical, Theme.Spacing.xs)
+                            .background(.ultraThinMaterial, in: .capsule)
                     } else if failed {
                         Label("Couldn’t Download", systemImage: "exclamationmark.circle.fill")
                             .font(.caption.weight(.semibold))
@@ -205,13 +212,29 @@ struct MediaBubble: View {
         // download the whole video just to fail decoding it.
         if isVideo && media.thumbnail == nil { return }
         let source = media.thumbnail ?? media.source
-        image = await model.media.thumbnail(source, width: size.width, height: size.height, scale: scale)
+        image = await model.media.thumbnail(source, width: size.width, height: size.height, scale: scale, account: accountID)
+    }
+
+    /// A photo a stranger sent: it loads when tapped, not by itself.
+    private var isFromStranger: Bool {
+        shown == nil && model.media.isFromStranger(media.thumbnail ?? media.source, width: size.width)
+    }
+
+    private func loadFromStranger() {
+        let source = media.thumbnail ?? media.source
+        Task {
+            image = await model.media.thumbnailFromStranger(source, width: size.width, height: size.height, scale: scale, account: accountID)
+        }
     }
 
     private var opening: Bool { context.previewer?.openingID == message.id }
     private var failed: Bool { context.previewer?.failedIDs.contains(message.id) == true }
 
     private func open() {
+        if isFromStranger {
+            loadFromStranger()
+            return
+        }
         if isGif && !wantsToPlay {
             tappedSource = media.source
             return
@@ -251,6 +274,7 @@ struct StickerView: View {
     let media: MediaInfo
 
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     @Environment(\.displayScale) private var scale
     @State private var image: PlatformImage?
 
@@ -265,7 +289,7 @@ struct StickerView: View {
         .frame(width: 140, height: 140)
         .task(id: media.source) {
             image = nil
-            image = await model.media.thumbnail(media.thumbnail ?? media.source, width: 140, height: 140, scale: scale)
+            image = await model.media.thumbnail(media.thumbnail ?? media.source, width: 140, height: 140, scale: scale, account: accountID)
         }
         .accessibilityLabel(Text("Sticker"))
     }
@@ -277,7 +301,7 @@ extension TimelineMessage {
         TimelineMessage(
             id: id, eventId: eventId, senderId: senderId, senderName: senderName, senderAvatarUrl: senderAvatarUrl,
             isOwn: isOwn, timestampMs: timestampMs, content: content, isEdited: isEdited, mentionsMe: mentionsMe,
-            sendState: sendState, reactions: reactions, reply: nil, thread: thread, readBy: readBy, canEdit: canEdit,
+            sendState: sendState, senderTrust: senderTrust, reactions: reactions, reply: nil, thread: thread, readBy: readBy, canEdit: canEdit,
             canReply: canReply, canForward: canForward, canRedact: canRedact, isPinned: isPinned, run: run, showSender: showSender,
             delivery: delivery, seen: seen, isHighlighted: isHighlighted
         )

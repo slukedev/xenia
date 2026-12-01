@@ -17,7 +17,7 @@ struct ThreadOverlay: View {
     #endif
 
     var body: some View {
-        let room = model.room(thread.roomID)
+        let room = model.conversation(thread.conversation)
         ZStack {
             Rectangle()
                 .fill(.thickMaterial)
@@ -53,14 +53,14 @@ struct ThreadOverlay: View {
     }
 
     private var timeline: some View {
-        ConversationView(roomID: thread.roomID, focus: .thread(rootEventId: thread.root))
+        ConversationView(ref: thread.conversation, focus: .thread(rootEventId: thread.root))
             .id(thread.id)
     }
 
     #if os(iOS)
     /// A real navigation bar: the timeline is a UIKit view, and only UIKit's bar sits above it
     /// with the system's soft edge as replies pass under.
-    private func content(room: RoomSummary?) -> some View {
+    private func content(room: ConversationSummary?) -> some View {
         NavigationStack {
             timeline
                 .navigationTitle("Thread")
@@ -78,7 +78,7 @@ struct ThreadOverlay: View {
         .containerBackground(.clear, for: .navigation)
     }
     #else
-    private func content(room: RoomSummary?) -> some View {
+    private func content(room: ConversationSummary?) -> some View {
         MacThreadColumn(thread: thread, room: room, close: dismiss)
     }
     #endif
@@ -180,13 +180,13 @@ private struct GrowProbe: UIViewRepresentable {
 /// Everything threads need from a conversation screen, on either platform: the thread open
 /// over it, and the list of its threads.
 extension View {
-    func threadPresentation(roomID: String) -> some View {
-        modifier(ThreadPresentation(roomID: roomID))
+    func threadPresentation(_ ref: ConversationRef) -> some View {
+        modifier(ThreadPresentation(ref: ref))
     }
 }
 
 private struct ThreadPresentation: ViewModifier {
-    let roomID: String
+    let ref: ConversationRef
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var chosenRoot: String?
@@ -209,16 +209,16 @@ private struct ThreadPresentation: ViewModifier {
             }
             .sheet(isPresented: showingList, onDismiss: openChosenThread) {
                 NavigationStack {
-                    ThreadListView(roomID: roomID) { root in
+                    ThreadListView(ref: ref) { root in
                         // Opens once the sheet is gone: one presentation at a time.
                         chosenRoot = root
-                        navigation.threadsRoomID = nil
+                        navigation.threadsConversation = nil
                     }
                     .navigationTitle("Threads")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("Done", role: .close) { navigation.threadsRoomID = nil }
+                            Button("Done", role: .close) { navigation.threadsConversation = nil }
                         }
                     }
                 }
@@ -227,7 +227,7 @@ private struct ThreadPresentation: ViewModifier {
             }
             #else
             .safeAreaInset(edge: .trailing, spacing: 0) {
-                if isSideBySide, let thread = navigation.thread, thread.roomID == roomID {
+                if isSideBySide, let thread = navigation.thread, thread.conversation == ref {
                     ThreadPanel(thread: thread) { closeThread() }
                         .frame(width: Self.panelWidth)
                         .padding([.vertical, .trailing], Theme.Spacing.s)
@@ -235,7 +235,7 @@ private struct ThreadPresentation: ViewModifier {
                 }
             }
             .overlay {
-                if !isSideBySide, let thread = navigation.thread, thread.roomID == roomID {
+                if !isSideBySide, let thread = navigation.thread, thread.conversation == ref {
                     ThreadOverlay(thread: thread) { navigation.thread = nil }
                 }
             }
@@ -253,7 +253,7 @@ private struct ThreadPresentation: ViewModifier {
     /// The cover appears without UIKit's slide; the overlay fades itself in, as Messages does.
     private var openThread: Binding<ThreadRef?> {
         Binding(
-            get: { model.navigation.thread?.roomID == roomID ? model.navigation.thread : nil },
+            get: { model.navigation.thread?.conversation == ref ? model.navigation.thread : nil },
             set: { model.navigation.thread = $0 }
         )
     }
@@ -267,13 +267,13 @@ private struct ThreadPresentation: ViewModifier {
     private func openChosenThread() {
         guard let root = chosenRoot else { return }
         chosenRoot = nil
-        model.navigation.openThread(roomID: roomID, root: root)
+        model.navigation.openThread(ref, root: root)
     }
 
     private var showingList: Binding<Bool> {
         Binding(
-            get: { model.navigation.threadsRoomID == roomID },
-            set: { if !$0 { model.navigation.threadsRoomID = nil } }
+            get: { model.navigation.threadsConversation == ref },
+            set: { if !$0 { model.navigation.threadsConversation = nil } }
         )
     }
     #endif
@@ -282,13 +282,13 @@ private struct ThreadPresentation: ViewModifier {
 extension Navigation {
     /// Opens a thread over its conversation, without UIKit's slide on iPhone. On the Mac the
     /// panel slides in as it slides out.
-    func openThread(roomID: String, root: String) {
+    func openThread(_ ref: ConversationRef, root: String) {
         #if os(iOS)
         var transaction = Transaction()
         transaction.disablesAnimations = true
-        withTransaction(transaction) { thread = ThreadRef(roomID: roomID, root: root) }
+        withTransaction(transaction) { thread = ThreadRef(conversation: ref, root: root) }
         #else
-        thread = ThreadRef(roomID: roomID, root: root)
+        thread = ThreadRef(conversation: ref, root: root)
         #endif
     }
 }
@@ -298,14 +298,14 @@ extension Navigation {
 /// beside the conversation in a wide window, over it in a narrow one.
 struct MacThreadColumn: View {
     let thread: ThreadRef
-    let room: RoomSummary?
+    let room: ConversationSummary?
     let close: () -> Void
 
     @State private var headerHeight: CGFloat = 44
 
     var body: some View {
         ZStack(alignment: .top) {
-            ConversationView(roomID: thread.roomID, focus: .thread(rootEventId: thread.root))
+            ConversationView(ref: thread.conversation, focus: .thread(rootEventId: thread.root))
                 .id(thread.id)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     Color.clear.frame(height: headerHeight)
@@ -372,7 +372,7 @@ private struct ThreadPanel: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        MacThreadColumn(thread: thread, room: model.room(thread.roomID), close: close)
+        MacThreadColumn(thread: thread, room: model.conversation(thread.conversation), close: close)
             .background(.background)
             .clipShape(.rect(cornerRadius: 14, style: .continuous))
             .overlay {

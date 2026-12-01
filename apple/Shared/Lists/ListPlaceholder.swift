@@ -1,10 +1,10 @@
 import XeniaCore
 import SwiftUI
 
-/// What an empty list says: loading, nothing yet, nothing matching a filter or a search.
-/// It lives in place of the rows and offers the next step.
+/// What an empty list says: nothing yet, nothing matching the filter, an empty category or an
+/// account that needs signing in. It lives in place of the rows and offers the next step.
 struct ListPlaceholder: View {
-    let scope: Scope
+    let source: ListSource
     let isEmpty: Bool
     var isArchive = false
 
@@ -23,65 +23,44 @@ struct ListPlaceholder: View {
 
     @ViewBuilder
     private var content: some View {
-        let filter = model.filters[scope] ?? .all
-        let query = model.queries[scope] ?? ""
-        if !model.roomsLoaded {
-            // The list draws its own blank rows meanwhile.
-            EmptyView()
-        } else if isArchive {
+        let query = model.query
+        let accounts = model.accounts(in: source)
+        if isArchive {
             ContentUnavailableView {
                 Label("No Archived Conversations", systemImage: "archivebox")
             } description: {
                 Text("Archive a conversation to keep it out of your list without leaving it.")
             }
-        } else if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-            ContentUnavailableView.search(text: query)
-        } else if filter != .all {
+        } else if case .category(let id) = source, accounts.isEmpty {
+            let name = model.category(id)?.name ?? AccountsCopy.category
             ContentUnavailableView {
-                Label(filterTitle(filter), systemImage: filter == .unread ? "checkmark.message" : "pin")
-            } description: {
-                Text(filter == .unread ? "You’re all caught up." : "Pin a conversation from its menu to keep it at the top.")
+                Label(OrganizeCopy.emptyCategoryTitle(name), systemImage: model.category(id)?.symbolName ?? "square.grid.2x2")
             } actions: {
-                Button("Show All") { model.filters[scope] = .all }
+                Button(OrganizeCopy.chooseAccounts) { model.navigation.sheet = .settings }
             }
-        } else if model.isUnified {
+        } else if !accounts.isEmpty, accounts.allSatisfy(\.needsSignIn) {
+            // The banner above says what to do.
+            EmptyView()
+        } else if query.filter != .all || query.kind != nil {
             ContentUnavailableView {
-                Label("No Conversations Yet", systemImage: "bubble.left.and.bubble.right")
+                Label(OrganizeCopy.emptyFilterTitle(query), systemImage: query.filter == .unread ? "checkmark.message" : "line.3.horizontal.decrease")
             } description: {
-                Text("Start a chat with someone, or join a room on your server.")
+                if query.filter == .unread { Text("You’re all caught up.") }
             } actions: {
-                Button("Start a Chat") { model.navigation.sheet = .newMessage }
-                    .buttonStyle(.borderedProminent)
-                Button("Browse Rooms") { model.navigation.sheet = .browseRooms }
-            }
-        } else if scope == .chats {
-            ContentUnavailableView {
-                Label("No Chats Yet", systemImage: "bubble.left.and.bubble.right")
-            } description: {
-                Text("Chats are your conversations with people, one on one or in a small group.")
-            } actions: {
-                Button("Start a Chat") { model.navigation.sheet = .newMessage }
-                    .buttonStyle(.borderedProminent)
+                Button(AccountsCopy.clearFilter) { model.setQuery(filter: .all, kind: .some(nil)) }
             }
         } else {
             ContentUnavailableView {
-                Label("No Rooms Yet", systemImage: "number")
-            } description: {
-                Text("Rooms are groups and communities. Join one on your server, or start your own.")
+                Label("No Conversations Yet", systemImage: "bubble.left.and.bubble.right")
             } actions: {
-                Button("Browse Rooms") { model.navigation.sheet = .browseRooms }
-                    .buttonStyle(.borderedProminent)
-                Button("New Group") { model.navigation.sheet = .newGroup }
+                if !model.accounts(where: \.directChats).isEmpty {
+                    Button("Start a Chat") { model.navigation.sheet = .newMessage(source.accountID) }
+                        .buttonStyle(.borderedProminent)
+                }
+                if !model.accounts(where: \.publicDirectory).isEmpty {
+                    Button("Browse Rooms") { model.navigation.sheet = .browseRooms(source.accountID) }
+                }
             }
-        }
-    }
-
-    private func filterTitle(_ filter: ListFilter) -> LocalizedStringKey {
-        switch (filter, scope) {
-        case (.unread, .chats): "No Unread Chats"
-        case (.unread, .rooms): "No Unread Rooms"
-        case (.favourites, _): "No Pinned Conversations"
-        default: "Nothing Here"
         }
     }
 }

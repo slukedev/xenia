@@ -1,16 +1,26 @@
-//! Sharing from other apps: the iOS share extension opens the signed-in session without syncing,
-//! lists conversations from the stores, and sends what was shared to one of them.
+//! Sharing from other apps: the iOS share extension opens every signed-in account without
+//! syncing, lists their conversations from the stores, and sends what was shared to one of them.
 //!
 //! A share extension lives under a tight memory ceiling, and the SDK holds a file in memory (and
 //! an encrypted copy of it) while it uploads. Anything too large to send from there is handed to
 //! the app instead: copied into an outbox beside the stores, which the app sends through its send
 //! queue the next time it starts or comes back. A share that fails partway can be tried again, or
 //! handed over, without sending what already went a second time.
+//!
+//! XMPP accounts hand over too, when the app is running the account's session (see
+//! `networks::xmpp::session`): shares, and replies typed into a notification. The app sends
+//! them when the account next connects, when the extension tells it (`Messenger::send_handed_off`)
+//! or, at the latest, when it next looks at the outbox while connected. Encryption is decided
+//! when the app sends, as for anything typed in the app, so an encrypted conversation stays
+//! encrypted. The outbox is in the protected data folder, readable by this user only (0700
+//! folders, 0600 files).
 
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+use async_trait::async_trait;
 
 use eyeball::SharedObservable;
 use matrix_sdk::{
@@ -22,11 +32,13 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
+    accounts::{AccountLabel, saved_accounts, saved_session},
     error::{Result, XeniaError},
+    ids::{AccountId, ConversationRef, Network},
     platform::{ClientConfig, SecretStore},
     rooms::{rules::matches_query, summary::room_name},
     runtime::run,
-    session::{Process, SESSION_KEY, Server, StoredSession, build_client, lock_crypto_store},
+    session::{Process, Server, build_client, lock_crypto_store},
     sync::MutexExt,
     text::compose_message,
     timeline::{Attachment, AttachmentParts, attachment_parts, message_content},
@@ -47,6 +59,8 @@ const OUTBOX_VERSION: u32 = 1;
 /// A conversation to share to.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ShareTarget {
+    /// The account it's in, for its label (see `ShareSession::accounts`).
+    pub account_id: AccountId,
     pub id: String,
     pub name: String,
     /// An `mxc://` URL: the room's photo, or the other person's for a chat.
@@ -179,24 +193,44 @@ fn weight(step: &Step) -> u64 {
 
 // MARK: The extension's session
 
-/// The signed-in session, opened by the share extension without syncing. One per extension
+/// Every signed-in account, opened by the share extension without syncing. One per extension
 /// process.
 #[derive(uniffi::Object)]
 pub struct ShareSession {
-    client: Client,
-    me: String,
+    accounts: Vec<ShareAccount>,
     outbox: PathBuf,
+}
+
+struct ShareAccount {
+    label: AccountLabel,
+    backend: ShareBackend,
+}
+
+/// How an account sends: a Matrix client from the stores, or an XMPP account that connects
+/// for as long as a share takes.
+enum ShareBackend {
+    Matrix { client: Client, me: String },
+    Xmpp(Arc<crate::networks::xmpp::extension::XmppExtension>),
 }
 
 impl Drop for ShareSession {
     fn drop(&mut self) {
         // The stores close on the runtime (see `PushDecoder`).
-        let client = self.client.clone();
-        crate::runtime::spawn(async move { drop(client) });
+        let clients: Vec<Client> = self
+            .accounts
+            .iter()
+            .filter_map(|a| match &a.backend {
+                ShareBackend::Matrix { client, .. } => Some(client.clone()),
+                ShareBackend::Xmpp(_) => None,
+            })
+            .collect();
+        crate::runtime::spawn(async move { drop(clients) });
     }
 }
 
-/// Opens the signed-in session for the share extension, or `None` when no one is signed in.
+/// Opens every signed-in account for the share extension, or `None` when none is signed in. An
+/// account whose stores won't open just now is left out; if none opens, the first failure is
+/// the answer.
 #[uniffi::export]
 pub async fn open_share_session(
     config: ClientConfig,
@@ -204,33 +238,93 @@ pub async fn open_share_session(
 ) -> Result<Option<Arc<ShareSession>>> {
     crate::client::init_tracing();
     run(async move {
-        let Some(raw) = secrets.load(SESSION_KEY.to_owned()) else { return Ok(None) };
-        let stored: StoredSession = serde_json::from_str(&raw).map_err(XeniaError::generic)?;
         let process = Process::ShareExtension;
-        let client =
-            build_client(&config, Server::Url(&stored.homeserver_url), &stored.folder, &stored.passphrase, process)
+        let mut accounts = Vec::new();
+        let mut first_failure = None;
+        for label in saved_accounts(Arc::clone(&secrets)) {
+            if label.network == Network::Xmpp {
+                let reach = crate::networks::xmpp::session::Reach::default();
+                match crate::networks::xmpp::extension::open(&config, &secrets, label.clone(), &reach).await {
+                    Ok(Some(xmpp)) => {
+                        accounts.push(ShareAccount { label, backend: ShareBackend::Xmpp(Arc::new(xmpp)) })
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!("An account couldn't be opened for sharing: {error}");
+                        first_failure.get_or_insert(error);
+                    }
+                }
+                continue;
+            }
+            let Some(stored) = saved_session(secrets.as_ref(), &label.id) else { continue };
+            // Never makes keys for a session whose store is gone; the app signs it out.
+            if !crate::session::has_crypto_store(&config, &stored.folder).await {
+                continue;
+            }
+            let opened = async {
+                let client = build_client(
+                    &config,
+                    Server::Url(&stored.homeserver_url),
+                    &stored.folder,
+                    &stored.passphrase,
+                    process,
+                )
                 .await?;
-        client.restore_session(stored.session).await?;
-        lock_crypto_store(&client, process).await?;
-        let me = client.user_id().ok_or(XeniaError::NotSignedIn)?.to_string();
-        Ok(Some(Arc::new(ShareSession { client, me, outbox: outbox_dir(&config.data_dir) })))
+                client.restore_session(stored.session.clone()).await?;
+                lock_crypto_store(&client, process).await?;
+                let me = client.user_id().ok_or(XeniaError::NotSignedIn)?.to_string();
+                Ok::<_, XeniaError>((client, me))
+            }
+            .await;
+            match opened {
+                Ok((client, me)) => accounts.push(ShareAccount { label, backend: ShareBackend::Matrix { client, me } }),
+                Err(error) => {
+                    warn!("An account couldn't be opened for sharing: {error}");
+                    first_failure.get_or_insert(error);
+                }
+            }
+        }
+        match (accounts.is_empty(), first_failure) {
+            (true, Some(error)) => Err(error),
+            (true, None) => Ok(None),
+            (false, _) => Ok(Some(Arc::new(ShareSession { accounts, outbox: outbox_dir(&config.data_dir) }))),
+        }
     })
     .await
 }
 
+impl ShareSession {
+    fn account(&self, id: &AccountId) -> Result<&ShareAccount> {
+        self.accounts.iter().find(|a| a.label.id == *id).ok_or(XeniaError::UnknownAccount)
+    }
+}
+
 #[uniffi::export]
 impl ShareSession {
-    /// Every conversation something can be shared to, newest activity first, from what the stores
-    /// already know (the extension doesn't sync).
+    /// The accounts the sheet lists conversations from, in the app's order: labels for the
+    /// targets when there's more than one.
+    pub fn accounts(&self) -> Vec<AccountLabel> {
+        self.accounts.iter().map(|a| a.label.clone()).collect()
+    }
+
+    /// Every conversation something can be shared to, in every account, newest activity first,
+    /// from what the stores already know (the extension doesn't sync).
     pub async fn conversations(self: Arc<Self>) -> Vec<ShareTarget> {
-        let client = self.client.clone();
+        let this = Arc::clone(&self);
         run(async move {
             let mut targets = Vec::new();
-            for room in client.joined_rooms() {
-                if room.is_space() || room.is_tombstoned() {
-                    continue;
+            for account in &this.accounts {
+                match &account.backend {
+                    ShareBackend::Matrix { client, .. } => {
+                        for room in client.joined_rooms() {
+                            if room.is_space() || room.is_tombstoned() {
+                                continue;
+                            }
+                            targets.push(target(&account.label.id, &room).await);
+                        }
+                    }
+                    ShareBackend::Xmpp(xmpp) => targets.extend(xmpp.share_targets().await),
                 }
-                targets.push(target(&room).await);
             }
             order_targets(&mut targets);
             targets
@@ -238,26 +332,50 @@ impl ShareSession {
         .await
     }
 
-    /// A square avatar, `size_px` on a side.
-    pub async fn load_avatar(self: Arc<Self>, mxc_url: String, size_px: u32) -> Result<Vec<u8>> {
-        let client = self.client.clone();
-        run(async move { crate::media::avatar_bytes(&client, mxc_url, size_px).await }).await
+    /// A square avatar, `size_px` on a side, from one account's server.
+    pub async fn load_avatar(self: Arc<Self>, account_id: AccountId, mxc_url: String, size_px: u32) -> Result<Vec<u8>> {
+        match &self.account(&account_id)?.backend {
+            ShareBackend::Matrix { client, .. } => {
+                let client = client.clone();
+                run(async move { crate::media::avatar_bytes(&client, mxc_url, size_px).await }).await
+            }
+            ShareBackend::Xmpp(xmpp) => {
+                let xmpp = Arc::clone(xmpp);
+                run(async move { xmpp.load(&mxc_url).await }).await
+            }
+        }
     }
 
     /// Gets a share ready to send to a conversation: the comment typed above it, then the items.
-    pub fn prepare(&self, room_id: String, items: Vec<SharedItem>, comment: String) -> Result<Arc<PendingShare>> {
-        let room_id = RoomId::parse(&room_id)?;
+    pub fn prepare(
+        &self,
+        conversation: ConversationRef,
+        items: Vec<SharedItem>,
+        comment: String,
+    ) -> Result<Arc<PendingShare>> {
+        let account = self.account(&conversation.account_id)?;
         let steps = with_sizes_on_disk(plan(items, &comment));
         if steps.is_empty() {
             return Err(XeniaError::generic("nothing to share"));
         }
         let total = steps.iter().map(weight).sum();
+        let (destination, sends_here) = match &account.backend {
+            ShareBackend::Matrix { client, me } => (
+                Destination::Matrix {
+                    client: client.clone(),
+                    me: me.clone(),
+                    room_id: RoomId::parse(&conversation.id)?,
+                },
+                sends_in_extension(&steps),
+            ),
+            // Uploads stream from the file, so any size goes from here.
+            ShareBackend::Xmpp(xmpp) => (Destination::Xmpp { account: Arc::clone(xmpp), id: conversation.id }, true),
+        };
         Ok(Arc::new(PendingShare {
-            client: self.client.clone(),
-            me: self.me.clone(),
+            account_id: account.label.id.clone(),
+            destination,
             outbox: self.outbox.clone(),
-            room_id,
-            sends_here: sends_in_extension(&steps),
+            sends_here,
             steps,
             total,
             state: Mutex::new(ShareState::default()),
@@ -266,12 +384,13 @@ impl ShareSession {
     }
 }
 
-async fn target(room: &Room) -> ShareTarget {
+async fn target(account_id: &AccountId, room: &Room) -> ShareTarget {
     let is_direct = room.is_direct().await.unwrap_or(false);
     let heroes = if is_direct { room.heroes().await } else { Vec::new() };
     let hero = heroes.first();
     let is_dm = room.compute_is_dm().await.unwrap_or(false);
     ShareTarget {
+        account_id: account_id.clone(),
         id: room.room_id().to_string(),
         name: room_name(room, hero.and_then(|h| h.display_name.as_deref())),
         avatar_url: room.avatar_url().or_else(|| hero.and_then(|h| h.avatar_url.clone())).map(|u| u.to_string()),
@@ -297,10 +416,9 @@ struct ShareState {
 /// that failed.
 #[derive(uniffi::Object)]
 pub struct PendingShare {
-    client: Client,
-    me: String,
+    account_id: AccountId,
+    destination: Destination,
     outbox: PathBuf,
-    room_id: OwnedRoomId,
     steps: Vec<Step>,
     total: u64,
     /// Every file is small enough to upload from the extension.
@@ -310,10 +428,18 @@ pub struct PendingShare {
     sending: tokio::sync::Mutex<()>,
 }
 
+/// Where a share goes.
+enum Destination {
+    Matrix { client: Client, me: String, room_id: OwnedRoomId },
+    Xmpp { account: Arc<crate::networks::xmpp::extension::XmppExtension>, id: String },
+}
+
 impl Drop for PendingShare {
     fn drop(&mut self) {
-        let client = self.client.clone();
-        crate::runtime::spawn(async move { drop(client) });
+        if let Destination::Matrix { client, .. } = &self.destination {
+            let client = client.clone();
+            crate::runtime::spawn(async move { drop(client) });
+        }
     }
 }
 
@@ -338,7 +464,9 @@ impl PendingShare {
     }
 
     /// Sends what hasn't been sent yet, and returns once the server has all of it. A share too
-    /// large for the extension is handed to the app instead.
+    /// large for the extension is handed to the app instead, and so is one to an XMPP account
+    /// the app is running (`HandedOff`): post the Darwin notification `dev.xenia.outbox` then,
+    /// so a running app sends it at once (see `Messenger::send_handed_off`).
     pub async fn send(self: Arc<Self>) -> Result<ShareOutcome> {
         let this = Arc::clone(&self);
         run(async move {
@@ -350,7 +478,28 @@ impl PendingShare {
                 this.write_to_outbox().await?;
                 return Ok(ShareOutcome::HandedOff);
             }
-            let room = this.client.get_room(&this.room_id).ok_or(XeniaError::NotFound)?;
+            let (client, room_id) = match &this.destination {
+                Destination::Matrix { client, room_id, .. } => (client, room_id),
+                Destination::Xmpp { account, id } => {
+                    let start = this.state.locked().next.min(this.steps.len());
+                    let progress = |sent: usize| {
+                        let mut state = this.state.locked();
+                        state.next = start + sent;
+                        state.done = this.steps[..state.next].iter().map(weight).sum();
+                    };
+                    return match account.send(id, &this.steps[start..], &progress).await? {
+                        crate::networks::xmpp::extension::Delivery::Sent => Ok(ShareOutcome::Sent),
+                        // The app is running the account: it sends the rest.
+                        crate::networks::xmpp::extension::Delivery::AppHasSession => {
+                            this.write_to_outbox().await?;
+                            Ok(ShareOutcome::HandedOff)
+                        }
+                        // Tried again from the sheet, or handed to the app with `hand_off`.
+                        crate::networks::xmpp::extension::Delivery::Unreachable => Err(XeniaError::ServerUnreachable),
+                    };
+                }
+            };
+            let room = client.get_room(room_id).ok_or(XeniaError::NotFound)?;
             if room.state() != RoomState::Joined {
                 return Err(XeniaError::NotFound);
             }
@@ -391,7 +540,11 @@ impl PendingShare {
             self.steps[state.next.min(self.steps.len())..].to_vec()
         };
         if !remaining.is_empty() {
-            write_entry(&self.outbox, &self.me, self.room_id.as_str(), &remaining).await?;
+            let (me, conversation) = match &self.destination {
+                Destination::Matrix { me, room_id, .. } => (me.clone(), room_id.to_string()),
+                Destination::Xmpp { account, id } => (account.me().to_string(), id.clone()),
+            };
+            write_entry(&self.outbox, &self.account_id, &me, &conversation, &remaining).await?;
         }
         self.state.locked().handed_off = true;
         Ok(())
@@ -434,7 +587,10 @@ const MANIFEST: &str = "manifest.json";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Manifest {
     version: u32,
-    /// The account that shared it: another account signed in later sends none of it.
+    /// The account that shared it, which alone sends it. Entries written before Xenia had
+    /// accounts have none: they're the account whose `user_id` matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_id: Option<AccountId>,
     user_id: String,
     room_id: String,
     steps: Vec<StoredStep>,
@@ -492,13 +648,34 @@ impl StoredStep {
     }
 }
 
+/// Readable by this user only: what's in the outbox may be meant for an encrypted conversation.
+#[cfg(unix)]
+async fn private(path: &Path, folder: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if folder { 0o700 } else { 0o600 };
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await
+}
+
+#[cfg(not(unix))]
+async fn private(_path: &Path, _folder: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Copies the steps' files into a new outbox entry and writes its manifest, then makes it visible
 /// to the app in one rename.
-async fn write_entry(outbox: &Path, user_id: &str, room_id: &str, steps: &[Step]) -> Result<()> {
+pub(crate) async fn write_entry(
+    outbox: &Path,
+    account_id: &AccountId,
+    user_id: &str,
+    room_id: &str,
+    steps: &[Step],
+) -> Result<()> {
     let name = format!("{:013}-{}", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().simple());
     let partial = outbox.join(format!("{PARTIAL_PREFIX}{name}"));
     tokio::fs::create_dir_all(&partial).await?;
     let result = async {
+        private(outbox, true).await?;
+        private(&partial, true).await?;
         let mut stored = Vec::new();
         for (index, step) in steps.iter().enumerate() {
             stored.push(match step {
@@ -506,11 +683,18 @@ async fn write_entry(outbox: &Path, user_id: &str, room_id: &str, steps: &[Step]
                 Step::File(file) => {
                     let copied = format!("{index}-file");
                     tokio::fs::copy(&file.path, partial.join(&copied)).await?;
+                    private(&partial.join(&copied), false).await?;
                     let thumbnail = match &file.thumbnail_path {
                         Some(path) => {
                             let name = format!("{index}-thumbnail");
                             // A poster frame that can't be copied is left out, as when sending.
-                            tokio::fs::copy(path, partial.join(&name)).await.ok().map(|_| name)
+                            match tokio::fs::copy(path, partial.join(&name)).await {
+                                Ok(_) => {
+                                    private(&partial.join(&name), false).await?;
+                                    Some(name)
+                                }
+                                Err(_) => None,
+                            }
                         }
                         None => None,
                     };
@@ -531,12 +715,14 @@ async fn write_entry(outbox: &Path, user_id: &str, room_id: &str, steps: &[Step]
         }
         let manifest = Manifest {
             version: OUTBOX_VERSION,
+            account_id: Some(account_id.clone()),
             user_id: user_id.to_owned(),
             room_id: room_id.to_owned(),
             steps: stored,
         };
         let json = serde_json::to_vec(&manifest).map_err(XeniaError::generic)?;
         tokio::fs::write(partial.join(MANIFEST), json).await?;
+        private(&partial.join(MANIFEST), false).await?;
         tokio::fs::rename(&partial, outbox.join(&name)).await?;
         Ok(())
     }
@@ -576,40 +762,106 @@ async fn ready_entries(outbox: &Path) -> Vec<PathBuf> {
     entries
 }
 
-/// What the app should do with an outbox entry.
+/// What an account should do with an outbox entry.
 #[derive(Debug, PartialEq, Eq)]
 enum EntryFate {
     Send,
-    /// Another account's, or unreadable: nothing in it will ever be sent.
+    /// Unreadable: nothing in it will ever be sent.
     Discard,
-    /// From another version of Xenia: left for it.
+    /// Another account's, or from another version of Xenia: left for it.
     Keep,
 }
 
-fn fate(manifest: Option<&Manifest>, me: &str) -> EntryFate {
-    match manifest {
-        None => EntryFate::Discard,
-        Some(m) if m.version != OUTBOX_VERSION => EntryFate::Keep,
-        Some(m) if m.user_id != me => EntryFate::Discard,
-        Some(_) => EntryFate::Send,
+fn belongs_to(manifest: &Manifest, account: &AccountId, me: &str) -> bool {
+    match &manifest.account_id {
+        Some(owner) => owner == account,
+        None => manifest.user_id == me,
     }
 }
 
-/// Queues everything the share extension handed over, in order, through the send queue (so each
-/// appears in its conversation at once and retries like any message), and removes each entry once
-/// queued. Run by the app when a session starts and when it comes back.
-pub(crate) async fn send_handed_off(client: Client, data_dir: String, me: String) {
-    static DRAINING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    use std::sync::atomic::Ordering;
-    if DRAINING.swap(true, Ordering::AcqRel) {
-        return;
+fn fate(manifest: Option<&Manifest>, account: &AccountId, me: &str) -> EntryFate {
+    match manifest {
+        None => EntryFate::Discard,
+        Some(m) if m.version != OUTBOX_VERSION => EntryFate::Keep,
+        Some(m) if belongs_to(m, account, me) => EntryFate::Send,
+        Some(_) => EntryFate::Keep,
     }
-    let outbox = outbox_dir(&data_dir);
+}
+
+async fn read_manifest(folder: &Path) -> Option<Manifest> {
+    tokio::fs::read(folder.join(MANIFEST)).await.ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+/// Removes what an account handed over and never sent, when the account goes: nobody else
+/// would ever send it.
+pub(crate) async fn discard_handed_off(data_dir: &str, account: &AccountId, me: &str) {
+    for folder in ready_entries(&outbox_dir(data_dir)).await {
+        if read_manifest(&folder).await.is_some_and(|m| m.version == OUTBOX_VERSION && belongs_to(&m, account, me)) {
+            let _ = tokio::fs::remove_dir_all(&folder).await;
+        }
+    }
+}
+
+/// Accounts draining the outbox now, so each drains it once at a time.
+static DRAINING: std::sync::Mutex<Vec<AccountId>> = std::sync::Mutex::new(Vec::new());
+
+/// Where one account's handed-over entries go out.
+#[async_trait]
+pub(crate) trait Outgoing: Send + Sync {
+    /// The conversation is still there to send to; an entry for one that's gone is dropped.
+    async fn has_conversation(&self, id: &str) -> bool;
+    /// Queues one step in the account's own send queue, from which it retries like any message.
+    async fn queue(&self, id: &str, step: &Step) -> Result<()>;
+}
+
+struct MatrixOutgoing<'a>(&'a Client);
+
+#[async_trait]
+impl Outgoing for MatrixOutgoing<'_> {
+    async fn has_conversation(&self, id: &str) -> bool {
+        RoomId::parse(id).ok().and_then(|id| self.0.get_room(&id)).is_some_and(|r| r.state() == RoomState::Joined)
+    }
+
+    async fn queue(&self, id: &str, step: &Step) -> Result<()> {
+        let room = self.0.get_room(&RoomId::parse(id)?).ok_or(XeniaError::NotFound)?;
+        queue_step(&room, step).await
+    }
+}
+
+/// Queues everything the share extension handed over for one Matrix account, in order, through
+/// the send queue (so each appears in its conversation at once and retries like any message),
+/// and removes each entry once queued. Run by the app when an account starts and when it comes
+/// back. Other accounts' entries are left for them.
+pub(crate) async fn send_handed_off(client: Client, data_dir: String, account: AccountId, me: String) {
+    drain_handed_off(&MatrixOutgoing(&client), &data_dir, &account, &me).await;
+}
+
+/// Queues one account's handed-over entries through `out`, oldest first, once at a time.
+/// Returns whether some of the account's entries are still waiting (they couldn't be sent).
+pub(crate) async fn drain_handed_off(out: &dyn Outgoing, data_dir: &str, account: &AccountId, me: &str) -> bool {
+    {
+        let mut draining = DRAINING.locked();
+        if draining.contains(account) {
+            return false;
+        }
+        draining.push(account.clone());
+    }
+    let left = drain(out, data_dir, account, me).await;
+    DRAINING.locked().retain(|a| a != account);
+    left
+}
+
+/// When the outbox last changed (an entry arrived or went), for noticing new entries cheaply.
+pub(crate) async fn outbox_changed_at(data_dir: &str) -> Option<std::time::SystemTime> {
+    tokio::fs::metadata(outbox_dir(data_dir)).await.ok()?.modified().ok()
+}
+
+async fn drain(out: &dyn Outgoing, data_dir: &str, account: &AccountId, me: &str) -> bool {
+    let outbox = outbox_dir(data_dir);
     for folder in ready_entries(&outbox).await {
         let manifest_path = folder.join(MANIFEST);
-        let manifest: Option<Manifest> =
-            tokio::fs::read(&manifest_path).await.ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        match fate(manifest.as_ref(), &me) {
+        let manifest = read_manifest(&folder).await;
+        match fate(manifest.as_ref(), account, me) {
             EntryFate::Keep => continue,
             EntryFate::Discard => {
                 let _ = tokio::fs::remove_dir_all(&folder).await;
@@ -618,16 +870,15 @@ pub(crate) async fn send_handed_off(client: Client, data_dir: String, me: String
             EntryFate::Send => {}
         }
         let Some(mut manifest) = manifest else { continue };
-        let room = RoomId::parse(&manifest.room_id).ok().and_then(|id| client.get_room(&id));
-        let Some(room) = room.filter(|r| r.state() == RoomState::Joined) else {
+        if !out.has_conversation(&manifest.room_id).await {
             info!("Dropped a shared item for a conversation that's gone");
             let _ = tokio::fs::remove_dir_all(&folder).await;
             continue;
-        };
+        }
         let mut stopped = false;
         while !manifest.steps.is_empty() {
             let step = manifest.steps[0].clone().into_step(&folder);
-            if let Err(error) = queue_step(&room, &step).await {
+            if let Err(error) = out.queue(&manifest.room_id, &step).await {
                 warn!("Couldn't queue a shared item, trying again later: {error}");
                 stopped = true;
                 break;
@@ -639,11 +890,11 @@ pub(crate) async fn send_handed_off(client: Client, data_dir: String, me: String
             }
         }
         if stopped {
-            break;
+            return true;
         }
         let _ = tokio::fs::remove_dir_all(&folder).await;
     }
-    DRAINING.store(false, Ordering::Release);
+    false
 }
 
 async fn queue_step(room: &Room, step: &Step) -> Result<()> {
@@ -686,8 +937,13 @@ mod tests {
         SharedItem::Text { text: text.into() }
     }
 
+    fn account(n: u8) -> AccountId {
+        AccountId::parse(&format!("00000000-0000-4000-8000-00000000000{n}")).expect("a UUID")
+    }
+
     fn target(id: &str, name: &str, timestamp_ms: i64) -> ShareTarget {
         ShareTarget {
+            account_id: account(1),
             id: id.into(),
             name: name.into(),
             avatar_url: None,
@@ -761,13 +1017,37 @@ mod tests {
 
     #[test]
     fn entries_belong_to_their_account_and_version() {
-        let manifest =
-            Manifest { version: OUTBOX_VERSION, user_id: "@me:x".into(), room_id: "!a:x".into(), steps: vec![] };
-        assert_eq!(fate(Some(&manifest), "@me:x"), EntryFate::Send);
-        assert_eq!(fate(Some(&manifest), "@other:x"), EntryFate::Discard);
-        assert_eq!(fate(None, "@me:x"), EntryFate::Discard);
-        let newer = Manifest { version: OUTBOX_VERSION + 1, ..manifest };
-        assert_eq!(fate(Some(&newer), "@other:x"), EntryFate::Keep);
+        let manifest = Manifest {
+            version: OUTBOX_VERSION,
+            account_id: Some(account(1)),
+            user_id: "@me:x".into(),
+            room_id: "!a:x".into(),
+            steps: vec![],
+        };
+        assert_eq!(fate(Some(&manifest), &account(1), "@me:x"), EntryFate::Send);
+        // Another account's waits for it, even one signed in as the same person.
+        assert_eq!(fate(Some(&manifest), &account(2), "@me:x"), EntryFate::Keep);
+        assert_eq!(fate(None, &account(1), "@me:x"), EntryFate::Discard);
+        let newer = Manifest { version: OUTBOX_VERSION + 1, ..manifest.clone() };
+        assert_eq!(fate(Some(&newer), &account(1), "@me:x"), EntryFate::Keep);
+        // Written before accounts: the account signed in as its person sends it.
+        let legacy = Manifest { account_id: None, ..manifest };
+        assert_eq!(fate(Some(&legacy), &account(2), "@me:x"), EntryFate::Send);
+        assert_eq!(fate(Some(&legacy), &account(1), "@other:x"), EntryFate::Keep);
+    }
+
+    #[tokio::test]
+    async fn an_account_going_takes_only_its_own_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let outbox = outbox_dir(&data);
+        let steps = vec![Step::Text("hi".into())];
+        write_entry(&outbox, &account(1), "@me:x", "!a:x", &steps).await.unwrap();
+        write_entry(&outbox, &account(2), "@you:y", "!b:y", &steps).await.unwrap();
+        discard_handed_off(&data, &account(1), "@me:x").await;
+        let left = ready_entries(&outbox).await;
+        assert_eq!(left.len(), 1);
+        assert_eq!(read_manifest(&left[0]).await.and_then(|m| m.account_id), Some(account(2)));
     }
 
     #[tokio::test]
@@ -780,7 +1060,7 @@ mod tests {
         photo.thumbnail_path = Some(dir.path().join("missing.jpg").to_string_lossy().into_owned());
         let outbox = dir.path().join("outbox");
         let steps = vec![Step::Text("Look".into()), Step::File(photo.clone())];
-        write_entry(&outbox, "@me:x", "!a:x", &steps).await.unwrap();
+        write_entry(&outbox, &account(1), "@me:x", "!a:x", &steps).await.unwrap();
 
         // A half-written entry from a stopped extension is never read.
         std::fs::create_dir_all(outbox.join(format!("{PARTIAL_PREFIX}0-x"))).unwrap();
@@ -797,5 +1077,84 @@ mod tests {
         assert_eq!(copied.caption, photo.caption);
         // The poster frame couldn't be copied, so it's left out rather than failing the share.
         assert_eq!(copied.thumbnail_path, None);
+    }
+
+    /// Records what it was asked to send; fails on a step whose text is "fail".
+    #[derive(Default)]
+    struct Recorder {
+        sent: Mutex<Vec<(String, String)>>,
+        gone: Vec<String>,
+    }
+
+    #[async_trait]
+    impl Outgoing for Recorder {
+        async fn has_conversation(&self, id: &str) -> bool {
+            !self.gone.iter().any(|g| g == id)
+        }
+
+        async fn queue(&self, id: &str, step: &Step) -> Result<()> {
+            let Step::Text(text) = step else { return Err(XeniaError::Unsupported) };
+            if text == "fail" {
+                return Err(XeniaError::ServerUnreachable);
+            }
+            self.sent.locked().push((id.to_owned(), text.clone()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_app_sends_its_accounts_entries_in_order_and_keeps_what_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let outbox = outbox_dir(&data);
+        let me = "me@x.org";
+        let texts = |t: &[&str]| t.iter().map(|t| Step::Text((*t).into())).collect::<Vec<_>>();
+        let entries = [
+            (account(1), me, "bob@x.org", texts(&["one", "two"])),
+            (account(2), "other@x.org", "carol@x.org", texts(&["theirs"])),
+            (account(1), me, "gone@x.org", texts(&["lost"])),
+            (account(1), me, "bob@x.org", texts(&["three", "fail", "four"])),
+        ];
+        for (owner, user, conversation, steps) in &entries {
+            write_entry(&outbox, owner, user, conversation, steps).await.unwrap();
+            // Entries are ordered by the millisecond they were written in.
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+        }
+        let before = outbox_changed_at(&data).await;
+        assert!(before.is_some());
+
+        let out = Recorder { gone: vec!["gone@x.org".into()], ..Recorder::default() };
+        assert!(drain_handed_off(&out, &data, &account(1), me).await, "something is left to retry");
+        let sent: Vec<String> = out.sent.locked().iter().map(|(_, t)| t.clone()).collect();
+        assert_eq!(sent, ["one", "two", "three"]);
+        // Left: the other account's entry, and what failed (without what already went).
+        let left = ready_entries(&outbox).await;
+        assert_eq!(left.len(), 2);
+        let kept = read_manifest(&left[1]).await.expect("manifest");
+        assert_eq!(kept.steps.len(), 2, "{kept:?}");
+        assert!(matches!(&kept.steps[0], StoredStep::Text { text } if text == "fail"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_outbox_is_readable_by_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        std::fs::write(&source, b"jpeg").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut photo = file("photo.jpg", Some(4));
+        photo.path = source.to_string_lossy().into_owned();
+        let outbox = dir.path().join("outbox");
+        write_entry(&outbox, &account(1), "me@x.org", "bob@x.org", &[Step::Text("secret".into()), Step::File(photo)])
+            .await
+            .unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&outbox), 0o700);
+        let entry = &ready_entries(&outbox).await[0];
+        assert_eq!(mode(entry), 0o700);
+        for file in std::fs::read_dir(entry).unwrap() {
+            assert_eq!(mode(&file.unwrap().path()), 0o600);
+        }
     }
 }

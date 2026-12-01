@@ -1,0 +1,850 @@
+diff -ruN a/matrix-sdk/src/client/builder/mod.rs b/matrix-sdk/src/client/builder/mod.rs
+--- a/matrix-sdk/src/client/builder/mod.rs
++++ b/matrix-sdk/src/client/builder/mod.rs
+@@ -15,8 +15,6 @@
+ 
+ mod homeserver_config;
+ 
+-#[cfg(feature = "experimental-search")]
+-use std::collections::HashMap;
+ #[cfg(feature = "sqlite")]
+ use std::path::Path;
+ #[cfg(any(feature = "experimental-search", feature = "sqlite"))]
+@@ -51,8 +49,6 @@
+     presence::PresenceState,
+ };
+ use thiserror::Error;
+-#[cfg(feature = "experimental-search")]
+-use tokio::sync::Mutex;
+ use tokio::sync::OnceCell;
+ use tracing::{Span, debug, field::debug, instrument, warn};
+ 
+@@ -775,8 +771,7 @@
+         let thread_subscriptions_catchup = OnceCell::new();
+ 
+         #[cfg(feature = "experimental-search")]
+-        let search_index =
+-            SearchIndex::new(Arc::new(Mutex::new(HashMap::new())), self.search_index_store_kind);
++        let search_index = SearchIndex::new(self.search_index_store_kind);
+ 
+         let inner = ClientInner::new(
+             auth_ctx,
+diff -ruN a/matrix-sdk/src/event_cache/tasks.rs b/matrix-sdk/src/event_cache/tasks.rs
+--- a/matrix-sdk/src/event_cache/tasks.rs
++++ b/matrix-sdk/src/event_cache/tasks.rs
+@@ -453,7 +453,18 @@
+         Vec<matrix_sdk_base::event_cache::Event>,
+     )>,
+ ) {
+-    while let Some((room_id, events)) = search_index_receiver.recv().await {
++    while let Some(first) = search_index_receiver.recv().await {
++        // Gather the updates arriving meanwhile, so a busy room gets one commit
++        // for all of them rather than one per update.
++        matrix_sdk_common::sleep::sleep(std::time::Duration::from_millis(250)).await;
++        let mut batches = vec![first];
++        while let Ok((room_id, events)) = search_index_receiver.try_recv() {
++            match batches.iter_mut().find(|(batch_room_id, _)| *batch_room_id == room_id) {
++                Some((_, batch)) => batch.extend(events),
++                None => batches.push((room_id, events)),
++            }
++        }
++
+         let Some(client) = client.get() else {
+             trace!("Client is shutting down, exiting search task");
+             return;
+@@ -464,28 +475,35 @@
+             return;
+         };
+ 
+-        let maybe_room_cache = event_cache.room(&room_id).await;
++        for (room_id, events) in batches {
++            let maybe_room_cache = event_cache.room(&room_id).await;
+ 
+-        let Ok((room_cache, _drop_handles)) = maybe_room_cache else {
+-            warn!(for_room = %room_id, "Failed to get RoomEventCache: {maybe_room_cache:?}");
+-            continue;
+-        };
+-
+-        let maybe_room = client.get_room(&room_id);
++            let Ok((room_cache, _drop_handles)) = maybe_room_cache else {
++                warn!(for_room = %room_id, "Failed to get RoomEventCache: {maybe_room_cache:?}");
++                continue;
++            };
+ 
+-        let Some(room) = maybe_room else {
+-            warn!(get_room = %room_id, "Failed to get room while indexing: {maybe_room:?}");
+-            continue;
+-        };
++            let maybe_room = client.get_room(&room_id);
+ 
+-        let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
++            let Some(room) = maybe_room else {
++                warn!(get_room = %room_id, "Failed to get room while indexing: {maybe_room:?}");
++                continue;
++            };
+ 
+-        if let Err(err) = client
+-            .search_index()
+-            .bulk_handle_timeline_event(events.into_iter(), &room_cache, &room_id, &redaction_rules)
+-            .await
+-        {
+-            error!("Failed to handle events for indexing: {err}")
++            let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
++
++            if let Err(err) = client
++                .search_index()
++                .bulk_handle_timeline_event(
++                    events.into_iter(),
++                    &room_cache,
++                    &room_id,
++                    &redaction_rules,
++                )
++                .await
++            {
++                error!("Failed to handle events for indexing: {err}")
++            }
+         }
+     }
+ }
+diff -ruN a/matrix-sdk/src/latest_events/room_latest_events.rs b/matrix-sdk/src/latest_events/room_latest_events.rs
+--- a/matrix-sdk/src/latest_events/room_latest_events.rs
++++ b/matrix-sdk/src/latest_events/room_latest_events.rs
+@@ -157,8 +157,9 @@
+         // Get it once for all the updates of all the latest events for this
+         // room (be the room and its threads).
+         let Some(room) = self.inner.weak_room.get() else {
+-            // No room? Let's stop the update.
+-            error!(room = ?self.inner.weak_room, "Room is unknown");
++            // No room? Let's stop the update. The client may not know the room
++            // yet, or be shutting down: not an error.
++            debug!(room = ?self.inner.weak_room, "Room is unknown");
+ 
+             return;
+         };
+diff -ruN a/matrix-sdk/src/message_search.rs b/matrix-sdk/src/message_search.rs
+--- a/matrix-sdk/src/message_search.rs
++++ b/matrix-sdk/src/message_search.rs
+@@ -139,8 +139,10 @@
+         max_number_of_results: usize,
+         pagination_offset: Option<usize>,
+     ) -> Result<SearchResult, IndexError> {
+-        let mut search_index_guard = self.client.search_index().lock().await;
+-        search_index_guard.search(query, max_number_of_results, pagination_offset, self.room_id())
++        self.client
++            .search_index()
++            .search(query, max_number_of_results, pagination_offset, self.room_id())
++            .await
+     }
+ }
+ 
+diff -ruN a/matrix-sdk/src/search_index/mod.rs b/matrix-sdk/src/search_index/mod.rs
+--- a/matrix-sdk/src/search_index/mod.rs
++++ b/matrix-sdk/src/search_index/mod.rs
+@@ -18,13 +18,11 @@
+ 
+ use std::{
+     collections::hash_map::HashMap,
+-    num::NonZeroUsize,
+     path::{Path, PathBuf},
+-    sync::Arc,
+-    thread::available_parallelism,
++    sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard},
+ };
+ 
+-use futures_util::{StreamExt as _, future::join_all, stream};
++use futures_util::{FutureExt as _, StreamExt as _, future::join_all, stream};
+ use matrix_sdk_base::{
+     check_validity_of_replacement_events, deserialized_responses::TimelineEvent,
+ };
+@@ -51,7 +49,7 @@
+     room_version_rules::RedactionRules,
+ };
+ use tokio::{
+-    sync::{Mutex, MutexGuard},
++    sync::{Mutex, MutexGuard, RwLock, Semaphore},
+     task::spawn_blocking,
+ };
+ use tracing::{debug, warn};
+@@ -80,19 +78,40 @@
+ #[derive(Clone, Debug)]
+ pub struct SearchIndex {
+     /// HashMap that links each joined room to its RoomIndex
+-    room_indexes: Arc<Mutex<HashMap<OwnedRoomId, RoomIndex>>>,
++    ///
++    /// Only held to look an index up or add one: writes and searches run on
++    /// the [`RoomIndex`] itself, off the async runtime, so a search never waits
++    /// for a write.
++    room_indexes: Arc<StdMutex<HashMap<OwnedRoomId, Arc<RoomIndex>>>>,
++
++    /// Held for the whole of a write; see [`SearchIndex::lock`].
++    writing: Arc<Mutex<()>>,
++
++    /// Shared while an index is opened or searched, exclusive while
++    /// [`SearchIndex::clear`] deletes them, so a search never reopens (or
++    /// creates) an index whose files are being deleted.
++    clearing: Arc<RwLock<()>>,
+ 
+     /// Base directory that stores the directories for each RoomIndex
+     search_index_store_kind: SearchIndexStoreKind,
+ }
+ 
++/// Writes to any [`SearchIndex`] at once, across clients: each runs tantivy
++/// threads, and more at once only competes for the same disk and cores.
++static CONCURRENT_WRITES: Semaphore = Semaphore::const_new(2);
++
++/// Indexes opened at once before a search.
++const CONCURRENT_OPENS: usize = 4;
++
+ impl SearchIndex {
+     /// Create a new [`SearchIndex`]
+-    pub fn new(
+-        room_indexes: Arc<Mutex<HashMap<OwnedRoomId, RoomIndex>>>,
+-        search_index_store_kind: SearchIndexStoreKind,
+-    ) -> Self {
+-        Self { room_indexes, search_index_store_kind }
++    pub fn new(search_index_store_kind: SearchIndexStoreKind) -> Self {
++        Self {
++            room_indexes: Default::default(),
++            writing: Default::default(),
++            clearing: Default::default(),
++            search_index_store_kind,
++        }
+     }
+ 
+     /// The directory the room indexes are stored in, if they are stored on
+@@ -125,11 +144,13 @@
+     /// reindex marker. Any other file in the directory is kept, so it can be
+     /// shared with other data, like the stores.
+     pub async fn clear(&self) -> std::io::Result<()> {
+-        // Hold the lock, so no index is opened or written to meanwhile.
+-        let mut room_indexes = self.room_indexes.lock().await;
++        // Hold the locks, so no index is written to, opened or searched
++        // meanwhile.
++        let _writing = self.writing.lock().await;
++        let _clearing = self.clearing.write().await;
+ 
+         // Drop the open indexes, so their files are closed before deletion.
+-        room_indexes.clear();
++        self.indexes().clear();
+ 
+         let Some(directory) = self.directory() else { return Ok(()) };
+ 
+@@ -156,54 +177,103 @@
+     }
+ 
+     /// Acquire [`SearchIndexGuard`] for this [`SearchIndex`].
++    ///
++    /// No write starts while it is held, and it is only acquired once the
++    /// write in progress, if any, has finished. Searches go on.
+     pub async fn lock(&self) -> SearchIndexGuard<'_> {
+-        SearchIndexGuard {
+-            index_map: self.room_indexes.lock().await,
+-            search_index_store_kind: &self.search_index_store_kind,
++        SearchIndexGuard { _writing: self.writing.lock().await, search_index: self }
++    }
++
++    fn indexes(&self) -> StdMutexGuard<'_, HashMap<OwnedRoomId, Arc<RoomIndex>>> {
++        self.room_indexes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++    }
++
++    /// The room's open index, opening or creating it if needed. Blocking.
++    fn open_index(&self, room_id: &RoomId) -> Result<Arc<RoomIndex>, IndexError> {
++        if let Some(index) = self.indexes().get(room_id) {
++            return Ok(index.clone());
+         }
++        let index = Arc::new(create_index(&self.search_index_store_kind, room_id)?);
++        // Keep the index opened meanwhile by someone else, if any.
++        Ok(self.indexes().entry(room_id.to_owned()).or_insert(index).clone())
++    }
++
++    /// Whether a [`RoomIndex`] exists for this room, in memory or on disk.
++    fn has_index(&self, room_id: &RoomId) -> bool {
++        self.indexes().contains_key(room_id)
++            || match &self.search_index_store_kind {
++                SearchIndexStoreKind::UnencryptedDirectory(path)
++                | SearchIndexStoreKind::EncryptedDirectory(path, _) => {
++                    path.join(room_id.as_str()).exists()
++                }
++                SearchIndexStoreKind::InMemory => false,
++            }
+     }
+ 
+     /// Open the indexes of the given rooms that exist on disk but aren't open
+-    /// yet, concurrently and without holding the lock, instead of one by one
+-    /// when they are first searched.
++    /// yet, a few at a time, instead of one by one when they are first
++    /// searched.
+     pub(crate) async fn open_indexes(&self, room_ids: impl Iterator<Item = OwnedRoomId>) {
++        let opening = self.clearing.clone().read_owned().await;
+         let to_open: Vec<_> = {
+-            let guard = self.lock().await;
+-            room_ids
+-                .filter(|room_id| {
+-                    !guard.index_map.contains_key(room_id) && guard.has_index(room_id)
+-                })
+-                .collect()
++            let indexes = self.indexes();
++            room_ids.filter(|room_id| !indexes.contains_key(room_id)).collect()
+         };
+ 
+-        let concurrency = available_parallelism().map_or(1, NonZeroUsize::get);
+-
+         let mut opened = stream::iter(to_open)
+             .map(|room_id| {
+-                let store_kind = self.search_index_store_kind.clone();
++                let this = self.clone();
+                 spawn_blocking(move || {
+-                    let index = create_index(&store_kind, &room_id)
+-                        .and_then(|index| index.warm_up().map(|()| index));
+-                    (room_id, index)
++                    if !this.has_index(&room_id) {
++                        return Ok(());
++                    }
++                    let index = this.open_index(&room_id)?;
++                    index.warm_up().inspect_err(|_| {
++                        this.indexes().remove(&room_id);
++                    })
+                 })
++                .map(|result| result.expect("Task join error"))
+             })
+-            .buffer_unordered(concurrency);
++            .buffer_unordered(CONCURRENT_OPENS);
+ 
+-        while let Some(task) = opened.next().await {
+-            match task.expect("Task join error") {
+-                // Keep the index opened meanwhile by the indexer, if any.
+-                (room_id, Ok(index)) => {
+-                    self.room_indexes.lock().await.entry(room_id).or_insert(index);
+-                }
+-                // The search will try again and report the error.
+-                (room_id, Err(err)) => warn!(%room_id, "Failed to open the search index: {err}"),
++        while let Some(result) = opened.next().await {
++            // The search will try again and report the error.
++            if let Err(err) = result {
++                warn!("Failed to open the search index: {err}");
+             }
+         }
++        drop(opening);
++    }
++
++    /// Search a room's index for the query and return at most
++    /// max_number_of_results results, off the async runtime.
++    pub(crate) async fn search(
++        &self,
++        query: &str,
++        max_number_of_results: usize,
++        pagination_offset: Option<usize>,
++        room_id: &RoomId,
++    ) -> Result<SearchResult, IndexError> {
++        let searching = self.clearing.clone().read_owned().await;
++        let this = self.clone();
++        let query = query.to_owned();
++        let room_id = room_id.to_owned();
++        spawn_blocking(move || {
++            let _searching = searching;
++            // Nothing was ever indexed for this room: don't create an index
++            // (which is costly) only to find it empty.
++            if !this.has_index(&room_id) {
++                return Ok(SearchResult { total_count: 0, events: Vec::new() });
++            }
++            this.open_index(&room_id)?.search(&query, max_number_of_results, pagination_offset)
++        })
++        .await
++        .expect("Task join error")
+     }
+ 
+     /// Same as [`SearchIndexGuard::bulk_handle_timeline_event`], but only
+-    /// locks the index once the events are parsed: parsing waits on the event
+-    /// cache, and searches need the lock meanwhile.
++    /// waits for the index once the events are parsed (parsing waits on the
++    /// event cache), and writes off the async runtime.
+     pub(crate) async fn bulk_handle_timeline_event<T>(
+         &self,
+         events: T,
+@@ -215,18 +285,31 @@
+         T: Iterator<Item = TimelineEvent>,
+     {
+         let operations = parse_timeline_events(events, room_cache, redaction_rules).await;
+-        self.lock().await.bulk_execute(operations, room_id)
++        // Don't create an index (which is costly) for nothing.
++        if operations.is_empty() {
++            return Ok(());
++        }
++
++        let writing = self.writing.clone().lock_owned().await;
++        let _permit = CONCURRENT_WRITES.acquire().await.expect("never closed");
++        let this = self.clone();
++        let room_id = room_id.to_owned();
++        spawn_blocking(move || {
++            let _writing = writing;
++            this.open_index(&room_id)?.bulk_execute(operations)
++        })
++        .await
++        .expect("Task join error")
+     }
+ }
+ 
+ /// Object that represents an acquired [`SearchIndex`].
+ #[derive(Debug)]
+ pub struct SearchIndexGuard<'a> {
+-    /// Guard around the [`RoomIndex`] map
+-    index_map: MutexGuard<'a, HashMap<OwnedRoomId, RoomIndex>>,
++    /// Keeps writes out while held.
++    _writing: MutexGuard<'a, ()>,
+ 
+-    /// Base directory that stores the directories for each RoomIndex
+-    search_index_store_kind: &'a SearchIndexStoreKind,
++    search_index: &'a SearchIndex,
+ }
+ 
+ fn create_index(
+@@ -258,33 +341,14 @@
+         operation: RoomIndexOperation,
+         room_id: &RoomId,
+     ) -> Result<(), IndexError> {
+-        if !self.index_map.contains_key(room_id) {
+-            let index = create_index(self.search_index_store_kind, room_id)?;
+-            self.index_map.insert(room_id.to_owned(), index);
+-        }
+-
+-        let index = self.index_map.get_mut(room_id).expect("index should exist");
+-
+-        index.execute(operation)
+-    }
+-
+-    /// Whether a [`RoomIndex`] exists for this room, in memory or on disk.
+-    fn has_index(&self, room_id: &RoomId) -> bool {
+-        self.index_map.contains_key(room_id)
+-            || match self.search_index_store_kind {
+-                SearchIndexStoreKind::UnencryptedDirectory(path)
+-                | SearchIndexStoreKind::EncryptedDirectory(path, _) => {
+-                    path.join(room_id.as_str()).exists()
+-                }
+-                SearchIndexStoreKind::InMemory => false,
+-            }
++        self.search_index.open_index(room_id)?.execute(operation)
+     }
+ 
+     /// Handle a [`RoomIndexOperation`] in the [`RoomIndex`] of a given
+     /// [`RoomId`]
+     ///
+-    /// This which will add/remove/edit an event in the index based on the event
+-    /// type.
++    /// This which will add/remove/edit an events in the index based on the
++    /// event type.
+     pub(crate) fn bulk_execute(
+         &mut self,
+         operations: Vec<RoomIndexOperation>,
+@@ -295,39 +359,7 @@
+             return Ok(());
+         }
+ 
+-        if !self.index_map.contains_key(room_id) {
+-            let index = create_index(self.search_index_store_kind, room_id)?;
+-            self.index_map.insert(room_id.to_owned(), index);
+-        }
+-
+-        let index = self.index_map.get_mut(room_id).expect("index should exist");
+-
+-        index.bulk_execute(operations)
+-    }
+-
+-    /// Search a [`Room`]'s index for the query and return at most
+-    /// max_number_of_results results.
+-    pub(crate) fn search(
+-        &mut self,
+-        query: &str,
+-        max_number_of_results: usize,
+-        pagination_offset: Option<usize>,
+-        room_id: &RoomId,
+-    ) -> Result<SearchResult, IndexError> {
+-        // Nothing was ever indexed for this room: don't create an index (which
+-        // is costly) only to find it empty.
+-        if !self.has_index(room_id) {
+-            return Ok(SearchResult { total_count: 0, events: Vec::new() });
+-        }
+-
+-        if !self.index_map.contains_key(room_id) {
+-            let index = create_index(self.search_index_store_kind, room_id)?;
+-            self.index_map.insert(room_id.to_owned(), index);
+-        }
+-
+-        let index = self.index_map.get_mut(room_id).expect("index should exist");
+-
+-        index.search(query, max_number_of_results, pagination_offset)
++        self.search_index.open_index(room_id)?.bulk_execute(operations)
+     }
+ 
+     /// Given a [`TimelineEvent`] this function will derive a
+@@ -718,20 +750,18 @@
+         use super::{SearchIndex, SearchIndexStoreKind};
+ 
+         let dir = tempfile::tempdir().unwrap();
+-        let search_index = SearchIndex::new(
+-            Default::default(),
+-            SearchIndexStoreKind::UnencryptedDirectory(dir.path().to_path_buf()),
+-        );
++        let search_index = SearchIndex::new(SearchIndexStoreKind::UnencryptedDirectory(
++            dir.path().to_path_buf(),
++        ));
+         let room_id = room_id!("!room_id:localhost");
+-        let mut guard = search_index.lock().await;
+ 
+         // Searching a room that was never indexed finds nothing…
+-        let result = guard.search("sentence", 10, None, room_id).unwrap();
++        let result = search_index.search("sentence", 10, None, room_id).await.unwrap();
+         assert_eq!(result.total_count, 0);
+         assert!(result.events.is_empty());
+ 
+         // … and so does an empty batch of operations: none creates an index.
+-        guard.bulk_execute(Vec::new(), room_id).unwrap();
++        search_index.lock().await.bulk_execute(Vec::new(), room_id).unwrap();
+ 
+         assert!(!dir.path().join(room_id.as_str()).exists());
+     }
+@@ -783,12 +813,44 @@
+ 
+         client.search_index().clear().await.unwrap();
+ 
+-        assert!(client.search_index().lock().await.index_map.is_empty());
++        assert!(client.search_index().indexes().is_empty());
+         assert!(!room_index.exists());
+         assert!(!dir.path().join(REINDEX_MARKER).exists());
+         assert!(other_file.exists());
+     }
+ 
++    #[cfg(feature = "experimental-search")]
++    #[async_test]
++    async fn test_clear_waits_for_a_search_in_progress() {
++        use super::{SearchIndex, SearchIndexStoreKind};
++
++        let dir = tempfile::tempdir().unwrap();
++        let search_index = SearchIndex::new(SearchIndexStoreKind::UnencryptedDirectory(
++            dir.path().to_path_buf(),
++        ));
++        let room_id = room_id!("!room_id:localhost");
++        search_index.open_index(room_id).unwrap();
++        let room_index = dir.path().join(room_id.as_str());
++        assert!(room_index.exists());
++
++        // A search holds this while it opens and reads the index.
++        let searching = search_index.clearing.clone().read_owned().await;
++        let clearing = {
++            let search_index = search_index.clone();
++            tokio::spawn(async move { search_index.clear().await })
++        };
++        for _ in 0..10 {
++            tokio::task::yield_now().await;
++        }
++        assert!(room_index.exists(), "the search's index stays until it's done");
++        assert!(!clearing.is_finished());
++
++        drop(searching);
++        clearing.await.unwrap().unwrap();
++        assert!(!room_index.exists());
++        assert!(search_index.indexes().is_empty());
++    }
++
+     #[cfg(feature = "experimental-search")]
+     #[async_test]
+     async fn test_sync_message_is_indexed() {
+diff -ruN a/matrix-sdk-search/src/index/mod.rs b/matrix-sdk-search/src/index/mod.rs
+--- a/matrix-sdk-search/src/index/mod.rs
++++ b/matrix-sdk-search/src/index/mod.rs
+@@ -18,6 +18,7 @@
+ use std::{
+     collections::{HashMap, HashSet},
+     fmt,
++    sync::Mutex,
+ };
+ 
+ use once_cell::sync::OnceCell;
+@@ -28,6 +29,7 @@
+     DateTime, Index, IndexReader, Order, ReloadPolicy, TantivyDocument,
+     collector::{Count, MultiCollector, TopDocs},
+     directory::error::OpenDirectoryError,
++    indexer::IndexWriterOptions,
+     merge_policy::LogMergePolicy,
+     query::QueryParser,
+     schema::Value,
+@@ -148,12 +150,10 @@
+     schema: RoomMessageSchema,
+     query_parser: QueryParser,
+     room_id: OwnedRoomId,
+-    /// Events added but not yet committed, mapping each document's primary key
+-    /// (event id) to its deletion key (original event id). The deletion key is
+-    /// needed so that a [`RoomIndex::remove`] in the same uncommitted batch,
+-    /// which deletes by that key, can reconcile these entries too.
+-    uncommitted_adds: HashMap<OwnedEventId, OwnedEventId>,
+-    uncommitted_removes: HashSet<OwnedEventId>,
++    /// The batch being written. Behind a lock, so writes only need a shared
++    /// reference and searches can go on meanwhile; it also keeps two writers
++    /// of the same index from racing for tantivy's writer lock.
++    uncommitted: Mutex<Uncommitted>,
+     /// Cached [`IndexReader`].
+     ///
+     /// It is costly to create one, so let's keep it in memory when needed; see
+@@ -161,6 +161,17 @@
+     reader: OnceCell<IndexReader>,
+ }
+ 
++/// Changes written to a [`RoomIndex`] but not committed yet.
++#[derive(Default)]
++struct Uncommitted {
++    /// Events added but not yet committed, mapping each document's primary key
++    /// (event id) to its deletion key (original event id). The deletion key is
++    /// needed so that a [`RoomIndex::remove`] in the same uncommitted batch,
++    /// which deletes by that key, can reconcile these entries too.
++    adds: HashMap<OwnedEventId, OwnedEventId>,
++    removes: HashSet<OwnedEventId>,
++}
++
+ impl fmt::Debug for RoomIndex {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("RoomIndex")
+@@ -178,8 +189,7 @@
+             schema,
+             query_parser,
+             room_id: room_id.to_owned(),
+-            uncommitted_adds: HashMap::new(),
+-            uncommitted_removes: HashSet::new(),
++            uncommitted: Mutex::default(),
+             reader: OnceCell::new(),
+         }
+     }
+@@ -190,8 +200,18 @@
+     /// every segment, which dominates the cost of opening many room indexes.
+     /// Merge as soon as there are two segments of the same layer, so a room
+     /// index usually stays at a single segment.
++    ///
++    /// A writer lives for one batch, so it uses one indexing thread and one
++    /// merge thread: tantivy's defaults (a thread per core, and four merge
++    /// threads) multiply by the number of accounts indexing at once, for a few
++    /// messages each.
+     fn writer(&self) -> Result<SearchIndexWriter, IndexError> {
+-        let writer = self.index.writer(TANTIVY_INDEX_MEMORY_BUDGET)?;
++        let options = IndexWriterOptions::builder()
++            .num_worker_threads(1)
++            .num_merge_threads(1)
++            .memory_budget_per_thread(TANTIVY_INDEX_MEMORY_BUDGET)
++            .build();
++        let writer = self.index.writer_with_options(options)?;
+ 
+         let mut merge_policy = LogMergePolicy::default();
+         merge_policy.set_min_num_segments(2);
+@@ -223,10 +243,14 @@
+     /// the search results until the serchers are reloaded.
+     ///
+     /// Use [`RoomIndex::commit_and_reload`] for this purpose.
+-    fn commit(&mut self, writer: &mut SearchIndexWriter) -> Result<OpStamp, IndexError> {
++    fn commit(
++        &self,
++        uncommitted: &mut Uncommitted,
++        writer: &mut SearchIndexWriter,
++    ) -> Result<OpStamp, IndexError> {
+         let last_commit_opstamp = writer.commit()?; // TODO: This is blocking. Handle it.
+-        self.uncommitted_adds.clear();
+-        self.uncommitted_removes.clear();
++        uncommitted.adds.clear();
++        uncommitted.removes.clear();
+         Ok(last_commit_opstamp)
+     }
+ 
+@@ -239,12 +263,16 @@
+     /// This automatic reload can take 10s of milliseconds to kick in however,
+     /// and in unit tests it can be nice to deterministically force the reload
+     /// of searchers.
+-    fn commit_and_reload(&mut self, writer: &mut SearchIndexWriter) -> Result<OpStamp, IndexError> {
++    fn commit_and_reload(
++        &self,
++        uncommitted: &mut Uncommitted,
++        writer: &mut SearchIndexWriter,
++    ) -> Result<OpStamp, IndexError> {
+         debug!(
+             "RoomIndex: committing and reloading: uncommitted: {:?}, {:?}",
+-            self.uncommitted_adds, self.uncommitted_removes
++            uncommitted.adds, uncommitted.removes
+         );
+-        let last_commit_opstamp = self.commit(writer)?;
++        let last_commit_opstamp = self.commit(uncommitted, writer)?;
+         self.reader()?.reload()?;
+         Ok(last_commit_opstamp)
+     }
+@@ -317,20 +345,22 @@
+     }
+ 
+     fn add(
+-        &mut self,
++        &self,
++        uncommitted: &mut Uncommitted,
+         writer: &mut SearchIndexWriter,
+         event: IndexableEvent,
+     ) -> Result<(), IndexError> {
+-        if !self.contains(&event.event_id) {
++        if !self.contains(uncommitted, &event.event_id) {
+             writer.add(self.schema.make_doc(event.clone())?)?;
+         }
+-        self.uncommitted_removes.remove(&event.event_id);
+-        self.uncommitted_adds.insert(event.event_id, event.original_event_id);
++        uncommitted.removes.remove(&event.event_id);
++        uncommitted.adds.insert(event.event_id, event.original_event_id);
+         Ok(())
+     }
+ 
+     fn remove(
+-        &mut self,
++        &self,
++        uncommitted: &mut Uncommitted,
+         writer: &mut SearchIndexWriter,
+         event_id: OwnedEventId,
+     ) -> Result<(), IndexError> {
+@@ -340,44 +370,45 @@
+ 
+         // Committed documents matching the deletion key.
+         for event in events.into_iter() {
+-            self.uncommitted_adds.remove(&event);
+-            self.uncommitted_removes.insert(event);
++            uncommitted.adds.remove(&event);
++            uncommitted.removes.insert(event);
+         }
+ 
+         // Uncommitted documents added in this same batch also get deleted by
+         // the term above, so reconcile them too. Otherwise `contains` would
+         // still report them as present and a subsequent re-add (e.g. from an
+         // edit) would be wrongly skipped, leaving the document deleted.
+-        let uncommitted: Vec<_> = self
+-            .uncommitted_adds
++        let same_batch: Vec<_> = uncommitted
++            .adds
+             .iter()
+             .filter(|(_, deletion_key)| **deletion_key == event_id)
+             .map(|(primary_key, _)| primary_key.clone())
+             .collect();
+-        for event in uncommitted {
+-            self.uncommitted_adds.remove(&event);
+-            self.uncommitted_removes.insert(event);
++        for event in same_batch {
++            uncommitted.adds.remove(&event);
++            uncommitted.removes.insert(event);
+         }
+ 
+         Ok(())
+     }
+ 
+     fn execute_impl(
+-        &mut self,
++        &self,
++        uncommitted: &mut Uncommitted,
+         writer: &mut SearchIndexWriter,
+         operation: &RoomIndexOperation,
+     ) -> Result<(), IndexError> {
+         debug!("INDEX: executing {operation:?}");
+         match operation.clone() {
+             RoomIndexOperation::Add(event) => {
+-                self.add(writer, event)?;
++                self.add(uncommitted, writer, event)?;
+             }
+             RoomIndexOperation::Remove(event_id) => {
+-                self.remove(writer, event_id)?;
++                self.remove(uncommitted, writer, event_id)?;
+             }
+             RoomIndexOperation::Edit(remove_event_id, event) => {
+-                self.remove(writer, remove_event_id)?;
+-                self.add(writer, event)?;
++                self.remove(uncommitted, writer, remove_event_id)?;
++                self.add(uncommitted, writer, event)?;
+             }
+             RoomIndexOperation::Noop => {}
+         }
+@@ -386,14 +417,15 @@
+ 
+     /// Execute [`RoomIndexOperation`] with retry
+     fn execute_with_retry(
+-        &mut self,
++        &self,
++        uncommitted: &mut Uncommitted,
+         writer: &mut SearchIndexWriter,
+         operation: &RoomIndexOperation,
+         retries: usize,
+     ) -> Result<(), IndexError> {
+         let mut num_tries = 0;
+ 
+-        while let Err(err) = self.execute_impl(writer, operation) {
++        while let Err(err) = self.execute_impl(uncommitted, writer, operation) {
+             if num_tries == retries {
+                 return Err(err);
+             }
+@@ -435,10 +467,11 @@
+     /// operation.
+     ///
+     /// Prefer [`RoomIndex::bulk_execute`] for multiple operations.
+-    pub fn execute(&mut self, operation: RoomIndexOperation) -> Result<(), IndexError> {
++    pub fn execute(&self, operation: RoomIndexOperation) -> Result<(), IndexError> {
++        let mut uncommitted = self.lock_uncommitted();
+         let mut writer = self.writer()?;
+-        self.execute_with_retry(&mut writer, &operation, 5)?;
+-        self.commit_and_reload(&mut writer)?;
++        self.execute_with_retry(&mut uncommitted, &mut writer, &operation, 5)?;
++        self.commit_and_reload(&mut uncommitted, &mut writer)?;
+         Ok(())
+     }
+ 
+@@ -451,23 +484,29 @@
+     ///
+     /// Waits for background merge threads to prevent racing with subsequent
+     /// calls.
+-    pub fn bulk_execute(&mut self, operations: Vec<RoomIndexOperation>) -> Result<(), IndexError> {
++    pub fn bulk_execute(&self, operations: Vec<RoomIndexOperation>) -> Result<(), IndexError> {
++        let mut uncommitted = self.lock_uncommitted();
+         let mut writer = self.writer()?;
+         let mut operations = operations.into_iter();
+         let mut next_operation = operations.next();
+ 
+         while let Some(ref operation) = next_operation {
+-            self.execute_with_retry(&mut writer, operation, 5)?;
++            self.execute_with_retry(&mut uncommitted, &mut writer, operation, 5)?;
+             next_operation = operations.next();
+         }
+ 
+-        self.commit_and_reload(&mut writer)?;
++        self.commit_and_reload(&mut uncommitted, &mut writer)?;
+         writer.wait_merging_threads()?;
+ 
+         Ok(())
+     }
+ 
+-    fn contains(&self, event_id: &EventId) -> bool {
++    /// The batch being written; a failed write only leaves it as it was.
++    fn lock_uncommitted(&self) -> std::sync::MutexGuard<'_, Uncommitted> {
++        self.uncommitted.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++    }
++
++    fn contains(&self, uncommitted: &Uncommitted, event_id: &EventId) -> bool {
+         let search_result = self.search(
+             format!("{}:\"{event_id}\"", self.schema.get_field_name(self.schema.primary_key()))
+                 .as_str(),
+@@ -476,8 +515,8 @@
+         );
+         match search_result {
+             Ok(results) => {
+-                !self.uncommitted_removes.contains(event_id)
+-                    && (!results.events.is_empty() || self.uncommitted_adds.contains_key(event_id))
++                !uncommitted.removes.contains(event_id)
++                    && (!results.events.is_empty() || uncommitted.adds.contains_key(event_id))
+             }
+             Err(err) => {
+                 warn!("Failed to check if event has been indexed, assuming it has: {err}");
+diff -ruN a/matrix-sdk-search/src/lib.rs b/matrix-sdk-search/src/lib.rs
+--- a/matrix-sdk-search/src/lib.rs
++++ b/matrix-sdk-search/src/lib.rs
+@@ -4,7 +4,9 @@
+ /// Monotonically increasing timestamp of operations on the index.
+ pub type OpStamp = u64;
+ 
+-pub(crate) const TANTIVY_INDEX_MEMORY_BUDGET: usize = 50_000_000;
++/// Per writer, which has one indexing thread: tantivy's minimum, as a batch is
++/// a few messages, or a room's history at most.
++pub(crate) const TANTIVY_INDEX_MEMORY_BUDGET: usize = 15_000_000;
+ 
+ mod encrypted;
+ mod schema;

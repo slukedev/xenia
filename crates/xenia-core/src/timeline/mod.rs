@@ -1,8 +1,12 @@
 //! A conversation (or one thread) as rows ready to draw, and everything you can do in it.
 
-mod layout;
+mod controller;
+pub(crate) mod layout;
 mod receipts;
-mod rows;
+pub(crate) mod rows;
+
+pub use self::controller::TimelineController;
+pub use self::receipts::{ReadReceipt, ReadReceipts};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -15,7 +19,6 @@ use std::{
 
 use futures_util::StreamExt;
 use matrix_sdk::room::edit::EditedContent;
-use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 use matrix_sdk::{
     Room,
     attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo},
@@ -51,7 +54,7 @@ use self::{
     rows::{Context, People, raw_row},
 };
 use crate::{
-    client::{Core, XeniaClient},
+    client::{Core, MatrixAccount},
     content::{Body, Note},
     error::{Result, XeniaError},
     models::SendState,
@@ -165,6 +168,8 @@ pub enum MessageContent {
     Deleted,
     /// Couldn't be decrypted (yet): the key may still arrive from backup or another device.
     Encrypted,
+    /// Can never be decrypted on this device: it wasn't encrypted for it, or its keys are gone.
+    Undecryptable,
     Unsupported,
 }
 
@@ -247,6 +252,33 @@ pub struct Seen {
     pub others: u32,
 }
 
+/// How far I trust the device a message came from, worked out in the core when the row is built.
+/// The app marks messages from `Unverified`, `Untrusted` and `Unknown` devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum SenderTrust {
+    /// Nothing to say: not end-to-end encrypted, sent from this device, still sending, or not
+    /// decrypted (the bubble already says so).
+    NotApplicable,
+    /// I verified the sending device (or, on Matrix, its owner's identity and the device is
+    /// signed by it).
+    Verified,
+    /// Trusted without verifying, which needs no warning: OMEMO's blind trust before
+    /// verification, or on Matrix a signed device of an identity I haven't verified (or keys
+    /// restored from backup, which Element doesn't warn about either).
+    Trusted,
+    /// A device nobody vouched for: an OMEMO device waiting for my decision, or a Matrix device
+    /// its owner never signed.
+    Unverified,
+    /// A device I refused, or a sender whose identity changed after I verified it (or whose
+    /// device belongs to someone else).
+    Untrusted,
+    /// Encrypted, but the sending device can't be identified (deleted, or never seen).
+    Unknown,
+    /// Someone else's message that came unencrypted into an encrypted conversation: the server,
+    /// or anyone on the way, could have written it.
+    NotEncrypted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TimelineMessage {
     /// Stable across the local echo and the server's copy: use it as the row's identity.
@@ -262,6 +294,8 @@ pub struct TimelineMessage {
     /// Mentions me (by ID, pill or @room): the bubble is highlighted.
     pub mentions_me: bool,
     pub send_state: SendState,
+    /// The sending device's trust, for a quiet mark on messages from devices that aren't trusted.
+    pub sender_trust: SenderTrust,
     pub reactions: Vec<Reaction>,
     pub reply: Option<ReplyPreview>,
     /// This message starts a thread.
@@ -350,6 +384,8 @@ pub struct TimelineUpdate {
     pub is_at_end: bool,
     /// For a jump to a message: the row to scroll to.
     pub focused_row_id: Option<String>,
+    /// Whether the conversation is end-to-end encrypted, for the header's lock.
+    pub encryption: crate::models::EncryptionState,
 }
 
 /// Something to send as a file.
@@ -370,7 +406,7 @@ pub struct Attachment {
     pub thumbnail_path: Option<String>,
 }
 
-#[uniffi::export(with_foreign)]
+#[uniffi::export(rust, foreign)]
 pub trait TimelineListener: Send + Sync {
     fn on_update(&self, update: TimelineUpdate);
     /// The people typing right now, not including me, with their names and photos.
@@ -409,7 +445,7 @@ struct State {
     /// The first page has loaded (or wasn't needed): the read marker, if any, is in place.
     settled: bool,
     /// What cached rows were built against; when it changes, they're rebuilt.
-    cache_context: (Vec<String>, String),
+    cache_context: (Vec<String>, String, bool),
     /// When loading history last failed: asking again at once would fail the same way.
     history_failed_at: Option<std::time::Instant>,
     /// Each thread's unread state, by root, with the key it was worked out for (its latest
@@ -430,17 +466,22 @@ struct Shared {
     can_redact_others: bool,
     state: Mutex<State>,
     dirty: Notify,
-    /// A request for older (or newer) messages is in flight. Separate from `is_loading_older`,
-    /// which the SDK's own status also writes, so two requests can never overlap.
-    paginating_back: AtomicBool,
+    /// Held while older messages load. Separate from `is_loading_older`, which the SDK's own
+    /// status also writes, so two requests can never overlap.
+    paginating_back: tokio::sync::Mutex<()>,
+    /// A request for newer messages is in flight.
     paginating_forward: AtomicBool,
     /// The newest event this timeline last marked read, so scrolling near the bottom again
     /// doesn't send the same receipts again.
     last_marked: Mutex<Option<OwnedEventId>>,
 }
 
-#[derive(uniffi::Object)]
-pub struct TimelineController {
+fn leads_thread(row: &TimelineRow) -> bool {
+    matches!(row, TimelineRow::Message { message } if message.thread.is_some())
+}
+
+/// The Matrix engine's open conversation, behind a `TimelineController`.
+pub(crate) struct MatrixTimeline {
     shared: Arc<Shared>,
     typing: AtomicBool,
     _tasks: Vec<TaskGuard>,
@@ -459,8 +500,10 @@ impl Shared {
             let pinned: Vec<String> =
                 self.room.pinned_event_ids().unwrap_or_default().iter().map(|e| e.to_string()).collect();
             let my_name = self.core.my_name();
-            // Pins and my name aren't part of an item, so a change to either rebuilds every row.
-            let context = (pinned.clone(), my_name.clone());
+            let room_encrypted = self.room.encryption_state().is_encrypted();
+            // Pins, my name and encryption aren't part of an item, so a change to any rebuilds
+            // every row.
+            let context = (pinned.clone(), my_name.clone(), room_encrypted);
             if state.cache_context != context {
                 state.cache.clear();
                 state.cache_context = context;
@@ -471,6 +514,7 @@ impl Shared {
                 people: &state.people,
                 pinned: &pinned,
                 can_redact_others: self.can_redact_others,
+                room_encrypted,
                 thread_unread: &state.thread_unread,
             };
             let shows_membership = self.core.shows_membership();
@@ -528,6 +572,9 @@ impl Shared {
                 let Some(event) = item.as_event() else { continue };
                 let Some(msg) = event.content().as_msglike() else { continue };
                 let (Some(summary), Some(root)) = (&msg.thread_summary, event.event_id()) else { continue };
+                if summary.num_replies == 0 {
+                    continue;
+                }
                 let key = rows::thread_key(summary);
                 let root = root.to_string();
                 let known = state.thread_unread.get(&root).is_some_and(|(k, _)| *k == key);
@@ -585,8 +632,14 @@ impl Shared {
                 history_starts_at_join: state.history_hidden && !state.is_at_start,
                 is_at_end: state.is_at_end,
                 focused_row_id,
+                encryption: crate::rooms::summary::encryption_state(self.room.encryption_state()),
             }
         };
+        let room_id = self.room.room_id().as_str();
+        if !self.core.threaded.contains(room_id) && update.rows.iter().any(leads_thread) {
+            let (hub, room_id) = (Arc::clone(&self.hub), room_id.to_owned());
+            crate::runtime::spawn(async move { hub.learn_threads(&room_id).await });
+        }
         self.listener.on_update(update);
     }
 
@@ -661,9 +714,12 @@ impl Shared {
     }
 
     async fn paginate_backwards(self: Arc<Self>, count: u16) {
-        if self.paginating_back.swap(true, Ordering::AcqRel) {
+        // The page already loading is what the caller asks for: answering at once would leave it
+        // asking again and again until the rows arrive.
+        let Ok(_paging) = self.paginating_back.try_lock() else {
+            let _ = self.paginating_back.lock().await;
             return;
-        }
+        };
         let blocked = {
             let state = self.state.locked();
             state.is_at_start
@@ -671,7 +727,6 @@ impl Shared {
                 || state.history_failed_at.is_some_and(|at| at.elapsed() < HISTORY_RETRY)
         };
         if blocked {
-            self.paginating_back.store(false, Ordering::Release);
             return;
         }
         self.state.locked().is_loading_older = true;
@@ -726,7 +781,6 @@ impl Shared {
             // again with, so it asks again itself once the wait is over.
             state.history_failed_at.is_some() && visible(&state) == 0
         };
-        self.paginating_back.store(false, Ordering::Release);
         self.dirty.notify_one();
         if retry {
             self.retry_history_later(count);
@@ -744,6 +798,13 @@ impl Shared {
             }
         });
     }
+}
+
+/// Events to ask for when scrolling up: a screenful near the bottom, where it arrives soonest,
+/// and twice that once someone is reading far back, for half the round trips and redraws. Not
+/// more: a server takes about as long per event, so a bigger page only shows its rows later.
+fn older_page_size(loaded_items: usize) -> u16 {
+    if loaded_items < 200 { 30 } else { 60 }
 }
 
 /// The oldest event loaded, to tell whether a page of history added anything.
@@ -891,16 +952,17 @@ fn uint(value: Option<u64>) -> Option<UInt> {
     value.and_then(UInt::new)
 }
 
-#[uniffi::export]
-impl TimelineController {
+#[async_trait::async_trait]
+impl crate::network::TimelineEngine for MatrixTimeline {
     /// Loads older messages.
-    pub async fn load_older(&self) {
+    async fn load_older(&self) {
         let shared = Arc::clone(&self.shared);
-        run(shared.paginate_backwards(30)).await
+        let count = older_page_size(shared.state.locked().items.len());
+        run(shared.paginate_backwards(count)).await
     }
 
     /// Loads newer messages (after jumping to a message in the past).
-    pub async fn load_newer(&self) {
+    async fn load_newer(&self) {
         let shared = Arc::clone(&self.shared);
         run(async move {
             if shared.state.locked().is_at_end || shared.paginating_forward.swap(true, Ordering::AcqRel) {
@@ -917,7 +979,7 @@ impl TimelineController {
     }
 
     /// Sends a message, as a reply when `reply_to` names a row.
-    pub async fn send(&self, message: ComposedMessage, reply_to: Option<String>) -> Result<()> {
+    async fn send(&self, message: ComposedMessage, reply_to: Option<String>) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let reply_to = reply_to.map(|row| shared.event_id(&row)).transpose()?;
         run(async move {
@@ -932,7 +994,7 @@ impl TimelineController {
     }
 
     /// Replaces the text of one of my messages.
-    pub async fn edit(&self, row_id: String, message: ComposedMessage) -> Result<()> {
+    async fn edit(&self, row_id: String, message: ComposedMessage) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let target = shared.target(&row_id)?;
         run(async move {
@@ -943,7 +1005,7 @@ impl TimelineController {
     }
 
     /// Deletes a message (or cancels one that hasn't sent).
-    pub async fn delete(&self, row_id: String) -> Result<()> {
+    async fn delete(&self, row_id: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let target = shared.target(&row_id)?;
         run(async move {
@@ -953,7 +1015,7 @@ impl TimelineController {
         .await
     }
 
-    pub async fn toggle_reaction(&self, row_id: String, key: String) -> Result<()> {
+    async fn toggle_reaction(&self, row_id: String, key: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let target = shared.target(&row_id)?;
         run(async move {
@@ -964,7 +1026,7 @@ impl TimelineController {
     }
 
     /// Tries a failed message again.
-    pub async fn retry(&self, row_id: String) -> Result<()> {
+    async fn retry(&self, row_id: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         run(async move {
             let item = {
@@ -979,7 +1041,7 @@ impl TimelineController {
         .await
     }
 
-    pub async fn set_pinned(&self, row_id: String, pinned: bool) -> Result<()> {
+    async fn set_pinned(&self, row_id: String, pinned: bool) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -995,7 +1057,7 @@ impl TimelineController {
     }
 
     /// "Typing" goes on keystrokes (the SDK throttles resends); "stopped" goes once.
-    pub async fn set_typing(&self, typing: bool) {
+    async fn set_typing(&self, typing: bool) {
         if !typing && !self.typing.load(Ordering::Relaxed) {
             return;
         }
@@ -1010,7 +1072,7 @@ impl TimelineController {
     /// Marks everything shown as read (publicly or privately, per the setting). Cheap to call
     /// often: nothing is sent unless a newer message arrived since the last call, and the SDK
     /// drops receipts the server already has.
-    pub async fn mark_read(&self) {
+    async fn mark_read(&self) {
         let shared = Arc::clone(&self.shared);
         run(async move {
             let Some(latest) = shared.timeline.latest_event_id().await else { return };
@@ -1023,14 +1085,7 @@ impl TimelineController {
             }
             let receipt = shared.core.read_receipt();
             let result = if shared.focus == TimelineFocus::Live {
-                // The receipt and the fully-read marker (so other devices and the next visit
-                // agree) go in one request.
-                let receipts = matrix_sdk::room::Receipts::new().fully_read_marker(latest.clone());
-                let receipts = match receipt {
-                    ReceiptType::Read => receipts.public_read_receipt(latest),
-                    _ => receipts.private_read_receipt(latest),
-                };
-                shared.timeline.send_multiple_receipts(receipts).await
+                shared.timeline.send_multiple_receipts(crate::client::read_up_to(receipt, latest)).await
             } else {
                 // A thread's newest reply says nothing about the rest of the conversation.
                 shared.timeline.send_single_receipt(receipt, latest).await.map(|_| ())
@@ -1046,7 +1101,7 @@ impl TimelineController {
     }
 
     /// Sends a photo, video, audio clip or file.
-    pub async fn send_attachment(&self, attachment: Attachment, reply_to: Option<String>) -> Result<()> {
+    async fn send_attachment(&self, attachment: Attachment, reply_to: Option<String>) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let reply_to = reply_to.map(|row| shared.event_id(&row)).transpose()?;
         run(async move {
@@ -1063,7 +1118,7 @@ impl TimelineController {
     }
 
     /// Votes in a poll: the whole selection, replacing any earlier vote (empty withdraws it).
-    pub async fn vote(&self, row_id: String, answer_ids: Vec<String>) -> Result<()> {
+    async fn vote(&self, row_id: String, answer_ids: Vec<String>) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -1075,7 +1130,7 @@ impl TimelineController {
     }
 
     /// Ends one of my polls, showing everyone the results.
-    pub async fn end_poll(&self, row_id: String) -> Result<()> {
+    async fn end_poll(&self, row_id: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -1087,7 +1142,7 @@ impl TimelineController {
     }
 
     /// Starts a poll. `max_selections` above one lets people choose several answers.
-    pub async fn create_poll(
+    async fn create_poll(
         &self,
         question: String,
         answers: Vec<String>,
@@ -1105,7 +1160,7 @@ impl TimelineController {
 
     /// Sends a copy of a message to another conversation: its text or file as it is, without
     /// its reply, thread or mentions, so nobody is notified twice.
-    pub async fn forward(&self, row_id: String, to_room_id: String) -> Result<()> {
+    async fn forward(&self, row_id: String, to_room_id: String) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let msgtype = {
             let state = shared.state.locked();
@@ -1124,7 +1179,7 @@ impl TimelineController {
     }
 
     /// Reports a message to the server's administrators.
-    pub async fn report(&self, row_id: String, reason: Option<String>) -> Result<()> {
+    async fn report(&self, row_id: String, reason: Option<String>) -> Result<()> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -1136,7 +1191,7 @@ impl TimelineController {
     }
 
     /// Who has read a message, with when, and who in the room hasn't yet.
-    pub async fn read_receipts(&self, row_id: String) -> Result<receipts::ReadReceipts> {
+    async fn read_receipts(&self, row_id: String) -> Result<ReadReceipts> {
         let shared = Arc::clone(&self.shared);
         let (target, marks, sender) = {
             let state = shared.state.locked();
@@ -1172,7 +1227,7 @@ impl TimelineController {
     }
 
     /// A matrix.to link to a message, for sharing it with people in the conversation.
-    pub async fn permalink(&self, row_id: String) -> Result<String> {
+    async fn permalink(&self, row_id: String) -> Result<String> {
         let shared = Arc::clone(&self.shared);
         let event_id = shared.event_id(&row_id)?;
         run(async move {
@@ -1184,7 +1239,7 @@ impl TimelineController {
 
     /// One of my text messages as the composer should show it for editing, with its formatting
     /// and mentions; `None` for anything that isn't a text message.
-    pub fn editable_text(&self, row_id: String) -> Option<crate::text::EditableText> {
+    fn editable_text(&self, row_id: String) -> Option<crate::text::EditableText> {
         let state = self.shared.state.locked();
         let item = state.items.iter().find(|i| i.unique_id().0 == row_id)?;
         let message = item.as_event()?.content().as_message()?;
@@ -1197,13 +1252,13 @@ impl TimelineController {
     }
 
     /// Unfolds a group of notes.
-    pub fn expand_notes(&self, group_id: String) {
+    fn expand_notes(&self, group_id: String) {
         self.shared.state.locked().expanded.insert(group_id);
         self.shared.dirty.notify_one();
     }
 }
 
-impl Drop for TimelineController {
+impl Drop for MatrixTimeline {
     fn drop(&mut self) {
         if self.typing.load(Ordering::Relaxed) {
             let room = self.shared.room.clone();
@@ -1214,16 +1269,15 @@ impl Drop for TimelineController {
     }
 }
 
-#[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Opens a conversation, a thread or a moment in the past. The first screenful loads right
     /// away; updates arrive on `listener` until the controller is dropped.
-    pub async fn timeline(
+    pub(crate) async fn timeline(
         &self,
         room_id: String,
         focus: TimelineFocus,
         listener: Arc<dyn TimelineListener>,
-    ) -> Result<Arc<TimelineController>> {
+    ) -> Result<Arc<MatrixTimeline>> {
         let room = self.sdk_room(&room_id).await?;
         let core = self.core().await?;
         let hub = self.hub().await?;
@@ -1239,7 +1293,7 @@ impl XeniaClient {
                     TimelineReadReceiptTracking::MessageLikeEvents,
                 ),
                 TimelineFocus::Thread { root_event_id } => (
-                    SdkFocus::Thread { root_event_id: EventId::parse(root_event_id)? },
+                    SdkFocus::Thread { thread_id: EventId::parse(root_event_id)? },
                     Some(format!("thread:{root_event_id}:")),
                     TimelineReadReceiptTracking::MessageLikeEvents,
                 ),
@@ -1281,7 +1335,7 @@ impl XeniaClient {
                 }),
                 focus,
                 dirty: Notify::new(),
-                paginating_back: AtomicBool::new(false),
+                paginating_back: tokio::sync::Mutex::new(()),
                 paginating_forward: AtomicBool::new(false),
                 last_marked: Mutex::new(None),
             });
@@ -1440,16 +1494,15 @@ impl XeniaClient {
                 }
             });
 
-            Ok(Arc::new(TimelineController { shared, typing: AtomicBool::new(false), _tasks: tasks }))
+            Ok(Arc::new(MatrixTimeline { shared, typing: AtomicBool::new(false), _tasks: tasks }))
         })
         .await
     }
 }
 
-#[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Sends a message without opening the conversation (a reply from a notification).
-    pub async fn send_message(&self, room_id: String, message: ComposedMessage) -> Result<()> {
+    pub(crate) async fn send_message(&self, room_id: String, message: ComposedMessage) -> Result<()> {
         let room = self.sdk_room(&room_id).await?;
         run(async move {
             room.send(RoomMessageEventContent::from(message_content(&message))).await?;

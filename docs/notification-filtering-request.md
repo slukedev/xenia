@@ -15,10 +15,11 @@ request says, so a fork shipping under its own bundle ID can file the same one.
 - **Bundle ID of the extension:** dev.xenia.matrix.notifications (or your fork's)
 - **Explanation** (paste):
 
-> Xenia is an end-to-end encrypted Matrix chat client. To keep message content private, the push
-> payload sent through Apple Push Notification service contains only a room ID and an event ID.
-> Our Notification Service Extension fetches the event from the user's Matrix server and decrypts
-> it on the device with the user's keys.
+> Xenia is an end-to-end encrypted messaging app for the Matrix and XMPP networks. To keep
+> messages private, the push payload sent through Apple Push Notification service carries no
+> content: for Matrix only a room ID and an event ID, and for XMPP only which of the user's
+> accounts has something new. Our Notification Service Extension fetches the message from
+> the user's server and decrypts it on the device with the user's keys.
 >
 > Only after decryption can the extension apply the user's notification settings: for example,
 > a large public room the user follows only for mentions, a message that was deleted before it

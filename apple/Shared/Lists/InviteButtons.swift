@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Accept and Decline, right in the invitation's row.
 struct InviteButtons: View {
-    let roomID: String
+    let ref: ConversationRef
     /// In a list row rather than the bar under an invitation.
     var inRow = true
 
@@ -48,8 +48,8 @@ struct InviteButtons: View {
     }
 
     /// Tapped on last launch's list, it's answered once the session is back.
-    private func answer(_ work: @escaping (RoomActions, RoomSummary) async throws -> Void) {
-        guard let room = model.room(roomID) else { return }
+    private func answer(_ work: @escaping (RoomActions, ConversationSummary) async throws -> Void) {
+        guard let room = model.conversation(ref) else { return }
         let actions = RoomActions(model: model)
         Task {
             working = true
@@ -65,7 +65,7 @@ struct InviteButtons: View {
 
 /// Accept and Decline for VoiceOver, on a row that reads as one element and so hides its buttons.
 struct InviteAccessibilityActions: View {
-    let room: RoomSummary
+    let room: ConversationSummary
 
     @Environment(AppModel.self) private var model
 

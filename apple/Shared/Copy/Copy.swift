@@ -51,7 +51,7 @@ enum Copy {
         case .voice: "mic"
         case .file: "doc"
         case .location: "location"
-        case .poll: "chart.bar"
+        case .poll: "chart.bar.xaxis"
         case .encrypted: "lock"
         default: nil
         }
@@ -128,10 +128,10 @@ enum Copy {
     // MARK: Conversation rows
 
     /// The second line of a conversation row.
-    static func preview(_ room: RoomSummary) -> String {
+    static func preview(_ room: ConversationSummary) -> String {
         switch room.preview {
         case .invite(let inviter):
-            return inviter.map { String(localized: "\($0) invited you") } ?? String(localized: "You were invited")
+            return inviterLabel(name: inviter, id: room.inviterId).map { String(localized: "\($0) invited you") } ?? String(localized: "You were invited")
         case .empty(let isEncrypted):
             return isEncrypted ? String(localized: "Encrypted conversation") : String(localized: "No messages yet")
         case .note(let note):
@@ -164,6 +164,12 @@ enum Copy {
 
     // MARK: Errors
 
+    /// Attaching on a server with nowhere to put files.
+    static let filesUnavailable = String(localized: "This account’s server doesn’t accept photos or files.")
+
+    /// Creating a group on a server with nowhere to hold groups.
+    static let noGroupService = String(localized: "Your server doesn’t host groups. Ask its administrator to turn them on.")
+
     static func error(_ error: Error) -> String {
         guard let xenia = error as? XeniaError else {
             return String(localized: "Something went wrong. Try again in a moment.")
@@ -177,8 +183,28 @@ enum Copy {
             return String(localized: "Too many attempts. Wait a moment and try again.")
         case .ServerUnreachable:
             return String(localized: "Xenia can’t reach the server. Check the address and your internet connection, then try again.")
-        case .NotAMatrixServer:
-            return String(localized: "That address doesn’t lead to a Matrix server. Check it and try again.")
+        case .NotAServer:
+            return String(localized: "That address doesn’t lead to a server Xenia can use. Check it and try again.")
+        case .CertificateInvalid:
+            return String(localized: "The server’s certificate isn’t valid, so Xenia won’t connect to it. Contact its administrator.")
+        case .UnknownAccount:
+            return String(localized: "That account isn’t on this device any more.")
+        case .Unsupported:
+            return String(localized: "This account can’t do that.")
+        case .RegistrationClosed:
+            return String(localized: "This server isn’t taking new accounts. Try another server or ask for an invitation.")
+        case .UsernameTaken:
+            return String(localized: "That name is taken. Try another one.")
+        case .InvalidUsername:
+            return String(localized: "This server doesn’t allow that username. Try one with only letters and numbers.")
+        case .UndecidedDevices:
+            return String(localized: "New devices joined this conversation. Accept or verify them, then send again.")
+        case .EncryptionFailed:
+            return String(localized: "Xenia couldn’t encrypt this message, so it wasn’t sent. Try again once they’ve opened their app.")
+        case .WeakPassword:
+            return String(localized: "Choose a longer password with a mix of letters, numbers and symbols.")
+        case .InviteInvalid:
+            return String(localized: "That invitation has expired or was already used. Ask for a new one.")
         case .InsecureServer:
             return String(localized: "This server doesn’t use a secure connection, so Xenia won’t send your password to it. Use its https address.")
         case .SlidingSyncUnsupported:
@@ -197,6 +223,13 @@ enum Copy {
             return String(localized: "That recovery key didn’t work. Check each character and try again.")
         case .TooLarge:
             return String(localized: "That’s too large for your server. Try a smaller file.")
+        case .FileTooLarge(let maxBytes):
+            let limit = Int64(clamping: maxBytes).formatted(.byteCount(style: .file))
+            return String(localized: "Your server takes files up to \(limit). Try a smaller one.")
+        case .FilesUnavailable:
+            return filesUnavailable
+        case .FromStranger:
+            return String(localized: "Tap to load this photo.")
         case .ProfileChangeDisabled:
             return String(localized: "Your server doesn’t allow changing your profile. Contact its administrator for help.")
         case .PhotoNotAccepted:
@@ -235,6 +268,14 @@ extension Copy {
 extension Copy {
     // MARK: Invitations
 
+    /// Who invited you, with their address beside the name, so a borrowed name can't pass for
+    /// someone you know: "Maya (@maya:example.org)".
+    static func inviterLabel(name: String?, id: String?) -> String? {
+        guard let id, !id.isEmpty else { return name }
+        guard let name, !name.isEmpty, name != id else { return id }
+        return String(localized: "inviter.withID", defaultValue: "\(name) (\(id))", comment: "Who sent an invitation: their name, then their address")
+    }
+
     /// Where the composer would be: "Maya invited you to chat." or "Maya invited you to join."
     static func invitation(from inviter: String?, isDirect: Bool) -> String {
         guard let inviter else { return String(localized: "You’re invited.") }
@@ -242,4 +283,15 @@ extension Copy {
             ? String(localized: "\(inviter) invited you to chat.")
             : String(localized: "\(inviter) invited you to join.")
     }
+}
+
+extension Copy {
+    // MARK: Renaming
+
+    static let renameEllipsis = String(localized: "Rename…")
+    static let rename = String(localized: "Rename")
+    static let renameTitle = String(localized: "Rename Conversation")
+    static let renamePlaceholder = String(localized: "Name")
+    /// Renaming an XMPP contact, or a group someone else owns, changes only what I call it.
+    static let renamesOnlyForYou = String(localized: "Only you see this name.")
 }

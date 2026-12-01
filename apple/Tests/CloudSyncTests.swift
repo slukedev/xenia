@@ -48,8 +48,8 @@ struct CloudSyncTests {
         let center = NotificationCenter()
         cloud.start(center: center)
 
-        preferences.unifiedList = true
-        #expect(store.values[CloudPreferences.cloudKey("unifiedList")] as? Bool == true)
+        preferences.colorCodePeople = true
+        #expect(store.values[CloudPreferences.cloudKey("colorCodePeople")] as? Bool == true)
 
         // Another device turns read receipts off.
         store.values[CloudPreferences.cloudKey("sendReadReceipts")] = false
@@ -79,6 +79,29 @@ struct CloudSyncTests {
         preferences.apply(remote: !current, forKey: key)
         #expect(preferences.value(forKey: key) == !current, "\(key) has no apply(remote:) case")
         #expect(defaults.object(forKey: "xenia.pref.\(key)") as? Bool == !current)
+    }
+
+    @Test("The bubble color goes up as a number, and only a palette color from elsewhere applies")
+    func bubbleColorSyncs() {
+        defer { cleanUp() }
+        let preferences = Preferences(defaults: defaults, legacy: nil)
+        let cloud = CloudPreferences(preferences: preferences, store: store)
+        let center = NotificationCenter()
+        cloud.start(center: center)
+        #expect(store.values[CloudPreferences.cloudKey("bubbleColor")] as? Int == Preferences.defaultBubbleColor)
+
+        preferences.bubbleColor = 1
+        #expect(store.values[CloudPreferences.cloudKey("bubbleColor")] as? Int == 1)
+
+        for remote in [3, 99, -1] {
+            store.values[CloudPreferences.cloudKey("bubbleColor")] = remote
+            center.post(
+                name: NSUbiquitousKeyValueStore.didChangeExternallyNotification, object: nil,
+                userInfo: [NSUbiquitousKeyValueStoreChangedKeysKey: [CloudPreferences.cloudKey("bubbleColor")]]
+            )
+        }
+        #expect(preferences.bubbleColor == 3)
+        #expect(defaults.object(forKey: "xenia.pref.bubbleColor") as? Int == 3)
     }
 
     @Test("Keys that aren't settings are ignored")

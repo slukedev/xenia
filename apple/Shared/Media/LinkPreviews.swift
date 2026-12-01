@@ -25,7 +25,7 @@ final class LinkPreviews {
     /// Previews and their images stay until they take this much space.
     nonisolated static let limit = 100 * 1024 * 1024
 
-    private let client: XeniaClient
+    private let messenger: Messenger
     private let media: MediaLoader
     private let folder: URL
     @ObservationIgnored private var memory: [String: Preview] = [:]
@@ -41,8 +41,8 @@ final class LinkPreviews {
     /// Links whose card arrived while Xenia was open: cards drawn before it draw again.
     private var arrived: Set<String> = []
 
-    init(client: XeniaClient, media: MediaLoader) {
-        self.client = client
+    init(messenger: Messenger, media: MediaLoader) {
+        self.messenger = messenger
         self.media = media
         folder = URL.cachesDirectory.appending(path: "LinkPreviews", directoryHint: .isDirectory)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -66,12 +66,33 @@ final class LinkPreviews {
     /// The first web link in a text message, if it should have a card: not a matrix.to link,
     /// which already opens in Xenia.
     func link(in message: TimelineMessage) -> String? {
-        guard case .text = message.content, let text = message.plainText else { return nil }
-        let key = "\(message.id)|\(text.hashValue)"
+        guard let key = Self.linkKey(message) else { return nil }
         if let found = links[key] { return found }
+        guard case .text(_, let text, _, _) = message.content else { return nil }
         let found = Self.firstLink(in: text)
         links[key] = found
         return found
+    }
+
+    /// A text message's link, found where its update arrived, off the main thread.
+    nonisolated struct FoundLink: Sendable {
+        let key: String
+        let messageID: String
+        let url: String?
+    }
+
+    nonisolated private static func linkKey(_ message: TimelineMessage) -> String? {
+        guard case .text(_, let text, _, _) = message.content else { return nil }
+        return "\(message.id)|\(text.hashValue)"
+    }
+
+    /// The links in rows new or changed since the last update, so drawing never scans text.
+    nonisolated static func findLinks(in rows: [TimelineRow]) -> [FoundLink] {
+        rows.compactMap { row in
+            guard case .message(let message) = row, let key = linkKey(message),
+                  case .text(_, let text, _, _) = message.content else { return nil }
+            return FoundLink(key: key, messageID: message.id, url: firstLink(in: text))
+        }
     }
 
     /// Making a detector costs far more than running one, and every new message is checked.
@@ -91,30 +112,31 @@ final class LinkPreviews {
 
     // MARK: Loading
 
-    /// Loads previews for the links in these rows that don't have one yet, and calls `ready`
-    /// with the rows whose card arrived, so the timeline draws them again.
-    func prefetch(_ rows: [TimelineRow], ready: @escaping ([String]) -> Void) {
+    /// Loads previews for these links that don't have one yet, and calls `ready` with the rows
+    /// whose card arrived, so the timeline draws them again.
+    func prefetch(_ found: [FoundLink], account: AccountId, ready: @escaping ([String]) -> Void) {
         var wanted: [String: [String]] = [:]
-        for row in rows {
-            guard let message = row.message, let url = link(in: message) else { continue }
+        for link in found {
+            links[link.key] = link.url
+            guard let url = link.url else { continue }
             guard memory[url] == nil, preview(for: url) == nil, memory[url] == nil, !loading.contains(url) else { continue }
             if let at = failed[url], Date.now.timeIntervalSince(at) < 600 { continue }
-            wanted[url, default: []].append(message.id)
+            wanted[url, default: []].append(link.messageID)
         }
         for (url, ids) in wanted {
             loading.insert(url)
             Task {
-                let found = await fetch(url)
+                let found = await fetch(url, account: account)
                 loading.remove(url)
                 if found { ready(ids) }
             }
         }
     }
 
-    private func fetch(_ url: String) async -> Bool {
+    private func fetch(_ url: String, account: AccountId) async -> Bool {
         let preview: Preview
         do {
-            if let found = try await client.linkPreview(url: url) {
+            if let found = try await messenger.linkPreview(accountId: account, url: url) {
                 preview = Preview(
                     url: url, title: found.title, siteName: found.siteName, image: found.image,
                     imageWidth: Int(found.imageWidth), imageHeight: Int(found.imageHeight)
@@ -127,7 +149,7 @@ final class LinkPreviews {
             return false
         }
         // The image comes first, so the card shows whole when it appears.
-        if let source = preview.image { _ = await image(for: source) }
+        if let source = preview.image { _ = await image(for: source, account: account) }
         memory[url] = preview
         notOnDisk.remove(url)
         arrived.insert(url)
@@ -140,7 +162,7 @@ final class LinkPreviews {
         images[source]
     }
 
-    func image(for source: String) async -> PlatformImage? {
+    func image(for source: String, account: AccountId?) async -> PlatformImage? {
         if let image = images[source] { return image }
         let path = file(source, "jpg")
         // Decoded here, off the main thread, rather than when the card first draws.
@@ -149,9 +171,14 @@ final class LinkPreviews {
             touch(path)
             return image
         }
-        guard let image = await media.thumbnail(source, width: 400, height: 400, scale: 2) else { return nil }
+        guard let image = await media.thumbnail(source, width: 400, height: 400, scale: 2, account: account) else { return nil }
         images[source] = image
-        if let data = Self.jpeg(image) { write(data, to: path) }
+        #if os(macOS)
+        let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        #else
+        let cg = image.cgImage
+        #endif
+        if let cg, let data = await Self.jpeg(cg) { write(data, to: path) }
         return image
     }
 
@@ -163,19 +190,22 @@ final class LinkPreviews {
     }
 
     private func write(_ data: Data, to url: URL) {
-        try? data.write(to: url, options: .atomic)
         bytesWritten += data.count
         // Checked now and then, not on every write.
-        if bytesWritten > 2 * 1024 * 1024 {
-            bytesWritten = 0
-            let folder = folder
-            Task.detached(priority: .utility) { Self.trim(folder) }
+        let trims = bytesWritten > 2 * 1024 * 1024
+        if trims { bytesWritten = 0 }
+        let folder = folder
+        Task.detached(priority: .utility) {
+            try? data.write(to: url, options: .atomic)
+            if trims { Self.trim(folder) }
         }
     }
 
     /// Reading a preview counts as using it, so the ones still seen stay longest.
     private func touch(_ url: URL) {
-        try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: url.path(percentEncoded: false))
+        Task.detached(priority: .utility) {
+            try? FileManager.default.setAttributes([.modificationDate: Date.now], ofItemAtPath: url.path(percentEncoded: false))
+        }
     }
 
     /// Removes the least recently used files until the folder is under the limit.
@@ -218,15 +248,11 @@ final class LinkPreviews {
         try? Data(contentsOf: url)
     }
 
-    private static func jpeg(_ image: PlatformImage) -> Data? {
-        #if os(macOS)
-        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+    @concurrent
+    private static func jpeg(_ cg: CGImage) async -> Data? {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(destination, cg, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
         return CGImageDestinationFinalize(destination) ? data as Data : nil
-        #else
-        return image.jpegData(compressionQuality: 0.8)
-        #endif
     }
 }

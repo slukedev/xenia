@@ -39,6 +39,31 @@ struct CopyTests {
         #expect(Copy.error(CancellationError()) == "Something went wrong. Try again in a moment.")
     }
 
+    @Test("Every error the core can give has its own sentence, saying what to do")
+    func everyError() {
+        let named: [XeniaError] = [
+            .InvalidCredentials, .UserDeactivated, .RateLimited, .ServerUnreachable, .NotAServer, .CertificateInvalid,
+            .InsecureServer, .PasswordLoginUnsupported, .NotSignedIn, .UnknownAccount, .Unsupported, .NotFound,
+            .Forbidden(message: "M_FORBIDDEN"), .PasswordRequired, .TooLarge, .ProfileChangeDisabled(message: "x"),
+            .PhotoNotAccepted(message: "x"), .RegistrationClosed, .UsernameTaken, .InvalidUsername, .WeakPassword,
+            .InviteInvalid, .UndecidedDevices(identities: []), .EncryptionFailed, .SlidingSyncUnsupported,
+            .InvalidRecoveryKey, .FileTooLarge(maxBytes: 100_000_000), .FilesUnavailable,
+        ]
+        let fallback = Copy.error(XeniaError.Generic(message: "x"))
+        var seen: Set<String> = []
+        for error in named {
+            let words = Copy.error(error)
+            #expect(words != fallback, "\(error) reads as the catch-all")
+            #expect(words.hasSuffix("."), "\(error) isn't a sentence")
+            #expect(!words.contains("—"), "\(error) has an em dash")
+            #expect(seen.insert(words).inserted, "\(error) reads like another error")
+        }
+        // Nothing is sent in the clear when encryption fails, and the words don't suggest it was.
+        #expect(Copy.error(XeniaError.EncryptionFailed).contains("wasn’t sent"))
+        // The server's own limit, in the units people read.
+        #expect(Copy.error(XeniaError.FileTooLarge(maxBytes: 100_000_000)).contains("100 MB"))
+    }
+
     @Test("A refused profile photo says it was the server")
     func profilePhotoErrors() {
         let disabled = XeniaError.ProfileChangeDisabled(message: "M_FORBIDDEN: Changing avatar is disabled on this server")
@@ -63,13 +88,49 @@ struct ShareCopyTests {
     }
 }
 
+@Suite("Accounts copy")
+struct AccountsCopyTests {
+    @Test("The composer names the sending account only when there's one to name")
+    func composer() {
+        #expect(AccountsCopy.composerPlaceholder(account: nil) == "Message")
+        #expect(AccountsCopy.composerPlaceholder(account: "Work") == "Message · Work")
+    }
+
+    @Test("A network this version can't sign in to says so; other failures read as usual")
+    func addErrors() {
+        #expect(AccountsCopy.addError(XeniaError.Unsupported, network: .xmpp) == "Xenia can’t sign in to XMPP accounts in this version.")
+        #expect(AccountsCopy.addError(XeniaError.InvalidCredentials, network: .xmpp) == Copy.error(XeniaError.InvalidCredentials))
+    }
+
+    @Test("An empty filtered list says what it's filtered to", arguments: [
+        (ListFilter.unread, Scope?.none, "No Unread Conversations"),
+        (.unread, .chats, "No Unread Chats"),
+        (.pinned, .rooms, "No Pinned Rooms"),
+        (.all, .chats, "No Chats"),
+        (.all, nil, "No Conversations"),
+    ])
+    func emptyFilters(filter: ListFilter, kind: Scope?, title: String) {
+        #expect(OrganizeCopy.emptyFilterTitle(ListQuery(filter: filter, kind: kind, text: "")) == title)
+    }
+
+    @Test("Copy has no em dashes")
+    func noDashes() {
+        let samples = [
+            OrganizeCopy.modeFooter(.byAccount, accounts: 1), OrganizeCopy.modeFooter(.byAccount, accounts: 3),
+            OrganizeCopy.modeFooter(.together, accounts: 3), OrganizeCopy.deleteMessage, AccountsCopy.removeMessage(isOnly: true), AccountsCopy.removeMessage(isOnly: false),
+            AccountsCopy.signedOutMessage(nil), AccountsCopy.signedOutMessage(.sessionRevoked),
+        ]
+        #expect(samples.allSatisfy { !$0.contains("—") })
+    }
+}
+
 @Suite("Settings copy")
 struct SettingsCopyTests {
     @Test("The hero reports the connection before the backup")
     func heroOrder() {
         #expect(SettingsCopy.hero(connection: .offline, backup: .off).tone == .warning)
         #expect(SettingsCopy.hero(connection: .offline, backup: .off).text.hasPrefix("Offline"))
-        #expect(SettingsCopy.hero(connection: .connected, backup: .off).text == "Chat backup is off")
+        #expect(SettingsCopy.hero(connection: .connected, backup: .off).text == "Turn on chat backup to keep older messages")
         #expect(SettingsCopy.hero(connection: .connected, backup: .on).tone == .secondary)
     }
 
@@ -85,7 +146,7 @@ struct SettingsCopyTests {
         #expect(needsVerifying.tone == .warning)
         #expect(needsVerifying.text.contains("Verify this"))
         // With backup off there's nothing older to unlock: the backup is what needs you.
-        #expect(SettingsCopy.hero(connection: .connected, backup: .off, deviceVerified: false).text == "Chat backup is off")
+        #expect(SettingsCopy.hero(connection: .connected, backup: .off, deviceVerified: false).text == "Turn on chat backup to keep older messages")
         // Offline outranks everything.
         #expect(SettingsCopy.hero(connection: .offline, backup: .on, deviceVerified: false).text.hasPrefix("Offline"))
     }
@@ -317,5 +378,46 @@ struct SignInTests {
         #expect(form.canSubmit)
         form.server = "  "
         #expect(!form.canSubmit)
+    }
+}
+
+@Suite("Who's who")
+struct IdentityCopyTests {
+    private static func account(_ id: String, title: String = "", displayName: String?, address: String?) -> AccountInfo {
+        AccountInfo(
+            id: id, network: .matrix, name: title, title: title, color: 0, symbol: "", categoryId: nil, address: address,
+            server: nil, displayName: displayName, avatarUrl: nil, deviceId: nil, state: .signedIn, connection: .connected,
+            capabilities: networkCapabilities(network: .matrix)
+        )
+    }
+
+    @Test("An inviter's address rides beside a name that could be borrowed")
+    func inviter() {
+        #expect(Copy.inviterLabel(name: "Maya", id: "@maya:x.org") == "Maya (@maya:x.org)")
+        #expect(Copy.inviterLabel(name: "@maya:x.org", id: "@maya:x.org") == "@maya:x.org")
+        #expect(Copy.inviterLabel(name: nil, id: "@maya:x.org") == "@maya:x.org")
+        #expect(Copy.inviterLabel(name: "Maya", id: nil) == "Maya")
+        #expect(Copy.inviterLabel(name: nil, id: nil) == nil)
+    }
+
+    @Test("An account's list name: its title, else a name no other account shares, else its address")
+    func listNames() {
+        let work = Self.account("a", title: "Work", displayName: "Luke", address: "@luke:work.org")
+        let home = Self.account("b", displayName: "Luke", address: "luke@home.org")
+        let club = Self.account("c", displayName: "Luke S", address: "@ls:club.org")
+        let bare = Self.account("d", displayName: nil, address: "@d:x.org")
+        let all = [work, home, club, bare]
+        #expect(work.listName(among: all) == "Work")
+        #expect(club.listName(among: all) == "Luke S")
+        #expect(bare.listName(among: all) == "@d:x.org")
+        let twin = Self.account("e", displayName: "Luke S", address: "@ls:other.org")
+        #expect(club.listName(among: all + [twin]) == "@ls:club.org")
+        #expect(home.listName(among: [home]) == "Luke")
+    }
+
+    @Test("Removing the only account doesn't talk about other accounts")
+    func removeOnly() {
+        #expect(!AccountsCopy.removeMessage(isOnly: true).contains("Other accounts"))
+        #expect(AccountsCopy.removeMessage(isOnly: false).contains("Other accounts"))
     }
 }

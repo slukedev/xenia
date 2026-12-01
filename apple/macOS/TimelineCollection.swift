@@ -34,7 +34,7 @@ struct TimelineCollection: NSViewRepresentable {
     let conversation: ConversationModel
     let context: ConversationContext
     let insets: EdgeInsets
-    /// iPhone only: the Mac's Messages keeps bubbles still.
+    /// Rows trail a trackpad's scroll by their distance from the pointer and spring back.
     var springs = false
     let scroller: TimelineScroller
     let onEdges: (Edges) -> Void
@@ -66,6 +66,7 @@ struct TimelineCollection: NSViewRepresentable {
         coordinator.model = model
         scroller.coordinator = coordinator
         coordinator.setInsets(NSEdgeInsets(top: insets.top, left: 0, bottom: insets.bottom, right: 0))
+        if !springs { coordinator.springs.reset() }
         coordinator.update()
     }
 
@@ -117,6 +118,9 @@ struct TimelineCollection: NSViewRepresentable {
         private var arriving: Set<String> = []
         private var isTiling = false
         private var lastClipSize = CGSize.zero
+        fileprivate let springs = TimelineSprings()
+        /// Where the conversation was at the last bounds change.
+        private var lastOffset: CGFloat = 0
 
         private static let estimatedHeight: CGFloat = 52
         /// Rows drawn beyond each edge of the screen, so they're ready before they show.
@@ -145,6 +149,8 @@ struct TimelineCollection: NSViewRepresentable {
             scrollView.onReveal = { [weak self] offset, ended in self?.reveal(offset, ended: ended) }
             scrollView.onReplyBegin = { [weak self] point in self?.beginReply(at: point) ?? false }
             scrollView.onReply = { [weak self] offset, ended in self?.pullReply(offset, ended: ended) }
+            springs.host = self
+            springs.view = scrollView
             scrollView.contentView.postsBoundsChangedNotifications = true
             NotificationCenter.default.addObserver(
                 self, selector: #selector(boundsChanged), name: NSView.boundsDidChangeNotification, object: scrollView.contentView
@@ -152,6 +158,7 @@ struct TimelineCollection: NSViewRepresentable {
         }
 
         func detach() {
+            springs.reset()
             NotificationCenter.default.removeObserver(self)
         }
 
@@ -191,6 +198,7 @@ struct TimelineCollection: NSViewRepresentable {
             .frame(maxWidth: .infinity, alignment: .top)
             .environment(model)
             .environment(parent.conversation)
+            .environment(\.accountID, parent.conversation.ref.accountId)
             .environment(\.conversationContext, rowContext)
             // Hosted rows don't inherit the window's environment: links in bubbles open in Xenia.
             .environment(\.openURL, OpenURLAction { [links = model.links] in links.handle($0) })
@@ -240,10 +248,12 @@ struct TimelineCollection: NSViewRepresentable {
             var changed: Set<String> = []
             let context = rowContext
             let contextChanged = shownContext.map { !$0.sameLayout(as: context) } ?? false
-            if rowsChanged || contextChanged || rowsByID.count != nextRows.count {
-                for (id, row) in nextRows where rowsByID[id] != nil && (contextChanged || rowsByID[id] != row) {
-                    changed.insert(id)
-                }
+            // Which rows changed in place was worked out as they arrived, off the main thread.
+            let changedInPlace = conversation.takeChangedRows()
+            if contextChanged {
+                changed = Set(nextRows.keys.filter { rowsByID[$0] != nil })
+            } else if rowsChanged || rowsByID.count != nextRows.count {
+                changed = changedInPlace.filter { rowsByID[$0] != nil && nextRows[$0] != nil }
             }
             if contextChanged { changed.formUnion(Item.all) }
             _ = conversation.layoutRevision
@@ -374,6 +384,7 @@ struct TimelineCollection: NSViewRepresentable {
             if width != measuredWidth {
                 // A new width wraps text differently: measure again, keeping the screen in place.
                 let anchor = isPinnedToBottom ? nil : captureAnchor()
+                springs.reset()
                 measuredWidth = width
                 heights.removeAll()
                 // Bubbles take their widest from the timeline's width: draw every row again.
@@ -409,6 +420,7 @@ struct TimelineCollection: NSViewRepresentable {
             let kept = scrollView.contentView.bounds.insetBy(dx: 0, dy: -Self.keepDistance)
             for (id, host) in hosts where !visibleIDs.contains(id) {
                 if !Item.all.contains(id), let index = indexByID[id], frame(at: index).intersects(kept) { continue }
+                springs.forget(id)
                 host.view.isHidden = true
                 // Nothing keeps running off screen (the loading shimmer would, forever).
                 host.rootView = AnyView(EmptyView())
@@ -769,6 +781,7 @@ struct TimelineCollection: NSViewRepresentable {
 
         func scrollToBottom(animated: Bool) {
             guard let scrollView else { return }
+            springs.reset()
             isPinnedToBottom = true
             guard animated else {
                 setOffset(maxOffset)
@@ -809,6 +822,7 @@ struct TimelineCollection: NSViewRepresentable {
 
         func scroll(to rowID: String, anchor: Anchor, animated: Bool) {
             guard indexByID[rowID] != nil else { return }
+            springs.reset()
             isPinnedToBottom = false
             func target() -> CGFloat? {
                 guard let index = indexByID[rowID] else { return nil }
@@ -844,6 +858,21 @@ struct TimelineCollection: NSViewRepresentable {
 
         // MARK: Scrolling
 
+        /// The person moved the conversation from `from` to `to`. Rows trail only a trackpad or
+        /// Magic Mouse gesture and its momentum; a wheel's steps, keys and the scroller move the
+        /// conversation whole.
+        private func trail(from: CGFloat, to: CGFloat) {
+            guard parent?.springs == true,
+                  let scrollView = scrollView as? TimelineScrollView, let document,
+                  !scrollView.inLiveResize, let pointer = scrollView.gesturePointer
+            else { return }
+            // Only what moved inside the content: past an end the edge already gives, and rows
+            // trailing it as well would bounce twice.
+            func inside(_ y: CGFloat) -> CGFloat { max(minOffset, min(maxOffset, y)) }
+            let pointerY = document.convert(pointer, from: nil).y
+            springs.scrolled(by: inside(to) - inside(from), pointerY: pointerY, visible: scrollView.contentView.bounds)
+        }
+
         @objc private func boundsChanged() {
             guard let scrollView else { return }
             let size = scrollView.contentView.bounds.size
@@ -856,7 +885,9 @@ struct TimelineCollection: NSViewRepresentable {
                 // Not code moving it, so the person: wheel, trackpad, scroller or keyboard.
                 isPinnedToBottom = scrollView.contentView.bounds.minY >= maxOffset - 2
                 lastScroll = CACurrentMediaTime()
+                trail(from: lastOffset, to: scrollView.contentView.bounds.minY)
             }
+            lastOffset = scrollView.contentView.bounds.minY
             tile()
             reportEdges()
         }
@@ -881,6 +912,23 @@ struct TimelineCollection: NSViewRepresentable {
     }
 }
 
+extension TimelineCollection.Coordinator: TimelineSpringsHost {
+    func forEachRow(in rect: CGRect, _ body: (String, CGFloat) -> Void) {
+        var index = firstIndex(below: rect.minY)
+        while index < ids.count, tops[index] < rect.maxY {
+            body(ids[index], frame(at: index).midY)
+            index += 1
+        }
+    }
+
+    func moveRow(_ id: String, by lag: CGFloat) {
+        guard let view = hosts[id]?.view, let layer = view.layer else { return }
+        // Layer coordinates follow the view's: down is +y in a flipped view.
+        let down: CGFloat = view.isFlipped ? 1 : -1
+        layer.setAffineTransform(lag == 0 ? .identity : CGAffineTransform(translationX: 0, y: lag * down))
+    }
+}
+
 /// Tells the timeline when its size changes, to draw the rows for the new size, and turns
 /// sideways two-finger swipes into gestures: to the left reveals the times, to the right on a
 /// message replies to it, as on iPhone.
@@ -892,6 +940,14 @@ final class TimelineScrollView: NSScrollView {
     var onReplyBegin: (NSPoint) -> Bool = { _ in false }
     /// How far the fingers have pulled that message right, and whether they've let go.
     var onReply: (CGFloat, Bool) -> Void = { _, _ in }
+    /// Where the pointer is while a trackpad gesture or its momentum scrolls (window
+    /// coordinates), else nil. AppKit moves the content after the event returns, so the timeline
+    /// asks when the bounds change.
+    var gesturePointer: NSPoint? {
+        guard let gesture, CACurrentMediaTime() - gesture.time < 0.1 else { return nil }
+        return gesture.location
+    }
+    private var gesture: (location: NSPoint, time: CFTimeInterval)?
 
     private var laidOutSize = NSSize.zero
 
@@ -900,39 +956,54 @@ final class TimelineScrollView: NSScrollView {
     private var pulled: CGFloat = 0
     /// The fling after a sideways swipe mustn't scroll the conversation.
     private var swallowsMomentum = false
+    /// A swipe's first events, held until the fingers have gone far enough to tell its direction.
+    private var held: [NSEvent] = []
+    private var heldTravel = CGVector.zero
 
     override func scrollWheel(with event: NSEvent) {
         if event.phase == .began {
             swipe = .undecided
             pulled = 0
             swallowsMomentum = false
+            held.removeAll()
+            heldTravel = .zero
         }
         if !event.momentumPhase.isEmpty {
-            if !swallowsMomentum { super.scrollWheel(with: event) }
+            if !swallowsMomentum { scroll(with: event) }
             return
         }
         // Only a trackpad gesture swipes; a mouse wheel always scrolls.
         guard event.hasPreciseScrollingDeltas, !event.phase.isEmpty, event.phase != .mayBegin else {
-            super.scrollWheel(with: event)
+            scroll(with: event)
             return
         }
         // The fingers' own direction, whatever the scrolling direction setting.
-        let fingers = event.isDirectionInvertedFromDevice ? event.scrollingDeltaX : -event.scrollingDeltaX
+        var fingers = event.isDirectionInvertedFromDevice ? event.scrollingDeltaX : -event.scrollingDeltaX
         if swipe == .undecided {
-            let dx = abs(event.scrollingDeltaX)
-            let dy = abs(event.scrollingDeltaY)
-            if dx > 0 || dy > 0 {
-                if dx <= dy * 1.4 {
-                    swipe = .scrolling
-                } else if fingers < 0 {
-                    swipe = .revealing
-                } else {
-                    swipe = onReplyBegin(event.locationInWindow) ? .replying : .scrolling
-                }
+            // One event says little (the first is often a point or two straight down), so the
+            // direction is judged over the first few points of travel.
+            held.append(event)
+            heldTravel.dx += fingers
+            heldTravel.dy += event.scrollingDeltaY
+            let ended = event.phase == .ended || event.phase == .cancelled
+            guard hypot(heldTravel.dx, heldTravel.dy) >= 6 || ended else { return }
+            if abs(heldTravel.dx) <= abs(heldTravel.dy) * 1.4 {
+                swipe = .scrolling
+            } else if heldTravel.dx < 0 {
+                swipe = .revealing
+            } else {
+                swipe = onReplyBegin(event.locationInWindow) ? .replying : .scrolling
             }
+            let events = held
+            held.removeAll()
+            if swipe == .scrolling {
+                events.forEach(scroll(with:))
+                return
+            }
+            fingers = heldTravel.dx
         }
         guard swipe == .revealing || swipe == .replying else {
-            super.scrollWheel(with: event)
+            scroll(with: event)
             return
         }
         swallowsMomentum = true
@@ -945,6 +1016,12 @@ final class TimelineScrollView: NSScrollView {
             onReply(pulled, ended)
         }
         if ended { swipe = .scrolling }
+    }
+
+    private func scroll(with event: NSEvent) {
+        let isGesture = event.hasPreciseScrollingDeltas && !(event.phase.isEmpty && event.momentumPhase.isEmpty)
+        gesture = isGesture ? (event.locationInWindow, CACurrentMediaTime()) : nil
+        super.scrollWheel(with: event)
     }
 
     override func layout() {
@@ -1014,6 +1091,7 @@ private extension ConversationContext {
     /// Whether rows would draw the same in either context. The closures are the same actions.
     func sameLayout(as other: ConversationContext) -> Bool {
         isGroup == other.isGroup && isThread == other.isThread && bubbleMaxWidth == other.bubbleMaxWidth
+            && ownBubble == other.ownBubble
     }
 }
 

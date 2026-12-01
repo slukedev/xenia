@@ -1,21 +1,27 @@
-//! Push: telling the server where to send this device's pushes, and turning a push (a room and
-//! an event, nothing more) into a notification inside the iOS Notification Service Extension,
-//! which runs in its own process with the app's stores.
+//! Push: telling each account's server where to send this device's pushes, and turning a push (an
+//! account, a room and an event, nothing more) into a notification inside the iOS Notification
+//! Service Extension, which runs in its own process with the app's stores.
 //!
 //! Pushes carry only IDs (`event_id_only`), so neither the gateway nor Apple ever sees who wrote
-//! what. The extension fetches and decrypts the event itself.
+//! what. The extension fetches and decrypts the event itself. Each pusher carries its account's
+//! ID (`account_id` in the pusher's data, which the gateway copies into the push), so the
+//! extension opens that account and no other.
 
 use std::sync::Arc;
 
+pub use crate::networks::xmpp::extension::FetchedMessages;
 use crate::{
-    client::XeniaClient,
+    accounts::{AccountLabel, saved_session},
+    client::MatrixAccount,
     content::{Actor, Summary, picture_of, summarize},
-    error::{XeniaError, Result},
+    error::{Result, XeniaError},
+    ids::{AccountId, Network},
     models::NotificationMode,
+    network::PushTarget,
     notifications::{IncomingMessage, effective_mode, mode_notifies},
     platform::{ClientConfig, SecretStore},
     runtime::run,
-    session::{Process, SESSION_KEY, Server, StoredSession, build_client, lock_crypto_store},
+    session::{Process, Server, build_client, lock_crypto_store},
     text::first_name,
 };
 use matrix_sdk::{
@@ -36,7 +42,8 @@ use matrix_sdk_ui::{
     timeline::TimelineItemContent,
 };
 
-/// Where this device's pushes go.
+/// Where this device's pushes go. The same for every account: `Messenger::register_push` gives
+/// it to each.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PushRegistration {
     /// The device's push token, as the gateway expects it (APNs: hex).
@@ -63,6 +70,20 @@ fn default_payload() -> serde_json::Value {
     })
 }
 
+/// The pusher's data beyond its URL and format: what the gateway copies into each push (the
+/// account, never anything about the message) and whether it may set the badge.
+fn pusher_data(target: &PushTarget) -> serde_json::Map<String, serde_json::Value> {
+    let data = serde_json::json!({
+        "default_payload": default_payload(),
+        "account_id": target.account_id.as_str(),
+        "sets_badge": target.sets_badge,
+    });
+    match data {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
 /// A pushed message, described for the notification extension.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PushedMessage {
@@ -72,18 +93,16 @@ pub struct PushedMessage {
     pub is_quiet: bool,
 }
 
-#[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Registers (or refreshes) this device's pusher. Safe to call on every launch: the server
     /// replaces a pusher with the same key and app ID.
-    pub async fn register_pusher(&self, registration: PushRegistration) -> Result<()> {
+    pub(crate) async fn register_pusher(&self, target: PushTarget) -> Result<()> {
         let core = self.core().await?;
         run(async move {
+            let registration = target.registration.clone();
             let mut data = HttpPusherData::new(registration.gateway_url.clone());
             data.format = Some(PushFormat::EventIdOnly);
-            if let serde_json::Value::Object(payload) = serde_json::json!({ "default_payload": default_payload() }) {
-                data.data = payload.into_iter().collect();
-            }
+            data.data = pusher_data(&target).into_iter().collect();
             let pusher: Pusher = PusherInit {
                 ids: PusherIds::new(registration.push_key, registration.app_id),
                 kind: PusherKind::Http(data),
@@ -100,7 +119,7 @@ impl XeniaClient {
     }
 
     /// Stops pushes to this device (notifications turned off, or signing out).
-    pub async fn unregister_pusher(&self, push_key: String, app_id: String) -> Result<()> {
+    pub(crate) async fn unregister_pusher(&self, push_key: String, app_id: String) -> Result<()> {
         let core = self.core().await?;
         run(async move {
             core.client.pusher().delete(PusherIds::new(push_key, app_id)).await?;
@@ -110,17 +129,32 @@ impl XeniaClient {
     }
 }
 
-/// Opens the signed-in session in the notification extension, without syncing, and describes
-/// pushed events. One per extension process; reuse it across pushes.
+/// Opens one account's session in a notification extension, without syncing, and describes its
+/// pushed events. One per account per extension process; keep them by `account().id` and reuse
+/// them across pushes.
+///
+/// A Matrix account's decoder describes each pushed event (`describe`); an XMPP account's
+/// pushes name no message, so its decoder connects for a moment and fetches what's new
+/// (`fetch_new_messages`).
 #[derive(uniffi::Object)]
 pub struct PushDecoder {
+    account: AccountLabel,
+    backend: Backend,
+}
+
+enum Backend {
+    Matrix(MatrixDecoder),
+    Xmpp(crate::networks::xmpp::extension::XmppExtension),
+}
+
+struct MatrixDecoder {
     client: Client,
     /// Taken on drop, to be released on the runtime (see `Drop`).
     notifications: Option<NotificationClient>,
     me: String,
 }
 
-impl Drop for PushDecoder {
+impl Drop for MatrixDecoder {
     fn drop(&mut self) {
         // The SDK's stores must be closed on the Tokio runtime, but the app releases this object
         // on its own thread: hand the last references to the runtime to drop there.
@@ -133,6 +167,15 @@ impl Drop for PushDecoder {
     }
 }
 
+impl PushDecoder {
+    fn matrix(&self) -> Result<&MatrixDecoder> {
+        match &self.backend {
+            Backend::Matrix(matrix) => Ok(matrix),
+            Backend::Xmpp(_) => Err(XeniaError::Unsupported),
+        }
+    }
+}
+
 /// Which notification extension is opening the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NotificationExtension {
@@ -142,13 +185,27 @@ pub enum NotificationExtension {
     Content,
 }
 
-/// Opens the signed-in session for a notification extension, or `None` when no one is signed in
-/// (a push that arrived after signing out).
+/// The account a push is for: the `account_id` its payload carries, when it carries one.
+/// Pushes from pushers registered before Xenia had accounts carry none; they belong to the first
+/// Matrix account, the one the migration made.
+#[uniffi::export]
+pub fn push_account(secrets: Arc<dyn SecretStore>, payload_account_id: Option<String>) -> Option<AccountLabel> {
+    let accounts = crate::accounts::saved_accounts(secrets);
+    match payload_account_id.as_deref().and_then(AccountId::parse) {
+        Some(id) => accounts.into_iter().find(|a| a.id == id),
+        None => accounts.into_iter().find(|a| a.network == Network::Matrix),
+    }
+}
+
+/// Opens one account's session for a notification extension, or `None` when that account isn't
+/// signed in here (a push that arrived after removing it). `account_id` is the push's account
+/// (see `push_account`); `None` opens the first Matrix account.
 #[uniffi::export]
 pub async fn open_push_decoder(
     config: ClientConfig,
     secrets: Arc<dyn SecretStore>,
     extension: NotificationExtension,
+    account_id: Option<AccountId>,
 ) -> Result<Option<Arc<PushDecoder>>> {
     crate::client::init_tracing();
     let process = match extension {
@@ -156,8 +213,19 @@ pub async fn open_push_decoder(
         NotificationExtension::Content => Process::NotificationContent,
     };
     run(async move {
-        let Some(raw) = secrets.load(SESSION_KEY.to_owned()) else { return Ok(None) };
-        let stored: StoredSession = serde_json::from_str(&raw).map_err(XeniaError::generic)?;
+        let Some(account) = push_account(Arc::clone(&secrets), account_id.map(|id| id.to_string())) else {
+            return Ok(None);
+        };
+        if account.network == Network::Xmpp {
+            let reach = crate::networks::xmpp::session::Reach::default();
+            let opened = crate::networks::xmpp::extension::open(&config, &secrets, account.clone(), &reach).await?;
+            return Ok(opened.map(|xmpp| Arc::new(PushDecoder { account, backend: Backend::Xmpp(xmpp) })));
+        }
+        let Some(stored) = saved_session(secrets.as_ref(), &account.id) else { return Ok(None) };
+        // Never makes keys for a session whose store is gone; the app signs it out.
+        if !crate::session::has_crypto_store(&config, &stored.folder).await {
+            return Ok(None);
+        }
         let client =
             build_client(&config, Server::Url(&stored.homeserver_url), &stored.folder, &stored.passphrase, process)
                 .await?;
@@ -172,7 +240,10 @@ pub async fn open_push_decoder(
             ),
             NotificationExtension::Content => None,
         };
-        Ok(Some(Arc::new(PushDecoder { client, notifications, me })))
+        Ok(Some(Arc::new(PushDecoder {
+            account,
+            backend: Backend::Matrix(MatrixDecoder { client, notifications, me }),
+        })))
     })
     .await
 }
@@ -192,6 +263,11 @@ pub struct NotificationLine {
 
 #[uniffi::export]
 impl PushDecoder {
+    /// The account this decoder opened.
+    pub fn account(&self) -> AccountLabel {
+        self.account.clone()
+    }
+
     /// The notification for a pushed event, decrypted, or `None` when there's nothing to show (my
     /// own message, a blocked sender, a deleted message, one the push rules filter out, or a
     /// reaction or edit). A message the room's mode keeps quiet comes back marked `is_quiet`.
@@ -205,7 +281,8 @@ impl PushDecoder {
         run(async move {
             let room_id = RoomId::parse(&room_id)?;
             let event_id = EventId::parse(&event_id)?;
-            let notifications = this.notifications.as_ref().ok_or(XeniaError::NotSignedIn)?;
+            let m = this.matrix()?;
+            let notifications = m.notifications.as_ref().ok_or(XeniaError::NotSignedIn)?;
             let status = notifications.get_notification(&room_id, &event_id).await.map_err(XeniaError::generic)?;
             let item = match status {
                 NotificationStatus::Event(item) => item,
@@ -216,7 +293,7 @@ impl PushDecoder {
                 NotificationEvent::Timeline(event) => event.sender().to_owned(),
                 NotificationEvent::Invite(event) => event.sender.clone(),
             };
-            if sender.as_str() == this.me {
+            if sender.as_str() == m.me {
                 return Ok(None);
             }
             let sender_name = item.sender_display_name.clone().unwrap_or_else(|| sender.to_string());
@@ -224,7 +301,7 @@ impl PushDecoder {
             let mut is_ping = item.has_mention.unwrap_or(false);
             let is_public =
                 matches!(item.room_join_rule, Some(matrix_sdk::ruma::events::room::join_rules::JoinRule::Public));
-            let own_mode = this
+            let own_mode = m
                 .client
                 .notification_settings()
                 .await
@@ -236,7 +313,7 @@ impl PushDecoder {
                 // An edit replaces a message already announced.
                 RawNotificationEvent::Timeline(raw) if is_edit(raw) => return Ok(None),
                 RawNotificationEvent::Timeline(raw) => {
-                    let room = notifications.get_room(&room_id).or_else(|| this.client.get_room(&room_id));
+                    let room = notifications.get_room(&room_id).or_else(|| m.client.get_room(&room_id));
                     let content = match room {
                         Some(room) => {
                             TimelineItemContent::from_event(&room, TimelineEvent::from_plaintext(raw.clone())).await
@@ -244,7 +321,7 @@ impl PushDecoder {
                         None => None,
                     };
                     let picture = content.as_ref().and_then(picture_of);
-                    match content.map(|c| summarize(&c, Actor { name: &sender_name, is_you: false }, &this.me)) {
+                    match content.map(|c| summarize(&c, Actor { name: &sender_name, is_you: false }, &m.me)) {
                         Some(Summary::Message { body, .. }) => (body, picture),
                         // Reactions, edits and state changes don't notify.
                         Some(_) => return Ok(None),
@@ -255,7 +332,7 @@ impl PushDecoder {
             };
             if !is_ping {
                 let keywords: Vec<String> =
-                    this.client.notification_settings().await.enabled_keywords().await.into_iter().collect();
+                    m.client.notification_settings().await.enabled_keywords().await.into_iter().collect();
                 is_ping = crate::notifications::mentions_keyword(body.text(), &keywords);
             }
             let is_quiet =
@@ -265,6 +342,7 @@ impl PushDecoder {
                 NotificationEvent::Invite(_) => chrono::Utc::now().timestamp_millis(),
             };
             let message = IncomingMessage {
+                account_id: this.account.id.clone(),
                 room_id: room_id.to_string(),
                 room_name,
                 is_direct,
@@ -289,7 +367,8 @@ impl PushDecoder {
     /// notifications. The server's badge counts only conversations with unread notifications,
     /// so these are what the app's own badge has and a push's doesn't.
     pub fn flagged_unread_rooms(&self, except_room_id: String) -> u32 {
-        let flagged = self.client.joined_rooms().into_iter().filter(|room| {
+        let Ok(m) = self.matrix() else { return 0 };
+        let flagged = m.client.joined_rooms().into_iter().filter(|room| {
             room.room_id().as_str() != except_room_id
                 && room.is_marked_unread()
                 && room.unread_notification_counts().notification_count == 0
@@ -297,16 +376,67 @@ impl PushDecoder {
         u32::try_from(flagged.count()).unwrap_or(u32::MAX)
     }
 
-    /// A square avatar, `size_px` on a side.
-    pub async fn load_avatar(self: Arc<Self>, mxc_url: String, size_px: u32) -> Result<Vec<u8>> {
-        let client = self.client.clone();
-        run(async move { crate::media::avatar_bytes(&client, mxc_url, size_px).await }).await
+    /// A square avatar, `size_px` on a side. With `max_bytes`, anything larger fails with
+    /// `TooLarge` before it's all downloaded.
+    #[uniffi::method(default(max_bytes = None))]
+    pub async fn load_avatar(
+        self: Arc<Self>,
+        mxc_url: String,
+        size_px: u32,
+        max_bytes: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let this = Arc::clone(&self);
+        run(async move {
+            match &this.backend {
+                Backend::Matrix(m) => match max_bytes {
+                    Some(max) => crate::media::capped_avatar_bytes(&m.client, mxc_url, size_px, max).await,
+                    None => crate::media::avatar_bytes(&m.client, mxc_url, size_px).await,
+                },
+                Backend::Xmpp(x) => x.load(&mxc_url).await,
+            }
+        })
+        .await
     }
 
-    /// A photo scaled to fit (encrypted ones come whole).
-    pub async fn load_thumbnail(self: Arc<Self>, source: String, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
-        let client = self.client.clone();
-        run(async move { crate::media::thumbnail_bytes(&client, source, width_px, height_px).await }).await
+    /// A photo scaled to fit (encrypted Matrix ones come whole; XMPP ones are scaled here).
+    /// With `max_bytes`, a Matrix photo larger than that fails with `TooLarge` before it's all
+    /// downloaded.
+    #[uniffi::method(default(max_bytes = None))]
+    pub async fn load_thumbnail(
+        self: Arc<Self>,
+        source: String,
+        width_px: u32,
+        height_px: u32,
+        max_bytes: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        let this = Arc::clone(&self);
+        run(async move {
+            match &this.backend {
+                Backend::Matrix(m) => match max_bytes {
+                    Some(max) => {
+                        crate::media::capped_thumbnail_bytes(&m.client, source, width_px, height_px, max).await
+                    }
+                    None => crate::media::thumbnail_bytes(&m.client, source, width_px, height_px).await,
+                },
+                Backend::Xmpp(x) => x.thumbnail(&source, width_px, height_px).await,
+            }
+        })
+        .await
+    }
+
+    /// For an XMPP account: connects for a moment, catches up on what arrived since the last
+    /// time, and words it as notifications. Gives up (`gave_up`) at once when the app is running
+    /// the account's session, or when the server can't be reached in a few seconds. Matrix
+    /// accounts describe their pushes with `describe` instead.
+    pub async fn fetch_new_messages(self: Arc<Self>, rooms_notify_for_all: bool) -> Result<FetchedMessages> {
+        let this = Arc::clone(&self);
+        run(async move {
+            match &this.backend {
+                Backend::Xmpp(x) => Ok(x.fetch(rooms_notify_for_all).await),
+                Backend::Matrix(_) => Err(XeniaError::Unsupported),
+            }
+        })
+        .await
     }
 
     /// The conversation's latest messages, oldest first, for the expanded notification. Asks the
@@ -317,8 +447,12 @@ impl PushDecoder {
             if limit == 0 {
                 return Ok(Vec::new());
             }
+            let m = match &this.backend {
+                Backend::Matrix(m) => m,
+                Backend::Xmpp(x) => return x.recent(&room_id, limit).await,
+            };
             let room_id = RoomId::parse(&room_id)?;
-            let room = this.client.get_room(&room_id).ok_or(XeniaError::NotFound)?;
+            let room = m.client.get_room(&room_id).ok_or(XeniaError::NotFound)?;
             let mut options = MessagesOptions::backward();
             // Room changes and reactions come in between messages: look further back than shown.
             options.limit = UInt::from(limit.saturating_mul(3).clamp(10, 60));
@@ -336,7 +470,7 @@ impl PushDecoder {
                     .map(|t| i64::from(t.get()))
                     .unwrap_or_default();
                 let Some(content) = TimelineItemContent::from_event(&room, event).await else { continue };
-                let is_you = sender.as_str() == this.me;
+                let is_you = sender.as_str() == m.me;
                 let name = match names.get(&sender) {
                     Some(name) => name.clone(),
                     None => {
@@ -351,7 +485,7 @@ impl PushDecoder {
                         name
                     }
                 };
-                let Summary::Message { body } = summarize(&content, Actor { name: &name, is_you }, &this.me) else {
+                let Summary::Message { body } = summarize(&content, Actor { name: &name, is_you }, &m.me) else {
                     continue;
                 };
                 lines.push(NotificationLine {
@@ -375,11 +509,20 @@ impl PushDecoder {
 
     /// Sends a reply typed into a notification. Replying isn't reading: no receipt goes out, and
     /// the conversation stays unread (my own message would otherwise count as reading it).
+    ///
+    /// For an XMPP account the app is running (or one the server can't be reached for from
+    /// here), the reply goes to the outbox and the app sends it; this returns once it's there.
+    /// Post the Darwin notification `dev.xenia.outbox` afterwards so a running app sends it at
+    /// once (see `Messenger::send_handed_off`).
     pub async fn send_reply(self: Arc<Self>, room_id: String, text: String) -> Result<()> {
         let this = Arc::clone(&self);
         run(async move {
+            let m = match &this.backend {
+                Backend::Matrix(m) => m,
+                Backend::Xmpp(x) => return x.reply(&room_id, text).await,
+            };
             let room_id = RoomId::parse(&room_id)?;
-            let room = this.client.get_room(&room_id).ok_or(XeniaError::NotFound)?;
+            let room = m.client.get_room(&room_id).ok_or(XeniaError::NotFound)?;
             let message = crate::text::compose_message(text, Vec::new());
             room.send(RoomMessageEventContent::from(crate::timeline::message_content(&message))).await?;
             if let Err(error) = room.set_unread_flag(true).await {

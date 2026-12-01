@@ -1,8 +1,9 @@
 import XeniaCore
 import SwiftUI
 
-/// iPhone Settings: the account first, then a page for each area, each row saying where it
-/// stands before you open it.
+/// iPhone Settings: your accounts (or, with one, you), then a page for each area, each row saying where it
+/// stands before you open it. What only one account has (its devices, its chat backup) is on
+/// that account's page.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -10,11 +11,35 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section { AccountHero() }
-                Section {
-                    DisplayNameRow()
+                if model.hasSeveralAccounts {
+                    // Each account has its own photo and name, so no one of them heads the page.
+                    AccountsSection()
+                } else if let me = model.accounts.first {
+                    // One account reads as the app's own: you at the top, opening your account.
+                    Section {
+                        NavigationLink {
+                            AccountPage(accountID: me.id)
+                        } label: {
+                            OnlyAccountRow(account: me)
+                        }
+                    }
+                    Section {
+                        Button(AccountsCopy.addAccount) { model.navigation.sheet = .addAccount }
+                    }
+                } else {
+                    AccountsSection()
                 }
                 Section {
+                    if model.showsOrganize {
+                        NavigationLink {
+                            OrganizePage()
+                        } label: {
+                            SettingsRowLabel(
+                                title: "Organize", systemImage: "square.grid.2x2.fill", tint: .blue,
+                                value: OrganizeCopy.value(model.organize)
+                            )
+                        }
+                    }
                     NavigationLink {
                         NotificationsPage()
                     } label: {
@@ -34,37 +59,10 @@ struct SettingsView: View {
                     NavigationLink {
                         ConversationsPage()
                     } label: {
-                        SettingsRowLabel(
-                            title: "Conversations", systemImage: "bubble.left.and.bubble.right.fill", tint: .green,
-                            value: SettingsCopy.listLayoutValue(model.preferences.listLayout)
-                        )
+                        SettingsRowLabel(title: "Conversations", systemImage: "bubble.left.and.bubble.right.fill", tint: .green, value: nil)
                     }
                 }
-                Section {
-                    NavigationLink {
-                        DevicesPage()
-                    } label: {
-                        let verified = model.encryption?.isDeviceVerified
-                        SettingsRowLabel(
-                            title: "Devices", systemImage: "laptopcomputer.and.iphone", tint: .indigo,
-                            value: verified.map { SettingsCopy.verifiedValue($0) },
-                            valueTone: verified == false ? .warning : .secondary
-                        )
-                    }
-                    NavigationLink {
-                        ChatBackupView()
-                    } label: {
-                        let backup = model.encryption?.backup
-                        SettingsRowLabel(
-                            title: "Chat Backup", systemImage: "lock.icloud.fill", tint: .teal,
-                            value: SettingsCopy.backupValue(backup),
-                            valueTone: backup == .off || backup == .needsKey ? .warning : .secondary
-                        )
-                    }
-                } header: {
-                    Text("Security")
-                }
-                CloudSection()
+                CloudSyncSection()
                 Section {
                     NavigationLink {
                         StoragePage()
@@ -74,7 +72,6 @@ struct SettingsView: View {
                     }
                 }
                 AboutSection()
-                SignOutSection()
             }
             .navigationTitle("Settings")
             .inlineTitle()
@@ -87,11 +84,40 @@ struct SettingsView: View {
                 // What the rows report, read once when Settings opens.
                 await model.refreshNotificationPermission()
                 await model.refreshStorage()
-                if model.devices == nil { model.refreshDevices() }
             }
         }
         // On the stack, not a page: the alerts open from any page in Settings.
         .deviceAlerts()
+    }
+}
+
+/// The only account, as Settings' first row: your photo, name and address.
+private struct OnlyAccountRow: View {
+    let account: AccountInfo
+
+    var body: some View {
+        let name = account.displayName ?? account.displayTitle
+        HStack(spacing: Theme.Spacing.m) {
+            AvatarView(name: name, seed: account.seed, url: account.avatarUrl, size: 60, account: account.id)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.title3.weight(.semibold))
+                    .lineLimit(2)
+                if let status = AccountsCopy.status(account) {
+                    Text(status)
+                        .font(.subheadline)
+                        .foregroundStyle(.ink(.orange))
+                } else if let address = account.address, address != name {
+                    Text(address)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+        }
+        .padding(.vertical, Theme.Spacing.xxs)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -113,7 +139,7 @@ private struct PrivacyPage: View {
                 Text("Privacy"),
                 subtitle: Text(SettingsCopy.privacyHero(
                     receipts: model.preferences.sendReadReceipts, typing: model.preferences.sendTypingNotifications,
-                    blocked: model.blockedCount
+                    blocked: model.blockedCounts.isEmpty ? nil : model.blockedCounts.values.reduce(0, +)
                 )).foregroundStyle(.secondary),
                 systemImage: "hand.raised.fill", tint: .blue
             )
@@ -132,33 +158,13 @@ private struct ConversationsPage: View {
         Form {
             SettingsHero(
                 Text("Conversations"),
-                subtitle: Text(SettingsCopy.conversationsHero(
-                    layout: model.preferences.listLayout, membership: model.preferences.showMembershipChanges
-                )).foregroundStyle(.secondary),
+                subtitle: Text(SettingsCopy.conversationsHero(membership: model.preferences.showMembershipChanges)).foregroundStyle(.secondary),
                 systemImage: "bubble.left.and.bubble.right.fill", tint: .green
             )
             ConversationSettingsSections()
         }
         #if os(iOS)
         .settingsPage("Conversations")
-        #endif
-    }
-}
-
-private struct DevicesPage: View {
-    @Environment(AppModel.self) private var model
-    @State private var showingBackup = false
-    @State private var resetting = false
-
-    var body: some View {
-        Form {
-            DevicesSections(openChatBackup: { showingBackup = true }, resetEncryption: { resetting = true })
-        }
-        .navigationDestination(isPresented: $showingBackup) { ChatBackupView() }
-        .sheet(isPresented: $resetting) { ResetEncryptionView() }
-        .refreshable { model.refreshDevices() }
-        #if os(iOS)
-        .settingsPage("Devices")
         #endif
     }
 }

@@ -19,10 +19,16 @@ struct ComposerView: View {
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var showingPhotos = false
     @State private var showingFiles = false
+    @State private var filesUnavailable = false
     #if os(iOS)
     @State private var showingCamera = false
     @State private var cameraDenied = false
     #endif
+
+    /// Started from New Message, and the sheet is out of the way.
+    private var takesFocusFromNewMessage: Bool {
+        model.navigation.composerFocus == conversation.ref && model.navigation.sheet == nil && conversation.threadRoot == nil
+    }
 
     var body: some View {
         let query = mentionQuery(textBeforeCursor: conversation.text)
@@ -38,7 +44,10 @@ struct ComposerView: View {
                     .transition(barTransition)
             }
             HStack(alignment: .bottom, spacing: Theme.Spacing.s) {
-                AttachMenu(showingPhotos: $showingPhotos, showingFiles: $showingFiles, creatingPoll: $conversation.isCreatingPoll, camera: camera, paste: paste)
+                let can = model.account(conversation.ref.accountId)?.capabilities
+                AttachMenu(showingPhotos: $showingPhotos, showingFiles: $showingFiles, creatingPoll: $conversation.isCreatingPoll,
+                           filesUnavailable: $filesUnavailable,
+                           attachments: can?.attachments ?? true, polls: can?.polls ?? false, camera: camera, paste: paste)
                 field
             }
         }
@@ -63,21 +72,24 @@ struct ComposerView: View {
         .animation(Theme.Motion.panel, value: conversation.editing?.id)
         .photosPicker(isPresented: $showingPhotos, selection: $pickedPhotos, maxSelectionCount: 10, matching: .any(of: [.images, .videos]))
         .fileImporter(isPresented: $showingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { conversation.sendFiles(urls) }
+            if case .success(let urls) = result { conversation.staged.stage(files: urls) }
+        }
+        .alert(Copy.filesUnavailable, isPresented: $filesUnavailable) {
+            Button("OK", role: .cancel) {}
         }
         .onChange(of: pickedPhotos) { _, items in
             guard !items.isEmpty else { return }
-            sendPhotos(items)
+            conversation.staged.stage(items)
             pickedPhotos = []
         }
         .onChange(of: conversation.sends) {
-            if let room = model.room(conversation.roomID) {
+            if let room = model.conversation(conversation.ref) {
                 MessageDonation.donate(sendingTo: room, members: members)
             }
         }
         #if os(iOS)
         .fullScreenCover(isPresented: $showingCamera) {
-            CameraPicker(onCapture: send)
+            CameraPicker(onCapture: stage)
                 .ignoresSafeArea()
         }
         .alert("Camera Access Is Off", isPresented: $cameraDenied) {
@@ -105,12 +117,40 @@ struct ComposerView: View {
                 guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView else { return }
                 editor.isContinuousSpellCheckingEnabled = true
                 editor.isGrammarCheckingEnabled = true
-                ComposerPaste.install(on: editor) { pasteboard, type in
-                    attach(from: pasteboard, type: type)
+                ComposerPaste.install(on: editor) { [staged = conversation.staged] pasteboard, plan in
+                    staged.stage(from: pasteboard, plan: plan)
+                }
+            }
+        }
+        #else
+        .onChange(of: focused) { _, isFocused in
+            guard isFocused else { return }
+            // After focus lands, when the field's text view is the one taking the keys.
+            DispatchQueue.main.async {
+                guard let textView = ComposerPaste.focusedTextView else { return }
+                ComposerPaste.install(on: textView) { [staged = conversation.staged] providers in
+                    staged.stage(providers)
                 }
             }
         }
         #endif
+        .onChange(of: conversation.isReady, initial: true) { _, ready in
+            // Photos and files New Message had waiting go after its first message.
+            guard ready, conversation.threadRoot == nil else { return }
+            for outgoing in model.navigation.takeHandedAttachments(for: conversation.ref) {
+                conversation.sendAttachment(unreadable: ComposerCopy.unreadable, prepare: outgoing.attachment)
+            }
+        }
+        .onAppear {
+            conversation.staged.loadLimit = { [messenger = model.messenger, account = conversation.ref.accountId] in
+                await messenger.uploadLimit(accountId: account)
+            }
+        }
+        .onChange(of: takesFocusFromNewMessage, initial: true) { _, takes in
+            guard takes else { return }
+            model.navigation.composerFocus = nil
+            focused = true
+        }
         .onChange(of: conversation.editing?.id) { _, editing in
             if editing != nil { focused = true }
         }
@@ -118,9 +158,9 @@ struct ComposerView: View {
             if replying != nil { focused = true }
         }
         #if os(iOS)
-        // Photos dragged in from another app (on iPad, or held on iPhone) are sent, as in Messages.
+        // Photos dragged in from another app (on iPad, or held on iPhone) wait in the field, as in Messages.
         .dropDestination(for: PickedMedia.self) { items, _ in
-            for item in items { send(item) }
+            for item in items { conversation.staged.stage(item) }
             return !items.isEmpty
         }
         #endif
@@ -136,7 +176,24 @@ struct ComposerView: View {
         #endif
     }
 
+    /// Words, or photos and files waiting, to send. An edit only takes words.
+    private var canSend: Bool {
+        conversation.canSend || (conversation.editing == nil && conversation.staged.hasSendable)
+    }
+
     private var field: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !conversation.staged.isEmpty {
+                ComposerAttachments(staged: conversation.staged)
+                    .transition(.opacity)
+            }
+            fieldRow
+        }
+        .composerFieldBackground()
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : Theme.Motion.panel, value: conversation.staged.isEmpty)
+    }
+
+    private var fieldRow: some View {
         HStack(alignment: .bottom, spacing: Theme.Spacing.xs) {
             TextField(placeholder, text: $conversation.text, axis: .vertical)
                 .textFieldStyle(.plain)
@@ -178,7 +235,7 @@ struct ComposerView: View {
                     return .handled
                 }
             #if os(macOS)
-            if !conversation.canSend {
+            if !canSend {
                 // Messages offers emoji in the empty field; Send takes its place once there's text.
                 Button {
                     focused = true
@@ -203,14 +260,13 @@ struct ComposerView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.8)))
             }
             #else
-            SendButton(isEnabled: conversation.canSend, isEditing: conversation.editing != nil, ownsShortcut: focused, action: send)
+            SendButton(isEnabled: canSend, isEditing: conversation.editing != nil, ownsShortcut: focused, action: send)
                 .padding(.trailing, Theme.Spacing.xs)
                 .padding(.bottom, 4)
             #endif
         }
-        .composerFieldBackground()
         #if os(macOS)
-        .animation(Theme.Motion.flip, value: conversation.canSend)
+        .animation(Theme.Motion.flip, value: canSend)
         #endif
     }
 
@@ -220,10 +276,11 @@ struct ComposerView: View {
 
     private var placeholder: String {
         if conversation.threadRoot != nil { return String(localized: "Reply in Thread") }
-        if let room = model.room(conversation.roomID) {
-            return room.isEncrypted ? String(localized: "Encrypted Message") : String(localized: "Message")
+        // With several accounts, the field says which one sends.
+        if model.hasSeveralAccounts, let account = model.account(conversation.ref.accountId) {
+            return AccountsCopy.composerPlaceholder(account: account.displayTitle)
         }
-        return String(localized: "Message")
+        return conversation.encryption.isEncrypted ? String(localized: "Encrypted Message") : String(localized: "Message")
     }
 
     /// The Mac's field floats clear of the window's edge, as Messages' does.
@@ -235,7 +292,14 @@ struct ComposerView: View {
         #endif
     }
 
+    /// The photos and files first, in the order they were added, then the words, as Messages
+    /// sends them.
     private func send() {
+        if conversation.editing == nil {
+            for outgoing in conversation.staged.takeSendable() {
+                conversation.sendAttachment(unreadable: ComposerCopy.unreadable, prepare: outgoing.attachment)
+            }
+        }
         conversation.send()
     }
 
@@ -260,65 +324,18 @@ struct ComposerView: View {
         #endif
     }
 
-    private func sendPhotos(_ items: [PhotosPickerItem]) {
-        for item in items {
-            conversation.sendAttachment(unreadable: String(localized: "Xenia couldn’t get that item from your library.")) {
-                guard let picked = try await item.loadTransferable(type: PickedMedia.self) else { throw CocoaError(.fileNoSuchFile) }
-                defer { picked.remove() }
-                return try await AttachmentMaker.fromFile(picked.url)
-            }
-        }
-    }
-
-    /// A photo or video already copied here (dropped in): sent, then its copy removed.
-    private func send(_ picked: PickedMedia) {
-        conversation.sendAttachment(unreadable: String(localized: "Xenia couldn’t read that photo.")) {
-            defer { picked.remove() }
-            return try await AttachmentMaker.fromFile(picked.url)
-        }
-    }
-
     #if os(iOS)
-    /// A photo or video just taken: sent, then its copy removed.
-    private func send(_ capture: CameraPicker.Capture) {
-        conversation.sendAttachment(unreadable: String(localized: "Xenia couldn’t save what you took with the camera.")) {
-            let picked = try await capture.file()
-            defer { picked.remove() }
-            return try await AttachmentMaker.fromFile(picked.url)
+    /// A photo or video just taken waits in the field.
+    private func stage(_ capture: CameraPicker.Capture) {
+        let kind: UTType = if case .video = capture { .movie } else { .image }
+        conversation.staged.stage(type: kind, name: ComposerCopy.pastedFileName(for: kind)) {
+            try await capture.file().url
         }
     }
-    #endif
 
-    #if os(macOS)
-    /// A file or picture pasted or dropped on the field. A bubble dragged out of this
-    /// conversation and let go over it again isn't a new file.
-    private func attach(from pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
-        if type == .fileURL {
-            let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-            let files = urls.filter { !AttachmentActions.isOwnDrag($0) }
-            conversation.sendFiles(files)
-            return !files.isEmpty
-        }
-        guard let data = pasteboard.data(forType: type), let kind = UTType(type.rawValue) else { return false }
-        conversation.sendAttachment(unreadable: String(localized: "Xenia couldn’t read what you pasted.")) {
-            let picked = try await PickedMedia.saving(data, as: kind)
-            defer { picked.remove() }
-            return try await AttachmentMaker.fromFile(picked.url)
-        }
-        return true
-    }
-    #endif
-
-    #if os(iOS)
-    /// Photos and videos from the pasteboard, sent as they are.
+    /// Paste in "+": what's attachable on the pasteboard waits in the field.
     private func pasteMedia(_ providers: [NSItemProvider]) {
-        for provider in providers where PickedMedia.canLoad(from: provider) {
-            conversation.sendAttachment(unreadable: String(localized: "Xenia couldn’t read what you pasted.")) {
-                let picked = try await PickedMedia.load(from: provider)
-                defer { picked.remove() }
-                return try await AttachmentMaker.fromFile(picked.url)
-            }
-        }
+        conversation.staged.stage(providers)
     }
     #endif
 }
@@ -371,8 +388,12 @@ private struct AttachMenu: View {
     @Binding var showingPhotos: Bool
     @Binding var showingFiles: Bool
     @Binding var creatingPoll: Bool
+    /// Set when "+" is tapped on a server that takes no files, to say so.
+    @Binding var filesUnavailable: Bool
+    let attachments: Bool
+    let polls: Bool
     let camera: (() -> Void)?
-    /// Sends the photos or videos on the pasteboard. The field itself only takes text.
+    /// Stages the photos and files on the pasteboard.
     let paste: (([NSItemProvider]) -> Void)?
 
     #if os(iOS)
@@ -381,31 +402,12 @@ private struct AttachMenu: View {
     #endif
 
     var body: some View {
-        Menu {
-            if let camera {
-                Button("Camera", systemImage: "camera", action: camera)
+        Group {
+            if attachments || polls {
+                picker
+            } else {
+                Button { filesUnavailable = true } label: { plus }
             }
-            Button("Photos & Videos", systemImage: "photo.on.rectangle") { showingPhotos = true }
-            Button("Files", systemImage: "folder") { showingFiles = true }
-            Button("Poll", systemImage: "chart.bar") { creatingPoll = true }
-            #if os(iOS)
-            if canPaste, let paste {
-                Section {
-                    // The system's own Paste: tapping it is consent, so iOS never asks to allow it.
-                    PasteButton(supportedContentTypes: [.image, .movie]) { providers in
-                        Task { @MainActor in paste(providers) }
-                    }
-                }
-            }
-            #endif
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: glyph, weight: .semibold))
-                .frame(width: side, height: side)
-                .contentShape(.circle)
-                #if os(iOS)
-                .fullSizeTarget(side)
-                #endif
         }
         .menuIndicator(.hidden)
         .buttonStyle(.plain)
@@ -418,13 +420,57 @@ private struct AttachMenu: View {
         #if os(iOS)
         // Asking whether there's a photo doesn't read it, so nothing shows the paste banner.
         .task(id: scenePhase) {
-            canPaste = PickedMedia.isOnPasteboard
+            canPaste = Self.hasAttachable
             guard scenePhase == .active else { return }
             for await _ in NotificationCenter.default.notifications(named: UIPasteboard.changedNotification) {
-                canPaste = PickedMedia.isOnPasteboard
+                canPaste = Self.hasAttachable
             }
         }
         #endif
+    }
+
+    private var picker: some View {
+        Menu {
+            if attachments, let camera {
+                Button("Camera", systemImage: "camera", action: camera)
+            }
+            if attachments {
+                Button("Photos & Videos", systemImage: "photo.on.rectangle") { showingPhotos = true }
+                Button("Files", systemImage: "folder") { showingFiles = true }
+            }
+            if polls {
+                Button("Poll", systemImage: "chart.bar.xaxis") { creatingPoll = true }
+            }
+            #if os(iOS)
+            if attachments, canPaste, let paste {
+                Section {
+                    // The system's own Paste: tapping it is consent, so iOS never asks to allow it.
+                    PasteButton(supportedContentTypes: [.item]) { providers in
+                        Task { @MainActor in paste(providers) }
+                    }
+                }
+            }
+            #endif
+        } label: {
+            plus
+        }
+    }
+
+    #if os(iOS)
+    /// A photo, video or file was copied. Asking reads nothing, so iOS shows no paste banner.
+    private static var hasAttachable: Bool {
+        PastePlan(UIPasteboard.general.types(forItemSet: nil) ?? []).attaches
+    }
+    #endif
+
+    private var plus: some View {
+        Image(systemName: "plus")
+            .font(.system(size: glyph, weight: .semibold))
+            .frame(width: side, height: side)
+            .contentShape(.circle)
+            #if os(iOS)
+            .fullSizeTarget(side)
+            #endif
     }
 
     private var side: CGFloat {
