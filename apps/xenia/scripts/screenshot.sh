@@ -2,6 +2,7 @@
 # Screenshots of the Linux app in light and dark, on a virtual display of its own.
 #
 #   apps/xenia/scripts/screenshot.sh [out-dir] [seconds-to-settle]
+#   XENIA_GALLERY=1 apps/xenia/scripts/screenshot.sh     # the `ui` gallery instead of the app
 #
 # Needs Xvfb, ImageMagick (`import`, `convert`), dbus-run-session and gnome-keyring (apt: xvfb imagemagick
 # dbus-x11 gnome-keyring). The app runs with a throwaway home: its own data folders, a keyring
@@ -13,6 +14,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 out="${1:-$repo/target/screenshots}"
 settle="${2:-6}"
+name="xenia"
+[ -n "${XENIA_GALLERY:-}" ] && name="xenia-gallery"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 
@@ -39,10 +42,10 @@ shoot() {
       import -display "$DISPLAY" -window root png:- | convert - -bordercolor black -border 1 -trim +repage "$3"
       kill "$app" 2>/dev/null || true
       wait "$app" 2>/dev/null || true
-    ' _ "$binary" "$settle" "$out/xenia-$scheme.png"
+    ' _ "$binary" "$settle" "$out/$name-$scheme.png"
   kill "$xvfb" 2>/dev/null || true
   rm -rf "$home"
-  echo "$out/xenia-$scheme.png"
+  echo "$out/$name-$scheme.png"
 }
 
 shoot light 0
