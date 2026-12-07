@@ -18,10 +18,28 @@ fn main() -> impl std::process::Termination {
             title: "Xenia".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: xenia_app::platform::APP_ID.to_owned(),
-            size: (480, 640),
+            size: window_size(),
             ..Default::default()
         },
     )
+}
+
+/// The window's first size. Debug builds take `XENIA_WINDOW_SIZE` (`390x844`), for screenshots
+/// (`scripts/demo.sh --size`).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn window_size() -> (i32, i32) {
+    const DEFAULT: (i32, i32) = (480, 640);
+    if !cfg!(debug_assertions) {
+        return DEFAULT;
+    }
+    std::env::var("XENIA_WINDOW_SIZE")
+        .ok()
+        .and_then(|size| {
+            let (w, h) = size.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .filter(|&(w, h)| (200..=8192).contains(&w) && (200..=8192).contains(&h))
+        .unwrap_or(DEFAULT)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

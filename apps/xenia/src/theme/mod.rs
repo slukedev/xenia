@@ -100,7 +100,19 @@ pub fn contrast() -> bool {
 
 /// Draws the app with its native dialect's tokens. Call once from the root component.
 pub fn install() {
+    #[cfg(debug_assertions)]
+    if let Some(forced) = forced_platform() {
+        global::<Look>().update(|l| l.platform = l.platform.or(Some(forced)));
+    }
     apply(global::<Look>().get_untracked());
+}
+
+/// Debug builds only: `XENIA_PLATFORM` (`ios`, `macos`, `android`, `windows`, `gnome`) draws
+/// another platform's dialect, for screenshots (`scripts/demo.sh --platform`).
+#[cfg(debug_assertions)]
+fn forced_platform() -> Option<Platform> {
+    let name = std::env::var("XENIA_PLATFORM").ok()?;
+    Platform::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(&name))
 }
 
 /// Turns the Increase Contrast overlay on or off. NSH 0.8 reports no system contrast setting,

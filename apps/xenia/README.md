@@ -22,6 +22,35 @@ over D-Bus, so a session needs GNOME Keyring or KWallet running; without one the
 `scripts/screenshot.sh` needs `xvfb`, `imagemagick`, `dbus-x11` and `gnome-keyring`; it runs the app with a
 throwaway home and keyring.
 
+## Demo data (Linux)
+
+`scripts/demo.sh` runs the app signed in to test accounts on local servers, with realistic conversations, on a
+virtual display of its own:
+
+```sh
+scripts/demo.sh --screenshot list-dark --appearance dark                    # target/screenshots/list-dark.png
+scripts/demo.sh --screenshot list-ios --platform ios --size 390x844         # iOS look at phone size
+scripts/demo.sh                                                             # keeps running; prints the display
+scripts/demo.sh --servers                                                   # only start and seed the servers
+```
+
+Options: `--size WxH` (default 1280x800), `--appearance light|dark`, `--platform ios|macos|android|windows|gnome`,
+`--settle SECONDS` before the screenshot (default 8), `--fresh` to sign in again from scratch.
+
+The first run starts Synapse on `localhost:8008` (`scripts/dev/homeserver.sh`) and, when `../quark` is built (see
+the repository's README, "XMPP"), Quark on `localhost:5222`. It seeds both once: the Matrix rooms and DMs of
+`scripts/dev/seed-homeserver.mjs`, six years of "Family" history, then photos, files, replies, reactions, edits, a
+poll, pins and unread state (`scripts/demo-seed.mjs`), and a few XMPP chats and a group
+(`scripts/demo-seed-xmpp.mjs`). Then `examples/demo_sign_in.rs` signs a template home in to `@luke:localhost`
+and `luke@localhost` through the core's own sign-in. It runs in debug builds only and refuses any server that
+isn't this machine. Quark's certificate comes from a CA made for the demo, which only the demo's processes trust
+(`SSL_CERT_FILE`); nothing skips certificate checks.
+
+Each launch copies the template into a throwaway home, keyring and data folders, so runs can overlap. Debug builds
+read `XENIA_PLATFORM` (the look, as `--platform`) and `XENIA_WINDOW_SIZE` (`390x844`). State lives in
+`target/demo` (`XENIA_DEMO_DIR`), Synapse in `~/.cache/matrix-client/synapse`; delete them to start over. Logs,
+including the app's, are in `target/demo/logs`.
+
 ## Android
 
 `nsh run --target android` needs a JDK 17, the Android SDK and NDK (`ANDROID_HOME`, `ANDROID_NDK_HOME`), the Rust
