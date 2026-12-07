@@ -146,10 +146,10 @@ impl IntoElement for ListRow {
         let swipes = p.is_mobile() && !(self.swipe_leading.is_empty() && self.swipe_trailing.is_empty());
         let leading_actions = self.swipe_leading.clone();
         let trailing_actions = self.swipe_trailing.clone();
-        let content = row_content(&mut self, p);
         let surface = self.surface;
         let selected = self.selected.clone();
         let is_selected = move || selected.as_ref().is_some_and(|s| s());
+        let content = row_content(&mut self, p, Rc::new(is_selected.clone()));
         let windows_pill = p == Platform::Windows && self.selected.is_some();
         let title = self.title.clone();
         let base = nsh_base::button()
@@ -197,8 +197,16 @@ impl IntoElement for ListRow {
     }
 }
 
-fn row_content(row: &mut ListRow, p: Platform) -> impl IntoElement + use<> {
+fn row_content(row: &mut ListRow, p: Platform, selected: Rc<dyn Fn() -> bool>) -> impl IntoElement + use<> {
     let title = row.title.clone();
+    // The Mac's selection is a solid accent: what's quiet beside the title goes light on it too.
+    let secondary = move || {
+        if p == Platform::MacOs && selected() {
+            color(Role::SelectionForeground).opacity(0.8)
+        } else {
+            color(Role::MutedForeground)
+        }
+    };
     let destructive = row.destructive;
     let margin = untracked(metrics).margin;
     view()
@@ -222,19 +230,18 @@ fn row_content(row: &mut ListRow, p: Platform) -> impl IntoElement + use<> {
                         .when(destructive, |t| t.text_color(tone(Role::Destructive))),
                 )
                 .child(row.subtitle.clone().map(|subtitle| {
-                    text(move || subtitle())
-                        .typeset(TextRole::Subhead)
-                        .text_color(tone(Role::MutedForeground))
-                        .number_of_lines(2)
+                    let secondary = secondary.clone();
+                    text(move || subtitle()).typeset(TextRole::Subhead).text_color(secondary).number_of_lines(2)
                 })),
         )
         .child(row.detail.clone().map(|detail| {
-            text(detail).typeset(TextRole::Body).text_color(tone(Role::MutedForeground)).number_of_lines(1)
+            let secondary = secondary.clone();
+            text(detail).typeset(TextRole::Body).text_color(secondary).number_of_lines(1)
         }))
         .child(row.trailing.take())
-        .child(row.chevron.then(|| {
-            view().text_color(tone(Role::MutedForeground)).opacity(0.6).child(icon(disclosure(), IconSize::Inline))
-        }))
+        .child(
+            row.chevron.then(|| view().text_color(secondary).opacity(0.6).child(icon(disclosure(), IconSize::Inline))),
+        )
 }
 
 /// A row that follows a horizontal drag to reveal its actions, then springs open or closed

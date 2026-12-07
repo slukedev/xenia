@@ -6,6 +6,8 @@ use nsh_core::prelude::*;
 use xenia_core::{AccountId, ConversationRef, ConversationSummary, Scope};
 
 use crate::engine::{AppStore, ListSource};
+use crate::screens::accounts::AccountRoute;
+use crate::screens::compose::Opening;
 
 /// A page pushed over the list in the compact stack.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -63,6 +65,12 @@ pub struct Nav {
     pub details: Signal<bool>,
     /// Signing this account in again.
     pub signing_in: Signal<Option<AccountId>>,
+    /// New Message (or New Group) over the app.
+    pub composing: Signal<Option<Opening>>,
+    /// Adding an account over the app.
+    pub adding_account: Signal<bool>,
+    /// The page Add Account opens on.
+    pub account_route: Signal<AccountRoute>,
     /// Asks before leaving this conversation.
     pub leaving: Signal<Option<ConversationSummary>>,
     /// Find in the list takes the keyboard (Cmd F).
@@ -86,6 +94,9 @@ impl Nav {
             archive: signal(false),
             details: signal(false),
             signing_in: signal(None),
+            composing: signal(None),
+            adding_account: signal(false),
+            account_route: signal(AccountRoute::Choose),
             leaving: signal(None),
             find: signal(0),
             pane_collapsed: signal(false),
@@ -122,15 +133,35 @@ impl Nav {
         self.routes.set(kept);
     }
 
-    /// New Message: search, where people found start a chat (the palette on wide windows, the
-    /// search page on phones).
+    /// Add Account, opening on `route` (Matrix or XMPP first, or a form a link asked for).
+    pub fn add_account(&self, route: AccountRoute) {
+        self.account_route.set(route);
+        self.adding_account.set(true);
+    }
+
+    /// New Message, from the account the list shows when it shows one.
     pub fn new_message(&self) {
-        if horizontal_size_class() == SizeClass::Compact {
-            if !self.routes.with_untracked(|r| r.last() == Some(&Route::Search)) {
-                self.push(Route::Search);
-            }
-        } else {
-            self.palette.set(true);
+        self.compose(false);
+    }
+
+    /// New Group: one person still makes a group.
+    pub fn new_group(&self) {
+        self.compose(true);
+    }
+
+    fn compose(&self, as_group: bool) {
+        let from = match self.page.get_untracked().source {
+            ListSource::Account(id) => Some(id),
+            _ => None,
+        };
+        self.composing.set(Some(Opening { as_group, from, ..Opening::default() }));
+    }
+
+    /// New Message ended: opens what it started or found, or nothing when it was cancelled.
+    pub fn composed(&self, conversation: Option<ConversationRef>) {
+        self.composing.set(None);
+        if let Some(conversation) = conversation {
+            self.open(conversation, horizontal_size_class() == SizeClass::Compact);
         }
     }
 

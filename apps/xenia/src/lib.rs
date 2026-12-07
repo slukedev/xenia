@@ -47,17 +47,22 @@ pub fn root(store: AppStore) -> impl IntoElement {
     integrations::start(store);
     // One declaration everywhere: off the desktops `window()` shows its content in the app's
     // one surface. On the desktops the app draws its own title row.
-    app_window().id("main").attributes(main_window_attributes()).content(move || {
-        view().flex_1().child(shell::content(store)).child(
-            view()
-                .absolute()
-                .bottom(px(16.0))
-                .pb_safe_area()
-                .left(px(0.0))
-                .right(px(0.0))
-                .items_center()
-                .child(ui::toaster()),
-        )
+    integrations::main_window().attributes(main_window_attributes()).content(move || {
+        view()
+            .flex_1()
+            .child(shell::content(store))
+            .child(screens::compose::launch_preview())
+            .child(integrations::prompts())
+            .child(
+                view()
+                    .absolute()
+                    .bottom(px(16.0))
+                    .pb_safe_area()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .items_center()
+                    .child(ui::toaster()),
+            )
     })
 }
 

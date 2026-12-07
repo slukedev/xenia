@@ -176,6 +176,12 @@ pub fn prepare(update: TimelineUpdate, previous: &mut Previous, clock: Clock, to
         seen.insert(id, (row, Arc::clone(&item)));
         rows.push(item);
     }
+    // The day comes first, then where I stopped reading inside it.
+    for i in 1..rows.len() {
+        if matches!(rows[i - 1].kind, RowKind::ReadMarker) && matches!(rows[i].kind, RowKind::Day { .. }) {
+            rows.swap(i - 1, i);
+        }
+    }
     previous.newest = rows.last().map(|r| r.id.clone());
     previous.rows = seen;
     previous.started |= update.is_ready;
@@ -461,6 +467,21 @@ mod tests {
         let second = prepare(update(vec![a, b, c]), &mut previous, Clock::default(), today);
         assert!(!second.rows[0].arriving, "older history doesn't animate");
         assert!(second.rows[2].arriving);
+    }
+
+    #[test]
+    fn the_day_comes_before_new_messages() {
+        let mut previous = Previous::default();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap_or_default();
+        let rows = vec![
+            fixtures::text_row("a", "Maya", "Earlier", false),
+            TimelineRow::ReadMarker { id: "marker".into() },
+            TimelineRow::Header { id: "header:b".into(), timestamp_ms: 0 },
+            fixtures::text_row("b", "Maya", "New", false),
+        ];
+        let prepared = prepare(update(rows), &mut previous, Clock::default(), today);
+        let ids: Vec<&str> = prepared.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["a", "header:b", "marker", "b"]);
     }
 
     #[test]

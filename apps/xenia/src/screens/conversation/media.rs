@@ -146,29 +146,6 @@ pub fn load_picture(account: AccountId, source: String, w_px: u32, h_px: u32, fo
     });
 }
 
-/// An avatar's picture, loaded once per address and size.
-pub fn avatar_picture(account: AccountId, url: Option<String>, points: f32) -> Signal<Option<ImageSrc>> {
-    let shown = signal(None);
-    let Some(url) = url else { return shown };
-    let size_px = (points * 3.0) as u32;
-    let key = format!("avatar:{url}@{size_px}");
-    if let Some(src) = cached(&key) {
-        shown.set(Some(src));
-        return shown;
-    }
-    let store = crate::engine::app_store();
-    let reply = store.call_for(account.clone(), move |m| async move { m.load_avatar(account, url, size_px).await });
-    spawn(async move {
-        let Ok(bytes) = reply.await else { return };
-        if let Ok(Some((w, h, px))) = blocking(move || decode(&bytes, size_px)).await {
-            let src = ImageSrc::rgba(w, h, px);
-            remember(key, src.clone());
-            shown.set(Some(src));
-        }
-    });
-    shown
-}
-
 /// The size a photo shows at in the timeline, keeping its shape within sensible bounds.
 pub fn fitted_size(width: u32, height: u32) -> (f32, f32) {
     let max_w = if untracked(platform).is_mobile() { 240.0 } else { 300.0 };

@@ -7,7 +7,8 @@ use nsh_core::prelude::*;
 use xenia_core::{AccountId, AccountInfo};
 
 use super::{Pane, SettingsNav, SettingsRoute, organize};
-use crate::engine::{AppStore, AppearanceChoice, app_store};
+use crate::engine::{AppStore, AppearanceChoice, AvatarSource, app_store};
+use crate::integrations::{login_item, notifications as notify};
 use crate::screens::accounts::{AccountRoute, copy};
 use crate::theme::{
     Ease, MotionDuration, Moves, Platform, Role, TextRole, Typeset, metrics, motion_tokens, platform, tone,
@@ -94,6 +95,7 @@ pub fn account_avatar(account: &AccountInfo, size: AvatarSize) -> AnyElement {
     avatar(account.title.clone())
         .size(size)
         .color(account.color as usize)
+        .source(AvatarSource::of_account(account))
         .badge(symbol.map(|icon| AccountBadge { icon, color: account.color as usize }))
         .into_element()
 }
@@ -274,6 +276,31 @@ fn notification_groups() -> Vec<AnyElement> {
             ],
         )
         .into_element(),
+        login_item_group(),
+        when(
+            move || permission.get() == Some(NotificationPermission::Granted),
+            || {
+                let previews: Footer = Rc::new(|| {
+                    if notify::preferences().show_previews {
+                        "Show the sender and message.".into()
+                    } else {
+                        "Show “New Message” only.".into()
+                    }
+                });
+                group(
+                    None,
+                    Some(previews),
+                    vec![
+                        control_row(
+                            "Show Previews",
+                            switch(|| notify::preferences().show_previews, "Show Previews", notify::set_show_previews),
+                        ),
+                        control_row("Sounds", switch(|| notify::preferences().sounds, "Sounds", notify::set_sounds)),
+                    ],
+                )
+            },
+        )
+        .into_element(),
         group(
             None,
             Some(rooms),
@@ -289,6 +316,44 @@ fn notification_groups() -> Vec<AnyElement> {
         )
         .into_element(),
     ]
+}
+
+/// Open at Login, on the desktops that have it: the system's answer, read each time the page
+/// shows.
+fn login_item_group() -> AnyElement {
+    if untracked(platform).is_mobile() || !login_item::is_available() {
+        return view().into_element();
+    }
+    let on = signal(false);
+    let failed: Signal<Option<SharedString>> = signal(None);
+    spawn(async move {
+        on.set(login_item::is_enabled().await);
+    });
+    let footer: Footer = Rc::new(move || {
+        failed.get().unwrap_or_else(|| "Xenia notifies you only while it’s open, even with no windows.".into())
+    });
+    group(
+        None,
+        Some(footer),
+        vec![control_row(
+            "Open at Login",
+            switch(
+                move || on.get(),
+                "Open at Login",
+                move |next| {
+                    on.set(next);
+                    spawn(async move {
+                        match login_item::set_enabled(next).await {
+                            Ok(()) => failed.set(None),
+                            Err(error) => failed.set(Some(error.to_string().into())),
+                        }
+                        on.set(login_item::is_enabled().await);
+                    });
+                },
+            ),
+        )],
+    )
+    .into_element()
 }
 
 // MARK: Privacy and conversations

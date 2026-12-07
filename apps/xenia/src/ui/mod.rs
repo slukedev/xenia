@@ -14,6 +14,7 @@ mod conversation_row;
 mod feedback;
 mod field;
 mod form;
+mod header_fields;
 mod lifted;
 mod list;
 mod message_field;
@@ -46,6 +47,7 @@ pub use form::{
     Footer, code_well, content_row, control_row, control_row_with, group, hero, hero_tile, row_icon, settings_page,
     status_line, swatch_picker, symbol_picker, value_row,
 };
+pub use header_fields::{bare_input, header_margin, header_row, token};
 pub use icons::{Icon, IconSize, disclosure, icon, icon_filled, icon_points, icon_when};
 pub use lifted::{Backdrop, lifted};
 pub use list::{ListRow, SwipeAction, divider, grouped_background, list_row, row, section};

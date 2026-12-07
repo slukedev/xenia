@@ -27,7 +27,7 @@ pub use composer::Composer;
 pub use details::conversation_details;
 pub use model::{Backend, CoreBackend, Feed, Timeline};
 
-use crate::engine::{AppStore, app_store};
+use crate::engine::{AppStore, AvatarSource, app_store};
 use crate::theme::{
     Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, corner, enter_motion, metrics,
     motion_tokens, platform, tone,
@@ -65,7 +65,16 @@ pub struct Ctx {
     pub pending_link: Signal<Option<String>>,
     pub thread: Signal<Option<String>>,
     pub details: Signal<bool>,
+    /// How far a sideways swipe has pulled the timeline (0 to `-REVEAL_WIDTH`), bringing the
+    /// times and read faces waiting past the trailing edge into view, as in Messages.
+    pub reveal: AnimatedValue,
+    /// `reveal` held within its range, which message rows move by.
+    pub shift: AnimatedNode,
 }
+
+/// How far the times and read faces wait past the trailing edge (the SwiftUI app's
+/// `revealWidth`).
+pub const REVEAL_WIDTH: f32 = 96.0;
 
 impl Ctx {
     /// A conversation's state around `backend`, which sends its updates to `timeline`.
@@ -78,6 +87,7 @@ impl Ctx {
     ) -> Self {
         let summary = untracked(|| store.conversation(&conversation));
         let caps = untracked(|| store.account(&conversation.account_id)).map(|a| a.capabilities);
+        let reveal = animated_value(0.0);
         Self {
             store,
             is_group: summary.as_ref().is_none_or(|s| !s.is_dm),
@@ -103,6 +113,8 @@ impl Ctx {
             pending_link: signal(None),
             thread: signal(None),
             details: signal(false),
+            reveal,
+            shift: reveal.interpolate(&[-REVEAL_WIDTH, 0.0], &[-REVEAL_WIDTH, 0.0]),
         }
     }
 
@@ -173,19 +185,25 @@ pub fn conversation_header_title(conversation: ConversationRef) -> impl IntoElem
     let name =
         move || -> SharedString { summary.with(|s| s.as_ref().map(|s| s.name.clone()).unwrap_or_default()).into() };
     let face = dynamic(move || {
-        let (seed, room, color) = summary.with(|s| {
-            s.as_ref().map_or((String::new(), false, 0), |s| {
-                (s.name.clone(), !s.is_dm && !s.is_direct, crate::theme::person_index(&s.avatar_seed))
+        let (seed, room, color, source) = summary.with(|s| {
+            s.as_ref().map_or((String::new(), false, 0, None), |s| {
+                (
+                    s.name.clone(),
+                    !s.is_dm && !s.is_direct,
+                    crate::theme::person_index(&s.avatar_seed),
+                    AvatarSource::of_conversation(s),
+                )
             })
         });
         untracked(move || {
-            let mut face = avatar(seed).kind(if room { AvatarKind::Room } else { AvatarKind::Person }).size(
-                AvatarSize::Points(match p {
+            let mut face = avatar(seed)
+                .kind(if room { AvatarKind::Room } else { AvatarKind::Person })
+                .size(AvatarSize::Points(match p {
                     Platform::Ios => 28.0,
                     Platform::Android => 40.0,
                     _ => 28.0,
-                }),
-            );
+                }))
+                .source(source);
             if room {
                 face = face.color(color);
             }
@@ -386,10 +404,12 @@ fn title_bar(ctx: &Ctx) -> AnyElement {
     let group = ctx.is_group;
     let color_ref = ctx.conversation.clone();
     let face = dynamic(move || {
+        let summary = store.conversation(&color_ref);
         let face = avatar(seed())
             .kind(if group { AvatarKind::Room } else { AvatarKind::Person })
-            .size(AvatarSize::Points(if p.is_mobile() { 32.0 } else { 28.0 }));
-        match store.conversation(&color_ref).filter(|_| group) {
+            .size(AvatarSize::Points(if p.is_mobile() { 32.0 } else { 28.0 }))
+            .source(summary.as_ref().and_then(AvatarSource::of_conversation));
+        match summary.filter(|_| group) {
             Some(s) => face.color(crate::theme::person_index(&s.avatar_seed)),
             None => face,
         }
@@ -447,8 +467,53 @@ fn timeline_list(ctx: &Ctx) -> impl IntoElement {
     .flex_1()
     .label("Messages");
     let _ = (p, m);
+    let reveal = ctx.reveal;
+    let settle = move || {
+        let m = untracked(motion_tokens);
+        match m.structure_spring() {
+            Some(spring) if !m.reduced => {
+                reveal.spring(0.0, spring);
+            }
+            _ => {
+                reveal.timing(0.0, m.ms(MotionDuration::Base), m.easing(Ease::Move));
+            }
+        }
+    };
+    // A touchpad's sideways scroll pulls the times in as a finger's drag does; they go back a
+    // moment after it stops.
+    let pulled = Rc::new(std::cell::Cell::new((0.0_f32, 0_u64)));
+    let on_wheel = move |e: &WheelEvent| {
+        let (dx, dy) = match e.delta {
+            WheelDelta::Points(d) => (d.x.0, d.y.0),
+            WheelDelta::Lines(d) => (d.x * 40.0, d.y * 40.0),
+        };
+        if dx.abs() <= dy.abs() {
+            return;
+        }
+        let (at, generation) = pulled.get();
+        let at = (at - dx).clamp(-REVEAL_WIDTH, 0.0);
+        pulled.set((at, generation + 1));
+        reveal.set(at);
+        let pulled = pulled.clone();
+        spawn(async move {
+            timer(std::time::Duration::from_millis(260)).await;
+            if pulled.get().1 == generation + 1 {
+                pulled.set((0.0, generation + 1));
+                settle();
+            }
+        });
+    };
     view()
         .flex_1()
+        .pan_values(Some(&reveal), None)
+        .pan_activation(PanActivation {
+            active_offset_x: Some(px(12.0)),
+            fail_offset_y: Some(px(10.0)),
+            direction: Some(PanDirection::Left),
+            ..PanActivation::default()
+        })
+        .on_pan_end(move |_: &PanEvent| settle())
+        .on_wheel(on_wheel)
         .child(when(move || !ready(), || view().flex_1().items_center().justify_center().child(spinner(IconSize::Bar))))
         .child(when(ready, move || list.clone()))
 }

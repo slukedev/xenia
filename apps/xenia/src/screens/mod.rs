@@ -2,6 +2,7 @@
 //! (`crate::shell`) mounts them.
 
 pub mod accounts;
+pub mod compose;
 pub mod conversation;
 pub mod lists;
 pub mod search;

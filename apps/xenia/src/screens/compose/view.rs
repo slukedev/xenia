@@ -10,7 +10,6 @@ use nsh_core::prelude::*;
 use xenia_core::{AccountInfo, ConversationRef, XeniaError};
 
 use super::model::{Compose, Recipient, Start};
-use super::parts::{bare_input, header_row, margin, token};
 use super::services::Services;
 use super::{Opening, copy};
 use crate::engine::{ActionError, AvatarSource};
@@ -19,8 +18,8 @@ use crate::theme::{
     platform, tone,
 };
 use crate::ui::{
-    AvatarSize, ButtonVariant, Icon, IconSize, Size, avatar, button, divider, empty_state, icon_button, list_row,
-    message_input, select, spinner,
+    AvatarSize, ButtonVariant, Icon, IconSize, Size, avatar, bare_input, button, divider, empty_state, header_margin,
+    header_row, icon_button, list_row, message_input, select, spinner, token,
 };
 
 /// Typing settles this long before the directory is asked, and the To line before an existing
@@ -354,7 +353,19 @@ fn body(ctx: &Ctx, title: &'static str) -> AnyElement {
         .child(bar(ctx, title))
         .child(dynamic(move || {
             if none.get() {
-                return empty_state(Icon::PersonAdd, copy::NO_ACCOUNTS, Some(copy::NO_ACCOUNTS_BODY.into()), None)
+                // In the app, Add Account ends New Message and opens the account flow.
+                let add = use_context::<crate::shell::Nav>().map(|nav| {
+                    let ctx = page_ctx.clone();
+                    button()
+                        .label(copy::ADD_ACCOUNT)
+                        .variant(ButtonVariant::Primary)
+                        .on_press(move || {
+                            ctx.cancel();
+                            nav.adding_account.set(true);
+                        })
+                        .into_element()
+                });
+                return empty_state(Icon::PersonAdd, copy::NO_ACCOUNTS, Some(copy::NO_ACCOUNTS_BODY.into()), add)
                     .into_element();
             }
             let ctx = page_ctx.clone();
@@ -472,17 +483,18 @@ fn header(ctx: &Ctx) -> AnyElement {
     let state = ctx.state;
     let shows_from = state.with_untracked(Compose::shows_from);
     view()
-        .child(
-            shows_from.then(|| {
-                view().child(header_row(copy::FROM, from_chooser(ctx))).child(divider(margin())).into_element()
-            }),
-        )
+        .child(shows_from.then(|| {
+            view().child(header_row(copy::FROM, from_chooser(ctx))).child(divider(header_margin())).into_element()
+        }))
         .child(header_row(copy::TO, to_line(ctx)))
         .child(when(move || state.with(Compose::shows_group_name), {
             let ctx = ctx.clone();
             move || {
                 let fade = motion().entering(enter_motion(MotionDuration::Base, 0.0, false));
-                view().bind_motion(&fade).child(divider(margin())).child(header_row(copy::NAME, name_field(&ctx)))
+                view()
+                    .bind_motion(&fade)
+                    .child(divider(header_margin()))
+                    .child(header_row(copy::NAME, name_field(&ctx)))
             }
         }))
         .into_element()
@@ -647,7 +659,7 @@ fn below(ctx: &Ctx) -> AnyElement {
                             .bind_motion(&fade)
                             .typeset(TextRole::Footnote)
                             .text_color(tone(Role::MutedForeground))
-                            .px(px(margin()))
+                            .px(px(header_margin()))
                             .py_3()
                             .accessibility_live_region(|| nsh_core::LiveRegion::Polite)
                     },

@@ -10,7 +10,7 @@ use xenia_core::{Attachment, ComposedMessage, Member, MentionRef, compose_messag
 
 use super::Ctx;
 use super::prep::MessageItem;
-use crate::engine::ActionError;
+use crate::engine::{ActionError, AvatarSource};
 use crate::theme::{
     Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, corner, enter_motion, metrics,
     motion_tokens, platform, tone,
@@ -815,10 +815,12 @@ fn account_label(ctx: &Ctx) -> impl IntoElement {
 
 fn mention_list(ctx: &Ctx, shown: Memo<Vec<Member>>) -> impl IntoElement {
     let pick_ctx = ctx.clone();
+    let account = ctx.conversation.account_id.clone();
     when(
         move || shown.with(|s| !s.is_empty()),
         move || {
             let pick_ctx = pick_ctx.clone();
+            let account = account.clone();
             view()
                 .rounded(corner(RadiusRole::Popup))
                 .bg(tone(Role::Popover))
@@ -844,7 +846,11 @@ fn mention_list(ctx: &Ctx, shown: Memo<Vec<Member>>) -> impl IntoElement {
                             .moves_colors(MotionDuration::Instant, Ease::Move)
                             .role(AccessibilityRole::Button)
                             .on_press(move || insert_mention(&ctx, &chosen))
-                            .child(avatar(member.name.clone()).size(crate::ui::AvatarSize::Points(24.0)))
+                            .child(
+                                avatar(member.name.clone())
+                                    .size(crate::ui::AvatarSize::Points(24.0))
+                                    .source(AvatarSource::new(&account, member.avatar_url.as_deref())),
+                            )
                             .child(text(member.name.clone()).typeset(TextRole::Body).number_of_lines(1).flex_1())
                             .child(
                                 text(member.user_id.clone())

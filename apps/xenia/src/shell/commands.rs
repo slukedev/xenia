@@ -17,6 +17,7 @@ use crate::theme::{Platform, platform};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     NewMessage,
+    NewGroup,
     SearchEverything,
     Find,
     Settings,
@@ -43,6 +44,7 @@ impl Command {
     pub fn keystroke_on(self, apple: bool) -> Option<&'static str> {
         Some(match self {
             Command::NewMessage => "mod+n",
+            Command::NewGroup => "shift+mod+n",
             Command::SearchEverything => "mod+k",
             Command::Find => "mod+f",
             Command::Settings => "mod+,",
@@ -90,6 +92,7 @@ pub fn run(store: AppStore, nav: Nav, command: Command) {
     let target = open.map(|summary| actions::Target::of(store, summary));
     match command {
         Command::NewMessage => nav.new_message(),
+        Command::NewGroup => nav.new_group(),
         Command::SearchEverything | Command::Find => {
             if compact() {
                 nav.push(Route::Search);
@@ -138,6 +141,7 @@ pub fn install(store: AppStore, nav: Nav) {
     } else {
         for command in [
             Command::NewMessage,
+            Command::NewGroup,
             Command::SearchEverything,
             Command::Find,
             Command::Settings,
@@ -189,12 +193,16 @@ fn menu(store: AppStore, nav: Nav, p: Platform) -> Vec<MenuItem> {
                 MenuItem::role(MenuRole::Quit),
             ],
         ));
-        bar.push(MenuItem::submenu("File", [item(store, nav, "New Message", Command::NewMessage)]));
+        bar.push(MenuItem::submenu(
+            "File",
+            [item(store, nav, "New Message", Command::NewMessage), item(store, nav, "New Group", Command::NewGroup)],
+        ));
     } else {
         bar.push(MenuItem::submenu(
             "File",
             [
                 item(store, nav, "New Message", Command::NewMessage),
+                item(store, nav, "New Group", Command::NewGroup),
                 MenuItem::separator(),
                 settings,
                 MenuItem::separator(),
@@ -274,8 +282,9 @@ mod tests {
 
     use super::Command;
 
-    const ALL: [Command; 13] = [
+    const ALL: [Command; 14] = [
         Command::NewMessage,
+        Command::NewGroup,
         Command::SearchEverything,
         Command::Find,
         Command::Settings,

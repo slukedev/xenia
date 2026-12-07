@@ -7,6 +7,7 @@ mod bridge;
 mod errors;
 mod lifecycle;
 mod lists;
+mod media;
 mod notifications;
 mod request;
 mod store;
@@ -19,6 +20,7 @@ pub use lists::{
     Directory, DirectoryChanges, ListMirror, ListSource, ListView, Lists, PendingChange, Shared, empty_list, is_plain,
     plain_query,
 };
+pub use media::{AvatarSource, decode_avatar};
 pub use request::{Latest, Reply, Ticket};
 pub use store::{AppStore, Numbered, Phase, ShownConversation, VerificationRequest, app_store};
 

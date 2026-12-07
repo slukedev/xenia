@@ -16,13 +16,10 @@ pub const OPEN: &str = "Open";
 pub const CANCEL: &str = "Cancel";
 pub const CLOSE: &str = "Close";
 pub const NO_ACCOUNTS: &str = "No Accounts";
+pub const ADD_ACCOUNT: &str = "Add Account";
 pub const NO_ACCOUNTS_BODY: &str = "Add an account to start a conversation.";
 pub const SEARCHING: &str = "Searching";
 pub const NO_GROUP_SERVICE: &str = "Your server doesn\u{2019}t host groups. Ask its administrator to turn them on.";
-
-pub fn remove(name: &str) -> String {
-    format!("Remove {name}")
-}
 
 /// The To field's placeholder before anyone is in it.
 pub fn address_prompt(network: Network) -> &'static str {

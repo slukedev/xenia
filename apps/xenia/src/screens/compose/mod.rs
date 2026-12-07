@@ -6,7 +6,6 @@
 
 pub mod copy;
 pub mod model;
-mod parts;
 pub mod services;
 mod view;
 

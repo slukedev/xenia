@@ -6,7 +6,7 @@ use nsh_core::prelude::*;
 use xenia_core::{ConversationRef, EncryptionState, Member, NotificationMode};
 
 use super::Ctx;
-use crate::engine::{Latest, app_store};
+use crate::engine::{AvatarSource, Latest, app_store};
 use crate::theme::{Role, TextRole, Typeset, person_index, tone};
 use crate::ui::{
     AvatarKind, AvatarSize, ButtonVariant, Icon, IconSize, avatar, button, confirm, icon, list_row, row, section,
@@ -65,8 +65,10 @@ fn page(store: crate::engine::AppStore, conversation: ConversationRef, preview: 
     let face = {
         let (name, summary) = (name.clone(), summary.clone());
         move || {
-            let room = summary().filter(|s| !s.is_dm && !s.is_direct).map(|s| person_index(&s.avatar_seed));
-            let face = avatar(name()).size(AvatarSize::Points(72.0));
+            let shown = summary();
+            let source = shown.as_ref().and_then(AvatarSource::of_conversation);
+            let room = shown.filter(|s| !s.is_dm && !s.is_direct).map(|s| person_index(&s.avatar_seed));
+            let face = avatar(name()).size(AvatarSize::Points(72.0)).source(source);
             match room {
                 Some(index) => face.kind(AvatarKind::Room).color(index),
                 None => face,
@@ -208,6 +210,7 @@ fn page(store: crate::engine::AppStore, conversation: ConversationRef, preview: 
             });
         })
     };
+    let account = conversation.account_id.clone();
     let people = dynamic(move || match members.get() {
         None => view().py_4().items_center().child(spinner(IconSize::Bar)).into_element(),
         Some(Err(())) => text("Couldn\u{2019}t load the people here.")
@@ -229,8 +232,12 @@ fn page(store: crate::engine::AppStore, conversation: ConversationRef, preview: 
                         ""
                     };
                     let name = if m.is_you { format!("{} (You)", m.name) } else { m.name.clone() };
-                    let mut r = row(name)
-                        .leading(avatar(m.name.clone()).size(AvatarSize::Points(32.0)).color(person_index(&m.user_id)));
+                    let mut r = row(name).leading(
+                        avatar(m.name.clone())
+                            .size(AvatarSize::Points(32.0))
+                            .color(person_index(&m.user_id))
+                            .source(AvatarSource::new(&account, m.avatar_url.as_deref())),
+                    );
                     if !detail.is_empty() {
                         r = r.detail(detail);
                     }

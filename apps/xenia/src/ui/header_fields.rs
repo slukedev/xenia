@@ -1,17 +1,16 @@
-//! New Message's own pieces: Mail's header rows (a label in a column, then the line), the bare
-//! field they hold, and the recipient token. Drawn from theme tokens only; they belong in `ui`
-//! once its module list can take them (see the report).
+//! Mail-style header lines: a label in a column, then the line; the boxless field they hold;
+//! and the recipient token of a To line.
 
 use nsh_base::{Input, input};
 use nsh_core::prelude::*;
 
+use super::{Icon, icon_points};
 use crate::theme::{
     self, Ease, MotionDuration, Moves, Role, TextRole, Typeset, enter_motion, metrics, motion_tokens, platform, tone,
 };
-use crate::ui::{Icon, icon_points};
 
-/// The page margin of the dialect, which the header rows and the suggestions share.
-pub fn margin() -> f32 {
+/// The page margin of the dialect, which header rows and what follows them share.
+pub fn header_margin() -> f32 {
     if untracked(platform).is_mobile() { untracked(metrics).margin } else { 16.0 }
 }
 
@@ -22,7 +21,7 @@ pub fn header_row(label: &'static str, content: impl IntoElement) -> View {
         .flex_row()
         .items_start()
         .gap_2()
-        .px(px(margin()))
+        .px(px(header_margin()))
         .min_h(px(if p.is_mobile() { 44.0 } else { 40.0 }))
         .child(text(label).typeset(TextRole::Body).text_color(tone(Role::MutedForeground)).mt(px(if p.is_mobile() {
             11.0
@@ -47,8 +46,9 @@ pub fn bare_input(label: impl Into<SharedString>, placeholder: impl Into<SharedS
         .text_color(tone(Role::Foreground))
 }
 
-/// A person in the To line: a capsule tinted with the accent color, as Mail's; selected (Backspace, or a press)
-/// it fills, and offers its remove button. New ones grow in from where their words started.
+/// A person in a To line: a capsule tinted with the accent color, as Mail's; selected
+/// (Backspace, or a press) it fills, and offers its remove button, which screen readers call
+/// "Remove" and the name. New ones grow in from where their words started.
 pub fn token(
     name: impl Fn() -> SharedString + Clone + 'static,
     selected: impl Fn() -> bool + Copy + 'static,
@@ -89,7 +89,7 @@ pub fn token(
             let remove_name = remove_name.clone();
             nsh_base::button()
                 .on_press(move || remove())
-                .accessibility_label(move || Some(SharedString::from(super::copy::remove(&remove_name()))))
+                .accessibility_label(move || Some(SharedString::from(format!("Remove {}", remove_name()))))
                 .hit_slop(EdgeInsets::all(px(10.0)))
                 .size(px(20.0))
                 .rounded_full()

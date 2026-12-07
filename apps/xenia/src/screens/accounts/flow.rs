@@ -11,6 +11,7 @@ use super::create::create_form;
 use super::invite::{contact_code, invitation_form};
 use super::nav::{Stack, page};
 use super::sign_in::{matrix_form, network_tile, sign_in_again_form, xmpp_form};
+use crate::integrations::Request;
 use crate::theme::{
     MotionDuration, Platform, Role, TextRole, Typeset, enter_motion, metrics, motion_tokens, platform, tone,
 };
@@ -68,6 +69,16 @@ pub struct FlowActions {
     pub done: Rc<dyn Fn()>,
 }
 
+/// Cancel, on the first page of a flow opened on its own over a phone's app, where nothing else
+/// leads out of it.
+fn cancel(back: &Option<Rc<dyn Fn()>>, done: &Rc<dyn Fn()>) -> Vec<AnyElement> {
+    if back.is_some() || !untracked(platform).is_mobile() {
+        return Vec::new();
+    }
+    let done = done.clone();
+    vec![button().label("Cancel").variant(ButtonVariant::Plain).on_press(move || done()).into_element()]
+}
+
 /// The page for `route`.
 pub fn account_page(route: AccountRoute, actions: FlowActions) -> NavPage {
     let title = route.title();
@@ -85,7 +96,10 @@ pub fn account_page(route: AccountRoute, actions: FlowActions) -> NavPage {
                 .header_visible(false)
                 .child(welcome(Rc::new(move || push(AccountRoute::Choose))))
         }
-        AccountRoute::Choose => page(title, back, Vec::new(), false, choose(push)),
+        AccountRoute::Choose => {
+            let cancel = cancel(&back, &actions.done);
+            page(title, back, cancel, false, choose(push))
+        }
         AccountRoute::Matrix => page(title, back, Vec::new(), false, matrix_form(added)),
         AccountRoute::Xmpp => {
             let create_push = push.clone();
@@ -104,7 +118,8 @@ pub fn account_page(route: AccountRoute, actions: FlowActions) -> NavPage {
             page(title, back, Vec::new(), false, invitation_form(open))
         }
         AccountRoute::SignInAgain(account) => {
-            page(title, back, Vec::new(), false, sign_in_again_form(account, actions.done.clone()))
+            let cancel = cancel(&back, &actions.done);
+            page(title, back, cancel, false, sign_in_again_form(account, actions.done.clone()))
         }
         AccountRoute::ContactCode(account) => page(title, back, Vec::new(), false, contact_code(account)),
     }
@@ -189,13 +204,33 @@ fn choose(push: Rc<dyn Fn(AccountRoute)>) -> impl IntoElement {
 /// The first-run screen: welcome, then the add-account pages in its own stack.
 pub fn welcome_screen() -> impl IntoElement {
     let stack = Stack::new(AccountRoute::Welcome);
+    crate::integrations::on_request(move |request| {
+        let route = match request {
+            Request::AddAccount => AccountRoute::Choose,
+            Request::CreateAccount { server, invitation } => AccountRoute::Create { server, invitation },
+            Request::Show | Request::Open { .. } | Request::NewMessage => return,
+        };
+        stack.reset(AccountRoute::Welcome);
+        if route != AccountRoute::Choose {
+            stack.push(AccountRoute::Choose);
+        }
+        stack.push(route);
+    });
     flow_stack(stack, Rc::new(move || stack.reset(AccountRoute::Welcome)))
 }
 
 /// Adding an account: Matrix or XMPP, then its form. `on_done` runs once the account is added
 /// (or the flow is closed by the caller).
 pub fn add_account_flow(on_done: impl Fn() + 'static) -> impl IntoElement {
+    add_account_flow_at(AccountRoute::Choose, on_done)
+}
+
+/// Adding an account opened on `route`, with Matrix or XMPP behind it.
+pub fn add_account_flow_at(route: AccountRoute, on_done: impl Fn() + 'static) -> impl IntoElement {
     let stack = Stack::new(AccountRoute::Choose);
+    if route != AccountRoute::Choose {
+        stack.push(route);
+    }
     flow_stack(stack, Rc::new(on_done))
 }
 

@@ -24,6 +24,9 @@ pub fn host(url: &str) -> &str {
 
 /// Hands `url` to the system, if it is one Xenia opens.
 pub fn open(url: &str) {
+    if crate::integrations::open_link(url) {
+        return;
+    }
     if is_openable(url) {
         let url = url.to_owned();
         spawn(async move {

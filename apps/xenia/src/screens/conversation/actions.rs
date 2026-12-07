@@ -458,7 +458,11 @@ pub fn forward_sheet(ctx: &Ctx) -> impl IntoElement {
                         }
                         forwarding.set(None);
                     })
-                    .child(crate::ui::avatar(name.clone()).size(crate::ui::AvatarSize::Points(32.0)))
+                    .child(
+                        crate::ui::avatar(name.clone())
+                            .size(crate::ui::AvatarSize::Points(32.0))
+                            .source(crate::engine::AvatarSource::of_conversation(&c)),
+                    )
                     .child(text(name).typeset(TextRole::Body).number_of_lines(1).flex_1())
             })))
             .into_element()

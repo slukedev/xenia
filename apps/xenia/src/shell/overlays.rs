@@ -66,8 +66,39 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
         })
         .into_element()
     };
+    let add_account = if is_desktop() && !mobile {
+        app_window()
+            .id("add-account")
+            .kind(WindowKind::Dialog)
+            .parent("main")
+            .title("Add Account")
+            .default_size(size(px(460.0), px(560.0)))
+            .open(move || nav.adding_account.get())
+            .on_open_change(move |e: &OpenChange| nav.adding_account.set(e.open))
+            .content(move || {
+                mounts::add_account(nav.account_route.get_untracked(), move || nav.adding_account.set(false))
+            })
+            .into_element()
+    } else {
+        when(
+            move || nav.adding_account.get(),
+            move || {
+                let close = move || nav.adding_account.set(false);
+                modal_page("Add Account", mounts::add_account(nav.account_route.get_untracked(), close), close)
+            },
+        )
+        .into_element()
+    };
+    // New Message presents itself as each dialect does (a sheet, a dialog).
+    let compose = dynamic(move || {
+        nav.composing
+            .get()
+            .map(|opening| untracked(move || mounts::new_message(opening, move |done| nav.composed(done))))
+    });
     view()
         .child(sign_in_again)
+        .child(add_account)
+        .child(compose)
         .child(when(
             move || nav.palette.get() && !compact.get(),
             move || {

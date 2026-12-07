@@ -16,7 +16,9 @@ pub use nav::{Nav, Page, Route, nav};
 use nsh_core::prelude::*;
 
 use crate::engine::{AppStore, Phase, StartError};
+use crate::integrations::Request;
 use crate::platform::SecretsError;
+use crate::screens::accounts::AccountRoute;
 use crate::theme::{MotionDuration, Platform, Role, enter_motion, motion_tokens, tone};
 use crate::ui::{ButtonVariant, Icon, button, empty_state};
 
@@ -58,6 +60,13 @@ fn shell(store: AppStore) -> impl IntoElement {
     #[cfg(debug_assertions)]
     open_requested(store, nav);
     let compact = computed(|| horizontal_size_class() == SizeClass::Compact);
+    crate::integrations::on_request(move |request| match request {
+        Request::Open { conversation, .. } => nav.open(conversation, compact.get_untracked()),
+        Request::NewMessage => nav.new_message(),
+        Request::AddAccount => nav.add_account(AccountRoute::Choose),
+        Request::CreateAccount { server, invitation } => nav.add_account(AccountRoute::Create { server, invitation }),
+        Request::Show => {}
+    });
     view()
         .flex_1()
         .child(dynamic(move || {

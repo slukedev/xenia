@@ -12,7 +12,7 @@ use xenia_core::{ConversationRef, ConversationSummary, MessageHit};
 
 pub use model::{FoundPerson, SearchModel, matching};
 
-use crate::engine::{AppStore, app_store};
+use crate::engine::{AppStore, AvatarSource, app_store};
 use crate::screens::lists::{self, copy};
 use crate::shell::{Nav, nav};
 use crate::theme::{Role, TextRole, Typeset, person_index, platform, tone};
@@ -160,11 +160,10 @@ fn hit_row(store: AppStore, hit: &Hit) -> AnyElement {
     let (lead, title, detail): (AnyElement, AnyElement, Option<AnyElement>) = match hit {
         Hit::Conversation(c) => {
             let room = !c.is_dm && !c.is_direct;
-            let mut face = avatar(c.name.clone()).size(AvatarSize::Points(28.0)).kind(if room {
-                AvatarKind::Room
-            } else {
-                AvatarKind::Person
-            });
+            let mut face = avatar(c.name.clone())
+                .size(AvatarSize::Points(28.0))
+                .kind(if room { AvatarKind::Room } else { AvatarKind::Person })
+                .source(AvatarSource::of_conversation(c));
             if room {
                 face = face.color(person_index(&c.avatar_seed));
             }
@@ -182,7 +181,10 @@ fn hit_row(store: AppStore, hit: &Hit) -> AnyElement {
             )
         }
         Hit::Person(f) => (
-            avatar(f.person.name()).size(AvatarSize::Points(28.0)).into_element(),
+            avatar(f.person.name())
+                .size(AvatarSize::Points(28.0))
+                .source(AvatarSource::of_person(&f.account, &f.person))
+                .into_element(),
             text(f.person.name()).typeset(TextRole::Body).number_of_lines(1).into_element(),
             Some(
                 text(f.person.user_id.clone())
@@ -200,7 +202,10 @@ fn hit_row(store: AppStore, hit: &Hit) -> AnyElement {
             runs.extend(m.snippet.iter().map(|mark| (mark.text.clone(), mark.is_match)));
             let time = copy::list_time(m.timestamp_ms, untracked(locale_settings).hour_cycle.twelve_hour());
             (
-                avatar(m.sender_name.clone()).size(AvatarSize::Points(28.0)).into_element(),
+                avatar(m.sender_name.clone())
+                    .size(AvatarSize::Points(28.0))
+                    .source(AvatarSource::new(&m.account_id, m.sender_avatar_url.as_deref()))
+                    .into_element(),
                 marked_text(runs, TextRole::Body, 2).into_element(),
                 Some(
                     text(if place.is_empty() { time } else { format!("{place}, {time}") })

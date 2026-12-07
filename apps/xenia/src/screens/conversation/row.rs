@@ -7,18 +7,16 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use xenia_core::{MessageContent, SendState, SenderTrust, TextKind, ThreadSummary, UnreadKind};
 
-use super::Ctx;
 use super::actions;
 use super::media;
 use super::prep::{MessageItem, RowItem, RowKind};
 use super::rich::{OnLink, rich_text};
+use super::{Ctx, REVEAL_WIDTH};
+use crate::engine::AvatarSource;
 use crate::theme::{
-    Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, color, corner, metrics, person_index, platform,
-    tone,
+    Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, color, corner, person_index, platform, tone,
 };
-use crate::ui::{
-    Avatar, AvatarSize, Delivery, Icon, IconSize, RunPosition, avatar, icon, icon_points, message_bubble_with,
-};
+use crate::ui::{AvatarSize, Delivery, Icon, IconSize, RunPosition, avatar, icon, icon_points, message_bubble_with};
 
 pub fn row(ctx: &Ctx, item: Arc<RowItem>) -> AnyElement {
     match &item.kind {
@@ -109,13 +107,17 @@ fn start(ctx: &Ctx, at_join: bool) -> AnyElement {
         }
     };
     let seed = name.clone();
+    let summary_face = summary.clone();
     view()
         .items_center()
         .gap_2()
         .px_6()
         .pt_8()
         .pb_4()
-        .child(dynamic(move || avatar(seed()).size(AvatarSize::Points(64.0))))
+        .child(dynamic(move || {
+            let source = summary_face().as_ref().and_then(AvatarSource::of_conversation);
+            avatar(seed()).size(AvatarSize::Points(64.0)).source(source)
+        }))
         .child(text(move || SharedString::from(name())).typeset(TextRole::Headline).text_center())
         .child(
             text(move || SharedString::from(line()))
@@ -280,21 +282,16 @@ fn message_row(ctx: &Ctx, row_item: &Arc<RowItem>, item: &MessageItem) -> AnyEle
     let footer = footer(ctx, item);
     let name_color = person_index(&m.sender_id);
     let avatar_el = (!mine && ctx.is_group).then(|| {
-        let picture = media::avatar_picture(account.clone(), m.sender_avatar_url.clone(), untracked(metrics).avatar[0]);
-        let name = m.sender_name.clone();
-        dynamic(move || {
-            let a: Avatar = avatar(name.clone()).size(AvatarSize::Message).color(name_color);
-            match picture.get() {
-                Some(src) => a.src(src).into_element(),
-                None => a.into_element(),
-            }
-        })
+        avatar(m.sender_name.clone())
+            .size(AvatarSize::Message)
+            .color(name_color)
+            .source(AvatarSource::new(&account, m.sender_avatar_url.as_deref()))
+            .into_element()
     });
     let backend = ctx.backend.clone();
     let id = m.id.clone();
     let mut bubble = message_bubble_with(content, item.spoken.clone(), mine)
         .position(position(m))
-        .time(item.time.clone())
         .bare(bare)
         .quote(quote)
         .attached(attached)
@@ -311,9 +308,15 @@ fn message_row(ctx: &Ctx, row_item: &Arc<RowItem>, item: &MessageItem) -> AnyEle
         bubble = bubble.sender(m.sender_name.clone(), name_color);
     }
     let shield = trust_mark(m.sender_trust);
-    let row = view().relative().w_full().child(bubble).child(shield.map(|s| {
-        view().absolute().top(px(4.0)).when(mine, |v| v.left(px(8.0))).when(!mine, |v| v.right(px(8.0))).child(s)
-    }));
+    let row = view()
+        .relative()
+        .w_full()
+        .bind_translate_x(&ctx.shift)
+        .child(bubble)
+        .child(shield.map(|s| {
+            view().absolute().top(px(4.0)).when(mine, |v| v.left(px(8.0))).when(!mine, |v| v.right(px(8.0))).child(s)
+        }))
+        .child(revealed_detail(ctx, item));
     actions::wrap(ctx, Arc::clone(row_item), row.into_element())
 }
 
@@ -385,31 +388,71 @@ fn reactions(ctx: &Ctx, m: &xenia_core::TimelineMessage) -> AnyElement {
         .into_element()
 }
 
-fn footer(ctx: &Ctx, item: &MessageItem) -> Option<AnyElement> {
+/// The time and who has read the run, waiting past the row's trailing edge until a sideways
+/// swipe brings them in, as the SwiftUI app shows them: up to five faces, four and a count past
+/// that, or "3 of 40" in a big room.
+fn revealed_detail(ctx: &Ctx, item: &MessageItem) -> AnyElement {
+    const FACES: usize = 5;
     let m = &item.message;
-    let line = if m.is_own { status(m, ctx.is_group) } else { None };
     let seen =
-        m.seen.as_ref().filter(|s| s.read_count > 0 && ctx.is_group).map(|s| {
-            let faces = s
-                .read
-                .iter()
-                .take(3)
-                .map(|r| avatar(r.name.clone()).size(AvatarSize::Points(16.0)).color(person_index(&r.user_id)));
-            let more = s.read_count as usize - s.read.len().min(3);
+        m.seen.as_ref().filter(|s| s.read_count > 0).map(|s| -> AnyElement {
             let names = s.read.iter().map(|r| r.name.clone()).collect::<Vec<_>>().join(", ");
+            if s.others as usize > FACES {
+                return text(format!("{} of {}", s.read_count, s.others))
+                    .typeset(TextRole::Caption)
+                    .text_color(tone(Role::MutedForeground))
+                    .tabular_nums()
+                    .into_element();
+            }
+            let total = s.read_count as usize;
+            let shown = s.read.len().min(if total > FACES { FACES - 1 } else { total });
+            let faces = s.read.iter().take(shown).map(|r| {
+                view().rounded_full().border(px(1.0)).border_color(tone(Role::Background)).ml(px(-4.0)).child(
+                    avatar(r.name.clone())
+                        .size(AvatarSize::Points(16.0))
+                        .color(person_index(&r.user_id))
+                        .source(AvatarSource::new(&ctx.conversation.account_id, r.avatar_url.as_deref())),
+                )
+            });
+            let more = total - shown;
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(2.0))
+                .pl(px(4.0))
+                .gap(px(3.0))
                 .accessible(true)
                 .label(format!("Read by {names}"))
-                .children(faces)
+                .child(view().flex_row().children(faces))
                 .child((more > 0).then(|| {
                     text(format!("+{more}")).typeset(TextRole::Caption).text_color(tone(Role::MutedForeground))
                 }))
+                .into_element()
         });
+    view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .right(px(-REVEAL_WIDTH))
+        .w(px(REVEAL_WIDTH))
+        .pl_2()
+        .justify_center()
+        .gap(px(3.0))
+        .child(
+            text(item.time.clone())
+                .typeset(TextRole::Caption)
+                .text_color(tone(Role::MutedForeground))
+                .tabular_nums()
+                .accessibility_elements_hidden(true),
+        )
+        .child(seen)
+        .into_element()
+}
+
+fn footer(ctx: &Ctx, item: &MessageItem) -> Option<AnyElement> {
+    let m = &item.message;
+    let line = if m.is_own { status(m, ctx.is_group) } else { None };
     let thread = m.thread.clone().map(|t| thread_button(ctx, m, t));
-    if line.is_none() && seen.is_none() && thread.is_none() {
+    if line.is_none() && thread.is_none() {
         return None;
     }
     let failed = m.send_state == SendState::Failed;
@@ -421,7 +464,6 @@ fn footer(ctx: &Ctx, item: &MessageItem) -> Option<AnyElement> {
             .pt(px(2.0))
             .when(m.is_own, |v| v.items_end())
             .child(thread)
-            .child(seen)
             .child(line.filter(|_| p.is_apple() || failed).map(|l| {
                 text(l)
                     .typeset_weight(TextRole::Caption, if failed { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })

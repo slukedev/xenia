@@ -12,7 +12,8 @@
 //! - `sign_in_again`: `screens::accounts::sign_in_again_flow`, where Settings would open
 //! - `verification`: `screens::security::verification_sheet(request)`, which presents itself
 //!
-//! New Message has no screen of its own: it opens search, whose People results start a chat.
+//! - `new_message`: `screens::compose::new_message_screen_opening`
+//! - `add_account`: `screens::accounts::add_account_flow_at`
 
 use nsh_core::prelude::*;
 use xenia_core::{AccountId, ConversationRef};
@@ -59,4 +60,17 @@ pub fn sign_in_again(account: AccountId, on_done: impl Fn() + 'static) -> AnyEle
 /// Someone asked this device to verify.
 pub fn verification(request: VerificationRequest) -> AnyElement {
     security::verification_sheet(request).into_element()
+}
+
+/// New Message as `opening` says; `on_done` gets the conversation to open, or `None` (cancelled).
+pub fn new_message(
+    opening: crate::screens::compose::Opening,
+    on_done: impl Fn(Option<ConversationRef>) + 'static,
+) -> AnyElement {
+    crate::screens::compose::new_message_screen_opening(opening, on_done).into_element()
+}
+
+/// Adding an account from `route` (Matrix or XMPP, then its form); `on_done` closes it.
+pub fn add_account(route: accounts::AccountRoute, on_done: impl Fn() + 'static) -> AnyElement {
+    view().flex_1().test_id("add-account").child(accounts::add_account_flow_at(route, on_done)).into_element()
 }

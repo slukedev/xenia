@@ -13,7 +13,7 @@ use xenia_core::{AccountState, ConversationSummary, ListFilter, SendState, Unrea
 
 pub use chrome::{category_bar, compose_button, filter_chips, filter_menu, find_field, list_title, mark_all_read};
 
-use crate::engine::{AppStore, ListSource, app_store};
+use crate::engine::{AppStore, AvatarSource, ListSource, app_store};
 use crate::shell::{Nav, Page, nav};
 use crate::theme::{Platform, Role, metrics, person_index, platform};
 use crate::ui::{
@@ -168,8 +168,9 @@ fn row_element(store: AppStore, nav: Nav, row: RowEntry, compact: bool) -> AnyEl
     let room = (!summary.is_dm && !summary.is_direct).then_some(summary.is_public);
     let time = copy::list_time(summary.timestamp_ms, untracked(locale_settings).hour_cycle.twelve_hour());
     let label = accessibility_label(&t, row.account_title.as_deref(), room, &preview, &time);
-    let mut face =
-        avatar(summary.name.clone()).kind(if room.is_some() { AvatarKind::Room } else { AvatarKind::Person });
+    let mut face = avatar(summary.name.clone())
+        .kind(if room.is_some() { AvatarKind::Room } else { AvatarKind::Person })
+        .source(AvatarSource::of_conversation(summary));
     if room.is_some() {
         face = face.color(person_index(&summary.avatar_seed));
     }
