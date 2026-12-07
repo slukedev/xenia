@@ -1,13 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/xenia-core", "crates/uniffi-bindgen", "crates/xenia-omemo", "crates/xenia-xmpp"]
+members = ["crates/xenia-core", "crates/uniffi-bindgen", "crates/xenia-omemo", "crates/xenia-xmpp", "apps/xenia"]
 # Vendored upstream code is built as a path dependency but not linted or tested as ours.
 exclude = ["third_party"]
 
 [workspace.package]
 version = "1.0.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.97"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/slukedev/xenia"
 homepage = "https://github.com/slukedev/xenia"

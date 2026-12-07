@@ -1,0 +1,38 @@
+{
+  "cssVars": {
+    "light": {
+      "foreground": "#000000",
+      "muted-foreground": "#000000D9",
+      "border": "#00000080",
+      "separator": "#00000080",
+      "input": "#00000080",
+      "primary": "#0040DD",
+      "ring": "#0040DD",
+      "focus-outer": "#0040DD",
+      "link": "#0040DD",
+      "selection": "#0040DD",
+      "destructive": "#D70015",
+      "success": "#248A3D",
+      "warning": "#C93400",
+      "primary-foreground": "#FFFFFF",
+      "destructive-foreground": "#FFFFFF"
+    },
+    "dark": {
+      "foreground": "#FFFFFF",
+      "muted-foreground": "#FFFFFFD9",
+      "border": "#FFFFFF80",
+      "separator": "#FFFFFF80",
+      "input": "#FFFFFF80",
+      "primary": "#409CFF",
+      "ring": "#409CFF",
+      "focus-outer": "#409CFF",
+      "link": "#409CFF",
+      "destructive": "#FF6961",
+      "success": "#30DB5B",
+      "warning": "#FFB340",
+      "primary-foreground": "#000000",
+      "destructive-foreground": "#000000",
+      "selection": "#0059D1"
+    }
+  }
+}

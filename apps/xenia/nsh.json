@@ -1,0 +1,9 @@
+{
+  "name": "Xenia",
+  "id": "dev.xenia.app",
+  "version": "1.0.0",
+  "build": 1,
+  "rust": ".",
+  "root": "App",
+  "appearance": "system"
+}
