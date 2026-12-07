@@ -2,6 +2,7 @@
 //! its own, an [`AppStore`] of signals on the UI thread, and actions that return at once.
 //! See `ARCHITECTURE.md`.
 
+mod accounts;
 mod bridge;
 mod errors;
 mod lifecycle;
@@ -9,6 +10,7 @@ mod lists;
 mod request;
 mod store;
 
+pub use accounts::{AppearanceChoice, Preferences, VerifyTarget, Verifying, XmppCheck};
 pub use bridge::{Bridge, EngineOptions, SecretsSource};
 pub use errors::{ActionError, EngineStatus, StartError};
 pub use lifecycle::follow_lifecycle;

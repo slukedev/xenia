@@ -1,0 +1,211 @@
+//! What is open: the source the list shows, the conversation, the pages pushed on phones and
+//! the surfaces over the window. It lives outside the layouts, so a window resized across the
+//! compact width keeps it.
+
+use nsh_core::prelude::*;
+use xenia_core::{ConversationRef, ConversationSummary, Scope};
+
+use crate::engine::{AppStore, ListSource};
+
+/// A page pushed over the list in the compact stack.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Route {
+    Conversation(ConversationRef),
+    Details(ConversationRef),
+    Archive(ListSource),
+    Search,
+}
+
+impl Route {
+    pub fn key(&self) -> String {
+        match self {
+            Route::Conversation(r) => format!("c:{}|{}", r.account_id, r.id),
+            Route::Details(r) => format!("d:{}|{}", r.account_id, r.id),
+            Route::Archive(s) => format!("a:{s:?}"),
+            Route::Search => "search".into(),
+        }
+    }
+}
+
+/// The source a list shows and, on an account's Chats or Rooms, that kind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Page {
+    pub source: ListSource,
+    /// Only chats or only rooms: the page is that kind, not a filter.
+    pub kind: Option<Scope>,
+}
+
+impl Page {
+    pub fn all() -> Self {
+        Page { source: ListSource::Together, kind: None }
+    }
+}
+
+/// The shell's navigation, provided as context by the shell.
+#[derive(Clone, Copy)]
+pub struct Nav {
+    store: AppStore,
+    owner: Owner,
+    /// What the list shows (the sidebar's selection, the account page, the category button).
+    pub page: Signal<Page>,
+    /// The conversation open in the detail column, or pushed on phones.
+    pub selected: Signal<Option<ConversationRef>>,
+    /// Pages over the list in the compact stack, bottom to top.
+    pub routes: Signal<Vec<Route>>,
+    /// The search palette (desktops).
+    pub palette: Signal<bool>,
+    /// Settings: their own window on the desktops, a page over the app on phones and tablets.
+    pub settings: Signal<bool>,
+    /// The archive shown in the regular layout's list column.
+    pub archive: Signal<bool>,
+    /// Details of the open conversation beside it (regular) .
+    pub details: Signal<bool>,
+    /// Asks before leaving this conversation.
+    pub leaving: Signal<Option<ConversationSummary>>,
+    /// Find in the list takes the keyboard (Cmd F).
+    pub find: Signal<u64>,
+    /// The Windows pane shows icons only.
+    pub pane_collapsed: Signal<bool>,
+    /// The sidebar shows (Mac, GNOME, iPad).
+    pub sidebar_shown: Signal<bool>,
+}
+
+impl Nav {
+    pub fn new(store: AppStore) -> Self {
+        Nav {
+            store,
+            owner: Owner::current(),
+            page: signal(Page::all()),
+            selected: signal(None),
+            routes: signal(Vec::new()),
+            palette: signal(false),
+            settings: signal(false),
+            archive: signal(false),
+            details: signal(false),
+            leaving: signal(None),
+            find: signal(0),
+            pane_collapsed: signal(false),
+            sidebar_shown: signal(true),
+        }
+    }
+
+    /// Opens `conversation`: the detail column shows it, or the stack pushes it over the list
+    /// (replacing one open already, so back returns to the list).
+    pub fn open(&self, conversation: ConversationRef, compact: bool) {
+        self.selected.set(Some(conversation.clone()));
+        self.details.set(false);
+        self.store.set_open_conversation(Some(conversation.clone()));
+        if compact {
+            self.routes.update(|r| {
+                r.retain(|route| matches!(route, Route::Archive(_)));
+                r.push(Route::Conversation(conversation));
+            });
+        }
+    }
+
+    /// Back from the conversation to the list.
+    pub fn close_conversation(&self) {
+        self.selected.set(None);
+        self.details.set(false);
+        self.store.set_open_conversation(None);
+    }
+
+    /// Pages above `index` were popped natively (a swipe, the back button).
+    pub fn popped_to(&self, index: usize) {
+        let kept = self.routes.with_untracked(|r| r.iter().take(index).cloned().collect::<Vec<_>>());
+        if !kept.iter().any(|r| matches!(r, Route::Conversation(_))) && self.selected.get_untracked().is_some() {
+            self.close_conversation();
+        }
+        self.routes.set(kept);
+    }
+
+    /// New Message: search, where people found start a chat (the palette on wide windows, the
+    /// search page on phones).
+    pub fn new_message(&self) {
+        if horizontal_size_class() == SizeClass::Compact {
+            if !self.routes.with_untracked(|r| r.last() == Some(&Route::Search)) {
+                self.push(Route::Search);
+            }
+        } else {
+            self.palette.set(true);
+        }
+    }
+
+    /// Shows or hides the sidebar, the columns sliding to their new widths.
+    pub fn set_sidebar(&self, shown: bool) {
+        resize_columns();
+        self.sidebar_shown.set(shown);
+    }
+
+    /// Folds Windows' navigation pane to icons, or opens it.
+    pub fn set_pane_collapsed(&self, collapsed: bool) {
+        resize_columns();
+        self.pane_collapsed.set(collapsed);
+    }
+
+    pub fn push(&self, route: Route) {
+        self.routes.update(|r| {
+            if !r.contains(&route) {
+                r.push(route);
+            }
+        });
+    }
+
+    pub fn pop(&self) {
+        let len = self.routes.with_untracked(Vec::len);
+        self.popped_to(len.saturating_sub(1));
+    }
+
+    /// Runs `work` for as long as the shell lives, not the row or menu that started it.
+    pub fn spawn(&self, work: impl std::future::Future<Output = ()> + 'static) {
+        self.owner.run(|| drop(spawn(work)));
+    }
+
+    /// Shows `page` in the list.
+    pub fn show(&self, page: Page) {
+        self.archive.set(false);
+        self.page.set(page);
+    }
+
+    /// Every screen showing `conversation` goes back to before it (it was left or removed).
+    pub fn forget(&self, conversation: &ConversationRef) {
+        if self.selected.get_untracked().as_ref() == Some(conversation) {
+            self.close_conversation();
+        }
+        self.routes.update(|r| {
+            r.retain(|route| !matches!(route, Route::Conversation(c) | Route::Details(c) if c == conversation));
+        });
+    }
+
+    /// The conversation `step` places from the open one in `order` (Ctrl Tab), wrapping.
+    pub fn step(&self, order: &[ConversationRef], step: isize, compact: bool) {
+        if order.is_empty() {
+            return;
+        }
+        let current = self.selected.get_untracked();
+        let at = current.and_then(|c| order.iter().position(|r| *r == c));
+        let next = match at {
+            Some(i) => (i as isize + step).rem_euclid(order.len() as isize) as usize,
+            None if step < 0 => order.len() - 1,
+            None => 0,
+        };
+        if let Some(target) = order.get(next) {
+            self.open(target.clone(), compact);
+        }
+    }
+}
+
+/// The navigation the shell provided.
+/// The next commit's column widths animate (instant with reduced motion).
+fn resize_columns() {
+    if untracked(reduce_motion) {
+        return;
+    }
+    let ms = untracked(crate::theme::motion_tokens).ms(crate::theme::MotionDuration::Base);
+    use nsh_core::{LayoutAnimation, LayoutCurve, LayoutTransition};
+    animate_layout(LayoutAnimation::all(LayoutTransition::new(LayoutCurve::EaseInEaseOut, ms)));
+}
+
+pub fn nav() -> Nav {
+    use_context::<Nav>().unwrap_or_else(|| panic!("the shell provides Nav before the lists"))
+}

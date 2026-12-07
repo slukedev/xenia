@@ -230,3 +230,154 @@ Write one per screen before its code; verify each line in the running app.
 | Swipe row | follows the finger, springs open or closed with release velocity |
 | Badge count | pop 1.0 to 1.15 and back, playful spring |
 | Reduced motion | all of the above become fades or instant; spinner keeps turning |
+
+## Shell, lists and search
+
+Structure per size class (`horizontal_size_class()`): compact is one stack on every platform (the list, then the
+conversation pushed over it); regular shows the dialect's columns. A window resized across 600pt keeps what is open:
+the selection and the routes live in `shell::Nav`, outside the layout that shows them.
+
+| Dialect | Regular | Compact |
+|---|---|---|
+| iOS / iPadOS | sidebar of sources, the list, the conversation | stack; By Account adds the floating glass tab bar |
+| macOS | three columns: sidebar, list, conversation; toolbar over list and conversation | stack in the window |
+| Android | navigation rail (By Account) or none, list, detail | stack; navigation bar in By Account; predictive back |
+| Windows | NavigationView pane (collapses to icons below 1000pt), list, conversation; title row is the app's | stack with a back button in the title row |
+| GNOME | split view: sidebar under its header bar, content under its own | stack with back arrows in the header bar |
+
+Search: a command palette over the window on the desktops (`mod+k`), a pushed search page on phones. New Message
+opens search too: its People results start a direct chat. Settings open in a window of their own on the desktops
+(`mod+,`) and as a page over the app on phones (iOS page sheet, full screen elsewhere).
+
+Keys: the menu bar carries them on macOS and Windows; on Linux they are bound directly. `mod` is Command on Apple
+keyboards and Control elsewhere: `mod+n` New Message, `mod+k` and `mod+f` search, `mod+,` Settings, `mod+1` to `mod+9`
+the sidebar's sources, `shift+mod+u` read or unread, `shift+mod+k` mark all read, `mod+i` details, `ctrl+tab` and
+`ctrl+shift+tab` next and previous conversation, and the sidebar on `ctrl+mod+s` (Mac) or `f9` (elsewhere).
+
+### Inventory: shell
+
+| Change | Tool | Tokens | Reduce motion |
+|---|---|---|---|
+| Phase changes (launching to welcome or ready, failure) | motion enter on the new root | `slow`, enter easing, fade | fade |
+| Push / pop a conversation (compact) | native stack transition; edge swipe and Android predictive back follow the finger | platform | platform (cross-fade) |
+| Select a conversation (regular) | row selection fill moves via `moves_colors`; detail cross-fades in | `instant` fill, `base` fade | fill swaps, fade |
+| Sidebar selection | the selected item's fill (Windows pill) fades in, the previous fades out | `base`, move easing | jump |
+| Sidebar show / hide, Windows pane collapse / expand | column widths animate with `animate_layout` | `base`, ease in-out | jump |
+| Compact / regular switch on resize | structure rebuilds; nothing animates while the window is dragged | none | none |
+| Palette open / close | scrim fades, card rises 8pt from 0.97 | `slow` in, `base` out | fade |
+| Settings | desktop: a window of its own (the system's); phones: page rises 24pt and fades in | `slow` | fade |
+| Tab bar (By Account) selection | selected tab's fill and label color move | `base` | swap |
+| Account pages swipe | paged scroll follows the finger, snaps with velocity | native paging | native |
+
+### Inventory: conversation lists
+
+| Change | Tool | Tokens | Reduce motion |
+|---|---|---|---|
+| Row press / hover | wash on press, hover fill on desktops | `instant` | wash only |
+| Loading | skeleton rows in the real row's shape pulse; fade out as rows fade in | 1.6s pulse, `base` | still skeleton |
+| Rows arrive, leave, reorder | virtualized `list` keyed by conversation; position kept by key | native list | instant |
+| Unread dot appears / goes | dot scales 0.5 to 1 and fades | `fast`, enter easing | fade |
+| Mention mark, muted bell, pin state | glyph swap fade | `base` | swap |
+| Swipe actions | row follows the finger, springs open or shut with release velocity; light impact on commit | structure spring | settle at once |
+| Context menu | grows from the press point from 0.96 | `slow` in, `base` out | fade |
+| Filter chosen | chips fade in under the header; filter glyph swaps to filled | `base` | swap |
+| Category button selected | the chosen capsule widens and shows its name, others shrink to icons | `base`, move easing | jump |
+| Connection notice | banner fades and rises 4pt; leaves faster | `base` in, `fast` out | fade |
+| Archive / leave / mark read from a menu | row leaves at once (pending change), comes back if the server refuses | native list | instant |
+
+### Inventory: search
+
+| Change | Tool | Tokens | Reduce motion |
+|---|---|---|---|
+| Results arrive | sections fade in; rows keep their cells by key so typing never flashes | `base` fade | instant |
+| Searching | spinner in the field after 400ms only (a fast search never flashes it) | spinner | spinner |
+| Highlight moves (palette) | row focus fill | `instant` | swap |
+| Clear | field empties, results return to suggestions | `base` fade | instant |
+| Palette open / close | as dialogs | `slow` in, `base` out | fade |
+
+## Accounts, settings and security
+
+Settings follow each platform's own settings app. iOS: grouped pages pushed in a stack inside the Settings sheet,
+large title on the first page. Android: Material settings, a list of icon rows in tonal segmented groups, pages pushed
+with predictive back. macOS: a Settings window whose toolbar holds the panes (General, Accounts, Organize,
+Notifications, Privacy); Accounts is a list beside the selected account's page, reordered by drag. Windows: a settings
+page with a navigation list on the left and cards on the right, a breadcrumb title over deeper pages. GNOME: a
+preferences dialog with a view switcher over its pages and boxed lists, subpages slide in with a back arrow.
+
+Sign-in is one form per network: the address (or server and username), the password, then the server's own line
+under the fields, which checks the server while you type (debounced 450 ms for Matrix, 400 ms for XMPP, off the UI
+thread) and says who you are about to send your password to.
+
+### Inventory: welcome and sign-in
+
+| Change | Tool | Tokens | Reduce motion |
+|---|---|---|---|
+| Welcome appears | logo, title and button enter in a capped stagger, rising 8pt | `slower`, enter easing | fade |
+| Choose a network | page pushes (stack) or the form replaces the chooser | platform push; `base` cross-fade | fade |
+| Server check runs | spinner fades in after the debounce, in the status glyph's place | `base` | spinner |
+| Server check answers | glyph swaps (spinner to check or warning), message fades and rises 4pt | `base`, glyph swap | swap |
+| Sign In pressed | button shows its spinner, label dims; fields disable | `base` | spinner |
+| Sign-in fails | error line fades in under the fields; error haptic on phones | `base` | fade |
+| Sign-in succeeds | the flow closes (sheet or page) | `slow` | fade |
+| Create Account field errors | message under the field fades in, field border takes the destructive color | `base`, `instant` | fade |
+
+### Inventory: settings
+
+| Change | Tool | Tokens | Reduce motion |
+|---|---|---|---|
+| Open a page | native stack push (phones), pane content cross-fade and 8pt rise (desktops) | platform, `base` | fade |
+| Pane switcher selection (macOS toolbar, GNOME switcher, Windows nav) | selection fill moves to the chosen pane | `base`, move easing | jump |
+| Toggle a switch | thumb slides, footer text cross-fades to the new wording | `base` | swap |
+| Choose appearance | segmented indicator slides; the whole app recolors through the theme | `base` | jump |
+| Increase Contrast | tokens swap; colors move via each control's `moves_colors` | `instant` | swap |
+| Pick an account color or symbol | the ring moves to the chosen swatch; the hero avatar recolors | `base`, `instant` | swap |
+| Reorder accounts | dragged row lifts (shadow, 1.02), others make room with `animate_layout`; on phones Move Up / Down in the row menu | `base`, structure spring | jump |
+| Account removed | confirmation dialog, then the page pops and the row leaves | `slow` dialog, platform pop | fade |
+| Category added / deleted | row enters / leaves with `animate_layout` | `base` | jump |
+| Copied (recovery key, contact link) | label swaps to Copied with a check, swaps back after 2s | `base` glyph swap | swap |
+
+### Inventory: security
+
+| Change | Tool | Tokens | Reduce motion |
+|---|---|---|---|
+| Verification sheet opens | platform sheet (phones), dialog card rises 8pt from 0.97 (desktops) | `slow` | fade |
+| Verification step changes | title and message cross-fade; artwork swaps with scale 0.9 and fade | `base` | fade |
+| Emoji appear | seven tiles enter in a capped stagger (30ms each), rising 4pt | `slower`, enter easing | fade |
+| Verified | check glyph scales in from 0.6 on the structure spring; success haptic | spring | fade |
+| Stopped / mismatch | warning glyph swaps in; error haptic | `base` | swap |
+| Backup status changes | hero glyph and subtitle cross-fade; the section below swaps | `base` | swap |
+| New recovery key | key card enters rising 8pt; Copy swaps to Copied | `slower` | fade |
+| Device trust changes | badge cross-fades between Verified, Not Verified, Not Trusted | `base` | swap |
+| Loading devices | skeleton rows pulse until the list arrives | 1.6s pulse | still skeleton |
+
+## Conversation
+
+One timeline, one composer, the details beside or over them. The timeline is a bottom-anchored virtualized
+`list` keyed by row id; diffing and rich-text preparation run on a worker and land in order, newest wins. Details
+are an inspector at 900pt and wider on the desktops, a sheet elsewhere; the shell may also push
+`conversation_details` as a page.
+
+### Inventory: conversation
+
+| Change | Tool | Tokens | Reduce motion |
+|---|---|---|---|
+| A new message arrives at the end | bubble rises 8pt and fades; mine also scales from 0.96 | `slow`, enter easing | fade |
+| Older history loads above | rows insert above the viewport; the visible row keeps its place; header spinner fades | none for rows, `base` spinner | same |
+| Following the end | list follows new rows when within 120pt of the end | native scroll, animated | jump |
+| Scroll to latest (button, Alt+Mod+Down, send) | animated `scroll_to_end` | native scroll | jump |
+| Jump-to-latest button shows / hides | glass circle scales from 0.9 and fades; unread badge pops | `base`, playful spring for the badge | fade |
+| Typing indicator | three dots pulse in turn while someone types, line fades in and out; nothing runs while idle | 1.2s loop, `base` fade | still dots |
+| Reply quote jump | list scrolls to the original, its row gets the Selection wash that fades out | native scroll, `slow` fade | jump, wash fades |
+| Reaction pill press | wash on press, fill and border move to the selected tone | `instant` | swap |
+| Hover actions (desktops) | the action bar fades in over the bubble's corner while hovered | `fast` | appears |
+| Message menu (phones) | backdrop blurs and fades, the message and reactions rise into place, actions under it | `slow`, enter easing; medium impact | fade |
+| Context / More menu (desktops) | grows from the pointer or trigger from 0.96 | `slow` in, `base` out | fade |
+| Reply / edit banner | banner fades and rises 4pt above the field; leaves faster | `base` in, `fast` out | fade |
+| Send button appears | scales in from the field's end as text is typed | `base`, enter easing | fade |
+| Composer grows | field height follows its lines up to 180pt, then scrolls | layout | same |
+| Mention suggestions | list fades in over the field | `base` | fade |
+| Staged attachments | chips fade in above the field | `base` | fade |
+| Media viewer | dark backdrop fades, the image rises from 0.97 | `slow` | fade |
+| Inspector shows / hides | pane slides in from the trailing edge, timeline narrows | `base`, move easing | jump |
+| Delete / leave / encryption confirms | `ui` dialog | `slow` | fade |
+| Reduced motion | every row above falls back to its last column; no scroll animation | | |

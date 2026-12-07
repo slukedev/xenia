@@ -112,8 +112,7 @@ fn start<C: Component<Props = HarnessProps>>(options: EngineOptions) -> Headless
 fn a_new_device_starts_with_no_accounts() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let mut app = start::<AppHarness>(engine::ephemeral_options(dir.path()));
-    app.wait_for_within("text:No accounts", Duration::from_secs(20))?;
-    assert!(app.screen().shows("Add an account to start"));
+    app.wait_for_within("Add Account", Duration::from_secs(20))?;
     assert!(dir.path().join("stores").is_dir(), "the stores' folder is made");
     Ok(())
 }

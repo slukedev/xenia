@@ -1,0 +1,465 @@
+//! What can be done to a message: a context menu and hover actions on the desktops, and on
+//! phones the message lifted over the page with reactions above it and actions under it. Only
+//! what the account allows for that message is offered.
+
+use std::sync::Arc;
+
+use nsh_core::prelude::*;
+use xenia_core::{MessageContent, SendState};
+
+use super::Ctx;
+use super::prep::{MessageItem, RowItem, RowKind};
+use crate::theme::{Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, corner, platform, tone};
+use crate::ui::{
+    Backdrop, ButtonVariant, Icon, IconSize, MenuEntry, context_menu, dialog_action, dialog_card, icon, icon_button,
+    lifted, menu, popover, sheet, show_toast,
+};
+
+/// The quick reactions, in Messages' order of use.
+pub const QUICK: [&str; 6] = ["\u{2764}\u{fe0f}", "\u{1f44d}", "\u{1f602}", "\u{1f62e}", "\u{1f622}", "\u{1f64f}"];
+
+fn message_of(item: &RowItem) -> Option<&MessageItem> {
+    match &item.kind {
+        RowKind::Message(m) => Some(m),
+        _ => None,
+    }
+}
+
+fn is_sent(m: &MessageItem) -> bool {
+    m.message.event_id.is_some() && m.message.send_state == SendState::Sent
+}
+
+/// The actions on `item`, in groups.
+pub fn entries(ctx: &Ctx, item: &MessageItem) -> Vec<MenuEntry> {
+    let m = &item.message;
+    let mut out = Vec::new();
+    let deleted = m.content == MessageContent::Deleted;
+    if m.can_reply && !deleted && ctx.can(|c| c.replies) {
+        let (c, i) = (ctx.clone(), item.clone());
+        out.push(MenuEntry::item(Some(Icon::Reply), "Reply", move || c.reply_to(&i)));
+        if !ctx.in_thread
+            && let Some(root) = m.event_id.clone()
+        {
+            let open = ctx.thread;
+            out.push(MenuEntry::item(Some(Icon::Thread), "Reply in Thread", move || open.set(Some(root.clone()))));
+        }
+    }
+    if m.can_edit && !deleted && ctx.can(|c| c.edits) {
+        let (c, i) = (ctx.clone(), item.clone());
+        out.push(MenuEntry::item(Some(Icon::Edit), "Edit", move || c.start_edit(&i)));
+    }
+    out.push(MenuEntry::Separator);
+    if let Some(text) = item.copy_text.clone().filter(|t| !t.is_empty()) {
+        let copied = text.clone();
+        out.push(MenuEntry::item(Some(Icon::Copy), "Copy", move || copy(copied.clone())));
+        if untracked(platform).is_mobile() {
+            let selecting = ctx.selecting;
+            out.push(MenuEntry::item(Some(Icon::FileText), "Select Text", move || selecting.set(Some(text.clone()))));
+        }
+    }
+    out.push(MenuEntry::Separator);
+    if m.can_forward && !deleted && ctx.can(|c| c.forwarding) {
+        let (forwarding, id) = (ctx.forwarding, m.id.clone());
+        out.push(MenuEntry::item(Some(Icon::Forward), "Forward\u{2026}", move || forwarding.set(Some(id.clone()))));
+    }
+    if is_sent(item) && ctx.can(|c| c.permalinks) {
+        let (backend, id) = (ctx.backend.clone(), m.id.clone());
+        out.push(MenuEntry::item(Some(Icon::Link), "Copy Link", move || {
+            let reply = backend.permalink(id.clone());
+            spawn(async move {
+                if let Ok(link) = reply.await {
+                    copy(link);
+                }
+            });
+        }));
+    }
+    if is_sent(item) && m.is_own && !deleted && ctx.can(|c| c.read_receipt_details) {
+        let (receipts, id) = (ctx.receipts, m.id.clone());
+        out.push(MenuEntry::item(Some(Icon::Eye), "Read Receipts", move || receipts.set(Some(id.clone()))));
+    }
+    out.push(MenuEntry::Separator);
+    if is_sent(item) && !deleted && ctx.can(|c| c.message_pins) {
+        let (backend, id, pinned) = (ctx.backend.clone(), m.id.clone(), m.is_pinned);
+        let (glyph, label) = if pinned { (Icon::Unpin, "Unpin") } else { (Icon::Pin, "Pin") };
+        out.push(MenuEntry::item(Some(glyph), label, move || drop(backend.set_pinned(id.clone(), !pinned))));
+    }
+    if m.send_state == SendState::Failed {
+        let (backend, id) = (ctx.backend.clone(), m.id.clone());
+        out.push(MenuEntry::item(Some(Icon::Retry), "Try Again", move || drop(backend.retry(id.clone()))));
+    }
+    if m.can_redact && !deleted && ctx.can(|c| c.deletes) {
+        out.push(MenuEntry::Separator);
+        let (deleting, id) = (ctx.deleting, m.id.clone());
+        out.push(MenuEntry::destructive(Some(Icon::Trash), "Delete\u{2026}", move || deleting.set(Some(id.clone()))));
+    }
+    tidy(out)
+}
+
+/// No separator first, last or twice.
+fn tidy(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
+    let mut out: Vec<MenuEntry> = Vec::with_capacity(entries.len());
+    for e in entries {
+        let sep = matches!(e, MenuEntry::Separator);
+        if sep && out.last().is_none_or(|l| matches!(l, MenuEntry::Separator)) {
+            continue;
+        }
+        out.push(e);
+    }
+    if matches!(out.last(), Some(MenuEntry::Separator)) {
+        out.pop();
+    }
+    out
+}
+
+fn copy(text: String) {
+    spawn(async move {
+        let _ = set_clipboard(text).await;
+        show_toast("Copied", Some(Icon::Copy), None);
+    });
+}
+
+/// A message row with its actions: right click and hover on the desktops, long press on phones.
+pub fn wrap(ctx: &Ctx, item: Arc<RowItem>, content: AnyElement) -> AnyElement {
+    let Some(m) = message_of(&item).cloned() else { return content };
+    if untracked(platform).is_mobile() {
+        let lift = ctx.lifted;
+        let shown = Arc::clone(&item);
+        return view()
+            .w_full()
+            .on_long_press(move |_: &PressEvent| {
+                haptic(Haptic::Impact(HapticImpact::Medium));
+                lift.set(Some(Arc::clone(&shown)));
+            })
+            .accessibility_actions(vec![nsh_core::AccessibilityActionDef {
+                name: "show-actions".into(),
+                label: Some("Show Actions".into()),
+            }])
+            .on_accessibility_action({
+                let shown = Arc::clone(&item);
+                move |_: &str| lift.set(Some(Arc::clone(&shown)))
+            })
+            .child(content)
+            .into_element();
+    }
+    let hovered = ctx.hovered;
+    let id = m.message.id.clone();
+    let enter_id = id.clone();
+    let mine = m.message.is_own;
+    let bar = hover_bar(ctx, &m);
+    let entries = entries(ctx, &m);
+    let target = view()
+        .relative()
+        .w_full()
+        .on_mouse_enter(move |_: &MouseEvent| hovered.set(Some(enter_id.clone())))
+        .on_mouse_leave(move |_: &MouseEvent| {
+            hovered.update(|h| {
+                if h.as_deref() == Some(id.as_str()) {
+                    *h = None;
+                }
+            })
+        })
+        .child(content)
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .when(mine, |v| v.left(px(16.0)))
+                .when(!mine, |v| v.right(px(16.0)))
+                .opacity({
+                    let id = m.message.id.clone();
+                    move || if hovered.with(|h| h.as_deref() == Some(id.as_str())) { 1.0_f32 } else { 0.0_f32 }
+                })
+                .moves_all(MotionDuration::Instant, Ease::Move)
+                .child(bar),
+        );
+    context_menu(target, entries).into_element()
+}
+
+/// React, Reply and More, shown while the pointer is over a message.
+fn hover_bar(ctx: &Ctx, m: &MessageItem) -> AnyElement {
+    let message = &m.message;
+    let deleted = message.content == MessageContent::Deleted;
+    let reply = (message.can_reply && !deleted && ctx.can(|c| c.replies)).then(|| {
+        let (c, i) = (ctx.clone(), m.clone());
+        icon_button(Icon::Reply, "Reply").on_press(move || c.reply_to(&i)).into_element()
+    });
+    let react = (!deleted && message.event_id.is_some() && ctx.can(|c| c.reactions))
+        .then(|| popover(icon_button(Icon::Emoji, "React"), reaction_strip(ctx, m)).into_element());
+    let more = menu(icon_button(Icon::More, "More"), entries(ctx, m)).into_element();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .px_1()
+        .rounded(corner(RadiusRole::Popup))
+        .bg(tone(Role::Popover))
+        .shadow_md()
+        .child(react)
+        .child(reply)
+        .child(more)
+        .into_element()
+}
+
+/// The quick reactions in a row, the ones I gave filled.
+pub fn reaction_strip(ctx: &Ctx, m: &MessageItem) -> AnyElement {
+    let mine: Vec<String> = m.message.reactions.iter().filter(|r| r.is_mine).map(|r| r.key.clone()).collect();
+    let lift = ctx.lifted;
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .role(AccessibilityRole::Toolbar)
+        .label("Reactions")
+        .children(QUICK.iter().map(|key| {
+            let chosen = mine.iter().any(|k| k == key);
+            let (backend, id, key) = (ctx.backend.clone(), m.message.id.clone(), (*key).to_owned());
+            view()
+                .w(px(40.0))
+                .h(px(40.0))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .bg(tone(if chosen { Role::Selection } else { Role::Popover }))
+                .hover(|s| s.bg(tone(Role::Hover)))
+                .active(|s| s.scale(0.9))
+                .moves_all(MotionDuration::Fast, Ease::Move)
+                .role(AccessibilityRole::Button)
+                .label(key.clone())
+                .child(text(key.clone()).typeset(TextRole::Title))
+                .on_press(move || {
+                    if untracked(platform).is_mobile() {
+                        haptic(Haptic::Selection);
+                    }
+                    drop(backend.toggle_reaction(id.clone(), key.clone()));
+                    lift.set(None);
+                })
+        }))
+        .into_element()
+}
+
+/// The lifted message on phones: reactions above, the message, actions under it.
+pub fn lifted_menu(ctx: &Ctx) -> impl IntoElement {
+    let ctx = ctx.clone();
+    let shown = ctx.lifted;
+    when(
+        move || shown.with(Option::is_some),
+        move || {
+            let Some(item) = untracked(|| shown.get()) else { return view().into_element() };
+            let Some(m) = message_of(&item).cloned() else { return view().into_element() };
+            let mine = m.message.is_own;
+            let close = move || shown.set(None);
+            let rows = entries(&ctx, &m)
+                .into_iter()
+                .filter_map(|e| match e {
+                    MenuEntry::Item { icon: glyph, label, destructive, run, .. } => Some(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px_4()
+                            .min_h(px(48.0))
+                            .active(|s| s.bg(tone(Role::Pressed)))
+                            .role(AccessibilityRole::Button)
+                            .label(label.clone())
+                            .on_press(move || {
+                                shown.set(None);
+                                run();
+                            })
+                            .text_color(tone(if destructive { Role::Destructive } else { Role::PopoverForeground }))
+                            .child(text(label).typeset(TextRole::Body).flex_1())
+                            .child(glyph.map(|g| icon(g, IconSize::Inline)))
+                            .into_element(),
+                    ),
+                    MenuEntry::Separator => {
+                        Some(view().h(px(6.0)).bg(tone(Role::Separator)).opacity(0.4).into_element())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let preview = view()
+                .max_w(px(320.0))
+                .px_3()
+                .py_2()
+                .rounded(corner(RadiusRole::Bubble))
+                .bg(tone(if mine { Role::Primary } else { Role::BubbleIn }))
+                .text_color(tone(if mine { Role::PrimaryForeground } else { Role::BubbleInForeground }))
+                .child(text(super::prep::content_line(&m.message.content)).typeset(TextRole::Body).number_of_lines(8));
+            let column = view()
+                .flex_1()
+                .justify_center()
+                .gap_2()
+                .px_4()
+                .when(mine, |v| v.items_end())
+                .when(!mine, |v| v.items_start())
+                .child((ctx.can(|c| c.reactions) && m.message.event_id.is_some()).then(|| {
+                    view().p_1().rounded_full().bg(tone(Role::Popover)).shadow_lg().child(reaction_strip(&ctx, &m))
+                }))
+                .child(preview)
+                .child(
+                    view()
+                        .w(px(250.0))
+                        .rounded(corner(RadiusRole::Popup))
+                        .overflow_hidden()
+                        .bg(tone(Role::Popover))
+                        .shadow_lg()
+                        .children(rows),
+                );
+            lifted("Message actions", Backdrop::Dim, column, close).into_element()
+        },
+    )
+}
+
+/// "Delete This Message?" before a delete.
+pub fn delete_dialog(ctx: &Ctx) -> impl IntoElement {
+    let deleting = ctx.deleting;
+    let backend = ctx.backend.clone();
+    when(
+        move || deleting.with(Option::is_some),
+        move || {
+            let backend = backend.clone();
+            dialog_card(
+                "Delete This Message?",
+                text("It\u{2019}s removed for everyone in the conversation.").typeset(TextRole::Body),
+                vec![
+                    dialog_action("Cancel", ButtonVariant::Secondary, move || deleting.set(None)),
+                    dialog_action("Delete", ButtonVariant::Destructive, move || {
+                        if let Some(id) = deleting.get() {
+                            drop(backend.delete(id));
+                        }
+                        deleting.set(None);
+                    }),
+                ],
+                move || deleting.set(None),
+            )
+        },
+    )
+}
+
+/// Selectable text of one message, for phones where a bubble's text isn't.
+pub fn select_sheet(ctx: &Ctx) -> impl IntoElement {
+    let selecting = ctx.selecting;
+    let open = signal(false);
+    effect(move || open.set(selecting.with(Option::is_some)));
+    effect(move || {
+        if !open.get() {
+            untracked(|| selecting.set(None));
+        }
+    });
+    sheet(open, "Select Text", move || {
+        text(selecting.get().unwrap_or_default()).typeset(TextRole::Body).select_text().into_element()
+    })
+}
+
+/// Who read one of my messages, and who hasn't yet.
+pub fn receipts_sheet(ctx: &Ctx) -> impl IntoElement {
+    let receipts = ctx.receipts;
+    let backend = ctx.backend.clone();
+    let open = signal(false);
+    let loaded = signal(None::<Result<xenia_core::ReadReceipts, ()>>);
+    let latest = crate::engine::Latest::new();
+    effect(move || {
+        let id = receipts.get();
+        open.set(id.is_some());
+        loaded.set(None);
+        if let Some(id) = id {
+            latest.apply(backend.read_receipts(id), move |answer| loaded.set(Some(answer.map_err(|_| ()))));
+        }
+    });
+    effect(move || {
+        if !open.get() {
+            untracked(|| receipts.set(None));
+        }
+    });
+    sheet(open, "Read Receipts", move || match loaded.get() {
+        None => crate::ui::spinner(IconSize::Bar).into_element(),
+        Some(Err(())) => text("Couldn\u{2019}t load read receipts.").typeset(TextRole::Body).into_element(),
+        Some(Ok(r)) => view()
+            .gap_2()
+            .children(r.read.into_iter().map(|e| {
+                let at = e
+                    .timestamp_ms
+                    .map(|t| super::prep::time_label(t, super::prep::Clock::default()))
+                    .unwrap_or_default();
+                view()
+                    .flex_row()
+                    .justify_between()
+                    .child(text(e.reader.name).typeset(TextRole::Body))
+                    .child(text(at).typeset(TextRole::Footnote).text_color(tone(Role::MutedForeground)))
+            }))
+            .children(
+                r.unread
+                    .into_iter()
+                    .map(|p| text(p.name).typeset(TextRole::Body).text_color(tone(Role::MutedForeground))),
+            )
+            .into_element(),
+    })
+}
+
+/// The conversations of the same account to forward to.
+pub fn forward_sheet(ctx: &Ctx) -> impl IntoElement {
+    let forwarding = ctx.forwarding;
+    let backend = ctx.backend.clone();
+    let store = ctx.store;
+    let account = ctx.conversation.account_id.clone();
+    let here = ctx.conversation.id.clone();
+    let open = signal(false);
+    effect(move || open.set(forwarding.with(Option::is_some)));
+    effect(move || {
+        if !open.get() {
+            untracked(|| forwarding.set(None));
+        }
+    });
+    sheet(open, "Forward", move || {
+        let targets: Vec<_> = store
+            .directory()
+            .0
+            .newest_first()
+            .into_iter()
+            .filter(|c| c.account_id == account && c.id != here && !c.is_invite)
+            .take(50)
+            .collect();
+        if targets.is_empty() {
+            return text("No other conversations")
+                .typeset(TextRole::Body)
+                .text_color(tone(Role::MutedForeground))
+                .into_element();
+        }
+        view()
+            .gap_1()
+            .children(targets.into_iter().map(|c| {
+                let backend = backend.clone();
+                let to = xenia_core::ConversationRef { account_id: c.account_id.clone(), id: c.id.clone() };
+                let name = c.name.clone();
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .px_2()
+                    .min_h(px(48.0))
+                    .rounded(corner(RadiusRole::Row))
+                    .hover(|s| s.bg(tone(Role::Hover)))
+                    .active(|s| s.bg(tone(Role::Pressed)))
+                    .moves_colors(MotionDuration::Instant, Ease::Move)
+                    .role(AccessibilityRole::Button)
+                    .on_press(move || {
+                        if let Some(id) = forwarding.get() {
+                            let reply = backend.forward(id, to.clone());
+                            spawn(async move {
+                                match reply.await {
+                                    Ok(()) => show_toast("Forwarded", Some(Icon::Forward), None),
+                                    Err(_) => show_toast(
+                                        "Couldn\u{2019}t forward the message.",
+                                        Some(Icon::WarningCircle),
+                                        None,
+                                    ),
+                                }
+                            });
+                        }
+                        forwarding.set(None);
+                    })
+                    .child(crate::ui::avatar(name.clone()).size(crate::ui::AvatarSize::Points(32.0)))
+                    .child(text(name).typeset(TextRole::Body).number_of_lines(1).flex_1())
+            }))
+            .into_element()
+    })
+}

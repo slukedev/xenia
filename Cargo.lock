@@ -10186,8 +10186,10 @@ version = "1.0.0"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
+ "chrono",
  "directories",
  "env_logger",
+ "image",
  "keyring-core",
  "log",
  "nsh-base",
@@ -10197,6 +10199,7 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

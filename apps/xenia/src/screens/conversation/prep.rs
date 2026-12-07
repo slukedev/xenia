@@ -1,0 +1,488 @@
+//! Turning the core's timeline into what the rows draw, off the UI thread: day labels, times,
+//! rich text with checked links, and which rows are new. Rows whose source didn't change keep
+//! their `Arc`, so the UI rebuilds only what changed.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
+use xenia_core::{
+    Body, EncryptionState, MembershipNote, MessageContent, Note, NoteLine, RichBlock, RichSpan, TextKind,
+    TimelineMessage, TimelineRow, TimelineUpdate,
+};
+
+use super::links;
+
+/// How the device writes times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Clock {
+    pub twelve_hour: bool,
+}
+
+/// One timeline row, ready to draw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowItem {
+    pub id: String,
+    pub kind: RowKind,
+    /// It arrived while the conversation was open (not history): it animates in once.
+    pub arriving: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowKind {
+    Message(Box<MessageItem>),
+    Day { label: String },
+    Note { text: String },
+    NoteGroup { summary: String },
+    ReadMarker,
+    Start { at_join: bool },
+}
+
+/// A message with what its row shows already worked out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageItem {
+    pub message: TimelineMessage,
+    pub time: String,
+    pub text: Vec<Paragraph>,
+    /// What screen readers say for the whole row.
+    pub spoken: String,
+    /// The quoted line of the message it replies to.
+    pub reply_line: Option<String>,
+    /// The text copied by Copy.
+    pub copy_text: Option<String>,
+}
+
+/// A block of rich text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Paragraph {
+    pub kind: ParagraphKind,
+    pub spans: Vec<Span>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParagraphKind {
+    Plain,
+    Heading(u8),
+    Quote,
+    Code,
+    Item { marker: String, depth: u8 },
+    Rule,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub link: Option<Link>,
+    pub mention: bool,
+}
+
+/// A link that may be opened: its scheme is one Xenia opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub url: String,
+    /// The words name another place than it goes: ask first, showing where.
+    pub confirm: bool,
+}
+
+/// The timeline as the screen shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prepared {
+    pub rows: Vec<Arc<RowItem>>,
+    pub is_ready: bool,
+    pub is_loading_older: bool,
+    pub is_at_start: bool,
+    pub is_at_end: bool,
+    pub focused_row_id: Option<String>,
+    pub encryption: EncryptionState,
+}
+
+impl Prepared {
+    pub fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            is_ready: false,
+            is_loading_older: false,
+            is_at_start: false,
+            is_at_end: true,
+            focused_row_id: None,
+            encryption: EncryptionState::Unknown,
+        }
+    }
+
+    /// The newest message's id: read receipts go up to it.
+    pub fn newest_message(&self) -> Option<&MessageItem> {
+        self.rows.iter().rev().find_map(|r| match &r.kind {
+            RowKind::Message(m) => Some(m.as_ref()),
+            _ => None,
+        })
+    }
+
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.rows.iter().position(|r| r.id == id)
+    }
+
+    pub fn index_of_event(&self, event_id: &str) -> Option<usize> {
+        self.rows.iter().position(|r| match &r.kind {
+            RowKind::Message(m) => m.message.event_id.as_deref() == Some(event_id),
+            _ => false,
+        })
+    }
+
+    pub fn message(&self, id: &str) -> Option<&MessageItem> {
+        self.rows.iter().find_map(|r| match &r.kind {
+            RowKind::Message(m) if r.id == id => Some(m.as_ref()),
+            _ => None,
+        })
+    }
+}
+
+/// What the last preparation saw, to reuse rows that didn't change.
+#[derive(Default)]
+pub struct Previous {
+    rows: HashMap<String, (TimelineRow, Arc<RowItem>)>,
+    newest: Option<String>,
+    started: bool,
+}
+
+/// Prepares `update` against `previous`, which it then replaces. `today` is passed in so tests
+/// don't depend on the date.
+pub fn prepare(update: TimelineUpdate, previous: &mut Previous, clock: Clock, today: NaiveDate) -> Prepared {
+    let mut seen = HashMap::with_capacity(update.rows.len());
+    let known_newest = previous.newest.clone();
+    // Rows after the newest one seen before are new arrivals, unless this is the first look.
+    let mut past_newest = known_newest.is_none();
+    let mut rows = Vec::with_capacity(update.rows.len());
+    for row in update.rows {
+        let id = row.id().to_owned();
+        let reused = previous.rows.get(&id).filter(|(source, _)| *source == row).map(|(_, item)| Arc::clone(item));
+        let item = match reused {
+            Some(item) => item,
+            None => {
+                let arriving = previous.started && past_newest && !previous.rows.contains_key(&id);
+                Arc::new(RowItem {
+                    id: id.clone(),
+                    kind: kind_of(&row, update.history_starts_at_join, clock, today),
+                    arriving,
+                })
+            }
+        };
+        if known_newest.as_deref() == Some(id.as_str()) {
+            past_newest = true;
+        }
+        seen.insert(id, (row, Arc::clone(&item)));
+        rows.push(item);
+    }
+    previous.newest = rows.last().map(|r| r.id.clone());
+    previous.rows = seen;
+    previous.started |= update.is_ready;
+    Prepared {
+        rows,
+        is_ready: update.is_ready,
+        is_loading_older: update.is_loading_older,
+        is_at_start: update.is_at_start,
+        is_at_end: update.is_at_end,
+        focused_row_id: update.focused_row_id,
+        encryption: update.encryption,
+    }
+}
+
+fn kind_of(row: &TimelineRow, at_join: bool, clock: Clock, today: NaiveDate) -> RowKind {
+    match row {
+        TimelineRow::Message { message } => RowKind::Message(Box::new(message_item(message.clone(), clock))),
+        TimelineRow::Header { timestamp_ms, .. } => RowKind::Day { label: day_label(*timestamp_ms, today, clock) },
+        TimelineRow::Note { line } => RowKind::Note { text: note_text(&line.note) },
+        TimelineRow::NoteGroup { notes, .. } => RowKind::NoteGroup { summary: note_group(notes) },
+        TimelineRow::ReadMarker { .. } => RowKind::ReadMarker,
+        TimelineRow::Start { .. } => RowKind::Start { at_join },
+    }
+}
+
+pub fn message_item(message: TimelineMessage, clock: Clock) -> MessageItem {
+    let time = time_label(message.timestamp_ms, clock);
+    let mut text = match &message.content {
+        MessageContent::Text { blocks, .. } => paragraphs(blocks),
+        _ => Vec::new(),
+    };
+    if let MessageContent::Text { kind: TextKind::Emote, .. } = &message.content {
+        let who = if message.is_own { "You" } else { message.sender_name.as_str() };
+        let lead = Span { text: format!("{who} "), italic: true, ..Span::default() };
+        match text.first_mut() {
+            Some(first) => first.spans.insert(0, lead),
+            None => text.push(Paragraph { kind: ParagraphKind::Plain, spans: vec![lead] }),
+        }
+    }
+    let copy_text = match &message.content {
+        MessageContent::Text { plain, .. } => Some(plain.clone()),
+        MessageContent::Image { caption: Some(c), .. }
+        | MessageContent::Video { caption: Some(c), .. }
+        | MessageContent::File { caption: Some(c), .. }
+        | MessageContent::Audio { caption: Some(c), .. } => Some(c.clone()),
+        _ => None,
+    };
+    let reply_line = message.reply.as_ref().map(|r| match (&r.body, r.state) {
+        (Some(body), _) => preview_of(body),
+        (None, xenia_core::ReplyState::Loading) => String::new(),
+        (None, _) => "Original message unavailable".to_owned(),
+    });
+    let spoken = spoken(&message, &time);
+    MessageItem { message, time, text, spoken, reply_line, copy_text }
+}
+
+fn spoken(message: &TimelineMessage, time: &str) -> String {
+    let who = if message.is_own { "You" } else { message.sender_name.as_str() };
+    let what = content_line(&message.content);
+    let mut s = format!("{who}: {what}");
+    if message.is_edited {
+        s.push_str(", edited");
+    }
+    s.push_str(", ");
+    s.push_str(time);
+    s
+}
+
+/// One line for a message's content: quotes, previews, screen readers.
+pub fn content_line(content: &MessageContent) -> String {
+    match content {
+        MessageContent::Text { plain, .. } => plain.clone(),
+        MessageContent::Image { caption, .. } => caption.clone().unwrap_or_else(|| "Photo".into()),
+        MessageContent::Video { caption, is_gif, .. } => {
+            caption.clone().unwrap_or_else(|| if *is_gif { "GIF".into() } else { "Video".into() })
+        }
+        MessageContent::Audio { is_voice: true, .. } => "Voice Message".into(),
+        MessageContent::Audio { caption, filename, .. } => caption.clone().unwrap_or_else(|| filename.clone()),
+        MessageContent::File { caption, filename, .. } => caption.clone().unwrap_or_else(|| filename.clone()),
+        MessageContent::Sticker { description, .. } => {
+            if description.is_empty() {
+                "Sticker".into()
+            } else {
+                description.clone()
+            }
+        }
+        MessageContent::Poll { question, .. } => format!("Poll: {question}"),
+        MessageContent::Location { .. } => "Location".into(),
+        MessageContent::Deleted => "Message deleted".into(),
+        MessageContent::Encrypted => "Waiting for this message".into(),
+        MessageContent::Undecryptable => "Unable to decrypt".into(),
+        MessageContent::Unsupported => "Message".into(),
+    }
+}
+
+/// One line for a quoted or previewed body.
+pub fn preview_of(body: &Body) -> String {
+    match body {
+        Body::Text { text } | Body::Notice { text } | Body::Emote { text } => text.clone(),
+        Body::Image { caption } => caption.clone().unwrap_or_else(|| "Photo".into()),
+        Body::Video { caption } => caption.clone().unwrap_or_else(|| "Video".into()),
+        Body::Audio { caption } => caption.clone().unwrap_or_else(|| "Audio".into()),
+        Body::Voice => "Voice Message".into(),
+        Body::File { name, caption } => caption.clone().unwrap_or_else(|| name.clone()),
+        Body::Sticker { description } => {
+            if description.is_empty() {
+                "Sticker".into()
+            } else {
+                description.clone()
+            }
+        }
+        Body::Poll { question } => format!("Poll: {question}"),
+        Body::Location => "Location".into(),
+        Body::Gallery { count } => {
+            if *count == 1 {
+                "1 Photo".into()
+            } else {
+                format!("{count} Photos")
+            }
+        }
+        Body::Deleted => "Message deleted".into(),
+        Body::Encrypted => "Encrypted message".into(),
+        Body::Unsupported => "Message".into(),
+        Body::Invite => "Invited you".into(),
+    }
+}
+
+fn paragraphs(blocks: &[RichBlock]) -> Vec<Paragraph> {
+    blocks
+        .iter()
+        .map(|block| match block {
+            RichBlock::Paragraph { spans } => Paragraph { kind: ParagraphKind::Plain, spans: spans_of(spans) },
+            RichBlock::Heading { level, spans } => {
+                Paragraph { kind: ParagraphKind::Heading(*level), spans: spans_of(spans) }
+            }
+            RichBlock::Quote { spans } => Paragraph { kind: ParagraphKind::Quote, spans: spans_of(spans) },
+            RichBlock::Code { text, .. } => Paragraph {
+                kind: ParagraphKind::Code,
+                spans: vec![Span { text: text.clone(), code: true, ..Span::default() }],
+            },
+            RichBlock::ListItem { marker, depth, spans } => Paragraph {
+                kind: ParagraphKind::Item { marker: marker.clone(), depth: *depth },
+                spans: spans_of(spans),
+            },
+            RichBlock::Rule => Paragraph { kind: ParagraphKind::Rule, spans: Vec::new() },
+        })
+        .collect()
+}
+
+fn spans_of(spans: &[RichSpan]) -> Vec<Span> {
+    spans
+        .iter()
+        .map(|s| Span {
+            text: s.text.clone(),
+            bold: s.bold,
+            italic: s.italic,
+            strike: s.strike,
+            code: s.code,
+            link: s
+                .link
+                .as_deref()
+                .filter(|url| links::is_openable(url))
+                .map(|url| Link { url: url.to_owned(), confirm: s.link_mismatch }),
+            mention: s.mention.is_some(),
+        })
+        .collect()
+}
+
+fn local(timestamp_ms: i64) -> Option<DateTime<Local>> {
+    Local.timestamp_millis_opt(timestamp_ms).single()
+}
+
+pub fn time_label(timestamp_ms: i64, clock: Clock) -> String {
+    let Some(at) = local(timestamp_ms) else { return String::new() };
+    if clock.twelve_hour { at.format("%-I:%M %p").to_string() } else { at.format("%H:%M").to_string() }
+}
+
+/// "Today", "Yesterday", a weekday this week, a date this year, or a full date; with the time.
+pub fn day_label(timestamp_ms: i64, today: NaiveDate, clock: Clock) -> String {
+    let Some(at) = local(timestamp_ms) else { return String::new() };
+    let date = at.date_naive();
+    let days = (today - date).num_days();
+    let day = match days {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        2..=6 => at.format("%A").to_string(),
+        _ if date.year() == today.year() => at.format("%a, %b %-d").to_string(),
+        _ => at.format("%b %-d, %Y").to_string(),
+    };
+    format!("{day} {}", time_label(timestamp_ms, clock))
+}
+
+pub fn today() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+pub fn note_text(note: &Note) -> String {
+    match note {
+        Note::Membership { name, is_you, change } => membership(name, *is_you, *change),
+        Note::Renamed { old_name, new_name } => format!("{old_name} is now {new_name}"),
+        Note::RoomNamed { by, by_you, name } => {
+            format!("{} named the conversation \u{201c}{name}\u{201d}", who(by, *by_you))
+        }
+        Note::TopicChanged { by, by_you } => format!("{} changed the topic", who(by, *by_you)),
+        Note::PhotoChanged { by, by_you } => format!("{} changed the conversation photo", who(by, *by_you)),
+        Note::EncryptionEnabled => "Messages in this conversation are end-to-end encrypted".into(),
+        Note::Created { by, by_you } => format!("{} started the conversation", who(by, *by_you)),
+        Note::CallStarted { by, by_you } => format!("{} started a call", who(by, *by_you)),
+    }
+}
+
+fn who(name: &str, you: bool) -> &str {
+    if you { "You" } else { name }
+}
+
+fn membership(name: &str, you: bool, change: MembershipNote) -> String {
+    use MembershipNote as M;
+    let (mine, theirs) = match change {
+        M::Joined => ("You joined", "joined"),
+        M::Left => ("You left", "left"),
+        M::Invited => ("You were invited", "was invited"),
+        M::DeclinedInvite => ("You declined the invitation", "declined the invitation"),
+        M::InviteWithdrawn => ("Your invitation was withdrawn", "\u{2019}s invitation was withdrawn"),
+        M::Removed => ("You were removed", "was removed"),
+        M::Banned => ("You were banned", "was banned"),
+        M::RemovedAndBanned => ("You were removed and banned", "was removed and banned"),
+        M::Unbanned => ("You were unbanned", "was unbanned"),
+        M::AskedToJoin => ("You asked to join", "asked to join"),
+    };
+    if you {
+        mine.to_owned()
+    } else if theirs.starts_with('\u{2019}') {
+        format!("{name}{theirs}")
+    } else {
+        format!("{name} {theirs}")
+    }
+}
+
+fn note_group(notes: &[NoteLine]) -> String {
+    let Some(first) = notes.first() else { return String::new() };
+    let lead = note_text(&first.note);
+    match notes.len() - 1 {
+        0 => lead,
+        1 => format!("{lead} and 1 other change"),
+        n => format!("{lead} and {n} other changes"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::conversation::fixtures;
+
+    fn update(rows: Vec<TimelineRow>) -> TimelineUpdate {
+        fixtures::update(rows)
+    }
+
+    #[test]
+    fn unchanged_rows_keep_their_arc() {
+        let mut previous = Previous::default();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap_or_default();
+        let a = fixtures::text_row("a", "Maya", "Hello", false);
+        let b = fixtures::text_row("b", "You", "Hi", true);
+        let first = prepare(update(vec![a.clone(), b.clone()]), &mut previous, Clock::default(), today);
+        let mut b2 = b.clone();
+        if let TimelineRow::Message { message } = &mut b2 {
+            message.is_edited = true;
+        }
+        let second = prepare(update(vec![a, b2]), &mut previous, Clock::default(), today);
+        assert!(Arc::ptr_eq(&first.rows[0], &second.rows[0]));
+        assert!(!Arc::ptr_eq(&first.rows[1], &second.rows[1]));
+    }
+
+    #[test]
+    fn only_new_rows_at_the_end_arrive() {
+        let mut previous = Previous::default();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap_or_default();
+        let b = fixtures::text_row("b", "Maya", "Hello", false);
+        let first = prepare(update(vec![b.clone()]), &mut previous, Clock::default(), today);
+        assert!(!first.rows[0].arriving, "the first look is history");
+        let a = fixtures::text_row("a", "Maya", "Older", false);
+        let c = fixtures::text_row("c", "Maya", "Newer", false);
+        let second = prepare(update(vec![a, b, c]), &mut previous, Clock::default(), today);
+        assert!(!second.rows[0].arriving, "older history doesn't animate");
+        assert!(second.rows[2].arriving);
+    }
+
+    #[test]
+    fn unsafe_links_are_plain_text() {
+        assert!(links::is_openable("https://example.org"));
+        assert!(links::is_openable("matrix:u/maya:example.org"));
+        assert!(!links::is_openable("javascript:alert(1)"));
+        assert!(!links::is_openable("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn day_labels() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap_or_default();
+        let noon = |d: NaiveDate| {
+            Local
+                .from_local_datetime(&d.and_hms_opt(12, 0, 0).unwrap_or_default())
+                .single()
+                .map(|t| t.timestamp_millis())
+                .unwrap_or_default()
+        };
+        let clock = Clock { twelve_hour: false };
+        assert_eq!(day_label(noon(today), today, clock), "Today 12:00");
+        assert_eq!(day_label(noon(today.pred_opt().unwrap_or(today)), today, clock), "Yesterday 12:00");
+    }
+}

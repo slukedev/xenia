@@ -9,28 +9,52 @@ mod avatar;
 mod bars;
 mod bubble;
 mod button;
+mod conversation_row;
 mod feedback;
 mod field;
+mod form;
+mod lifted;
 mod list;
+mod message_field;
 mod overlays;
+mod palette;
+mod panes;
+mod qr;
 mod segmented;
 mod select;
+mod sidebar;
 mod switch;
 mod toast;
 
 pub use avatar::{
     AccountBadge, Avatar, AvatarKind, AvatarSize, BadgeTone, avatar, badge, count_badge, room_marker, unread_dot,
 };
-pub use bars::{page_header, tab_bar, toolbar, toolbar_cluster, toolbar_divider, window_title_bar};
-pub use bubble::{Delivery, MessageBubble, RunPosition, message_bubble};
+pub use bars::{page_header, page_header_on, tab_bar, toolbar, toolbar_cluster, toolbar_divider, window_title_bar};
+pub use bubble::{Delivery, MessageBubble, RunPosition, message_bubble, message_bubble_with};
 pub use button::{Button, ButtonEvent, ButtonProps, ButtonVariant, button, icon_button};
+pub use conversation_row::{
+    ConversationRowData, PreviewLead, UnreadMark, conversation_row, conversation_row_skeleton, list_link_row,
+};
 pub use feedback::{SkeletonShape, empty_state, progress_bar, skeleton, spinner};
-pub use field::{TextField, search_field, text_field};
+pub use field::{FieldContent, TextField, search_field, text_field};
+pub use form::{
+    Footer, code_well, content_row, control_row, control_row_with, group, hero, hero_tile, row_icon, settings_page,
+    status_line, swatch_picker, symbol_picker, value_row,
+};
 pub use icons::{Icon, IconSize, disclosure, icon, icon_filled, icon_points, icon_when};
+pub use lifted::{Backdrop, lifted};
 pub use list::{ListRow, SwipeAction, divider, grouped_background, list_row, row, section};
+pub use message_field::message_input;
 pub use overlays::{MenuEntry, confirm, context_menu, dialog_action, dialog_card, menu, popover, sheet};
+pub use palette::{modal_page, palette_card};
+pub use panes::{PaneItem, pane_switcher};
+pub use qr::{QrMatrix, encode as encode_qr, qr_code};
 pub use segmented::{SegmentStyle, segmented};
 pub use select::select;
+pub use sidebar::{
+    ItemTint, category_button, filter_chip, marked_text, notice_banner, press_row, search_trigger, sidebar_heading,
+    sidebar_item, tab_item,
+};
 pub use switch::switch;
 pub use toast::{ToastMessage, Toaster, show_toast, toaster};
 

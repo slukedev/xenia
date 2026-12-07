@@ -239,7 +239,7 @@ fn row_content(row: &mut ListRow, p: Platform) -> impl IntoElement + use<> {
 
 /// A row that follows a horizontal drag to reveal its actions, then springs open or closed
 /// with the drag's velocity.
-fn swipeable(row: impl IntoElement, leading: Vec<SwipeAction>, trailing: Vec<SwipeAction>) -> AnyElement {
+pub(super) fn swipeable(row: impl IntoElement, leading: Vec<SwipeAction>, trailing: Vec<SwipeAction>) -> AnyElement {
     let width = untracked(metrics).swipe_action;
     let open_leading = width * leading.len() as f32;
     let open_trailing = width * trailing.len() as f32;

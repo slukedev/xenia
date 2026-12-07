@@ -1,0 +1,83 @@
+//! A command palette's surface: a card near the top of the window over a scrim, as Spotlight
+//! and Open Quickly sit. The scrim fades in and the card rises 8pt from 0.97; Escape, back and a
+//! press on the scrim call `on_cancel`.
+
+use std::rc::Rc;
+
+use nsh_base::dialog;
+use nsh_core::prelude::*;
+
+use crate::theme::{MotionDuration, Platform, RadiusRole, Role, corner, enter_motion, motion_tokens, platform, tone};
+
+pub fn palette_card(
+    label: impl Into<SharedString>,
+    content: impl IntoElement,
+    on_cancel: impl Fn() + 'static,
+) -> impl IntoElement {
+    let m = untracked(motion_tokens);
+    let card = motion().entering(enter_motion(MotionDuration::Slow, m.distance(1), true));
+    let scrim = motion().entering(enter_motion(MotionDuration::Base, 0.0, false));
+    let cancel = Rc::new(on_cancel);
+    let cancel_scrim = cancel.clone();
+    dialog()
+        .presentation(ModalPresentation::FullScreen)
+        .label(label.into())
+        .on_cancel(move || cancel())
+        .flex_1()
+        .items_center()
+        .pt(px(72.0))
+        .px_6()
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bg(tone(Role::Scrim))
+                .opacity(0.5)
+                .bind_motion(&scrim)
+                .on_press(move || cancel_scrim())
+                .accessibility_elements_hidden(true),
+        )
+        .child(
+            view()
+                .bind_motion(&card)
+                .w_full()
+                .max_w(px(640.0))
+                .p_1()
+                .rounded(corner(RadiusRole::Popup))
+                .bg(tone(Role::Popover))
+                .text_color(tone(Role::PopoverForeground))
+                .border_1()
+                .border_color(tone(Role::Border))
+                .shadow_xl()
+                .child(content),
+        )
+}
+
+/// A page over the whole app (Settings on phones): iOS's page sheet, which leaves the app
+/// visible above it and swipes down to close; elsewhere it covers the screen, rising from below,
+/// and back (the gesture, Android's button, Escape) closes it. The content draws its own header.
+pub fn modal_page(
+    label: impl Into<SharedString>,
+    content: impl IntoElement,
+    on_cancel: impl Fn() + 'static,
+) -> impl IntoElement {
+    let p = untracked(platform);
+    let m = untracked(motion_tokens);
+    let rise = motion().entering(enter_motion(MotionDuration::Slow, m.distance(3), false));
+    dialog()
+        .presentation(if p == Platform::Ios { ModalPresentation::PageSheet } else { ModalPresentation::FullScreen })
+        .label(label.into())
+        .on_cancel(on_cancel)
+        .flex_1()
+        .child(
+            view()
+                .flex_1()
+                .bind_motion(&rise)
+                .bg(tone(if p == Platform::Ios { Role::GroupedBackground } else { Role::Background }))
+                .text_color(tone(Role::Foreground))
+                .child(content),
+        )
+}

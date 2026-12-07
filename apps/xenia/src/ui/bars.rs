@@ -72,12 +72,24 @@ pub fn page_header(
     trailing: Vec<AnyElement>,
     large: bool,
 ) -> impl IntoElement {
+    page_header_on(Role::Background, title, leading, trailing, large)
+}
+
+/// [`page_header`] on `surface`: grouped pages (settings) put it on `Role::GroupedBackground`, so
+/// the bar and the page read as one.
+pub fn page_header_on(
+    surface: Role,
+    title: impl Fn() -> SharedString + Clone + 'static,
+    leading: Vec<AnyElement>,
+    trailing: Vec<AnyElement>,
+    large: bool,
+) -> impl IntoElement {
     let p = untracked(platform);
     let large = large && p == Platform::Ios;
     let inline_title = title.clone();
     view()
         .pt_safe_area()
-        .bg(tone(Role::Background))
+        .bg(tone(surface))
         .child(
             view()
                 .flex_row()

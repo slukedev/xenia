@@ -75,6 +75,14 @@ pub struct MessageBubble {
     avatar_column: bool,
     arriving: bool,
     on_retry: Option<Rc<dyn Fn()>>,
+    content: Option<AnyElement>,
+    spoken: Option<SharedString>,
+    bare: bool,
+    quote: Option<AnyElement>,
+    attached: Option<AnyElement>,
+    footer: Option<AnyElement>,
+    highlighted: bool,
+    edited: bool,
 }
 
 /// A bubble holding `text`, mine or someone else's.
@@ -91,7 +99,23 @@ pub fn message_bubble(text: impl Into<SharedString>, mine: bool) -> MessageBubbl
         avatar_column: false,
         arriving: false,
         on_retry: None,
+        content: None,
+        spoken: None,
+        bare: false,
+        quote: None,
+        attached: None,
+        footer: None,
+        highlighted: false,
+        edited: false,
     }
+}
+
+/// A bubble holding `content` (rich text, media), read to screen readers as `spoken`.
+pub fn message_bubble_with(content: impl IntoElement, spoken: impl Into<SharedString>, mine: bool) -> MessageBubble {
+    let mut bubble = message_bubble(SharedString::default(), mine);
+    bubble.content = Some(content.into_element());
+    bubble.spoken = Some(spoken.into());
+    bubble
 }
 
 impl MessageBubble {
@@ -134,6 +158,42 @@ impl MessageBubble {
     /// The message just arrived: it rises in. History that scrolls into view does not.
     pub fn arriving(mut self, arriving: bool) -> Self {
         self.arriving = arriving;
+        self
+    }
+
+    /// No fill or padding: a photo, a sticker or a few emoji stand on their own.
+    pub fn bare(mut self, bare: bool) -> Self {
+        self.bare = bare;
+        self
+    }
+
+    /// The quoted message this one replies to, at the top inside the bubble.
+    pub fn quote(mut self, quote: Option<AnyElement>) -> Self {
+        self.quote = quote;
+        self
+    }
+
+    /// Attached under the bubble, overlapping its edge: reactions.
+    pub fn attached(mut self, attached: Option<AnyElement>) -> Self {
+        self.attached = attached;
+        self
+    }
+
+    /// Under the time: who read it, a thread's replies.
+    pub fn footer(mut self, footer: Option<AnyElement>) -> Self {
+        self.footer = footer;
+        self
+    }
+
+    /// The message a jump landed on: its row is washed briefly.
+    pub fn highlighted(mut self, highlighted: bool) -> Self {
+        self.highlighted = highlighted;
+        self
+    }
+
+    /// Says "Edited" beside the time.
+    pub fn edited(mut self, edited: bool) -> Self {
+        self.edited = edited;
         self
     }
 
@@ -211,7 +271,14 @@ impl IntoElement for MessageBubble {
             let t = untracked(motion_tokens);
             motion().entering(enter_motion(MotionDuration::Slow, t.distance(1), mine))
         });
-        let spoken = {
+        let spoken = if let Some(spoken) = self.spoken.clone() {
+            let mut s = spoken.to_string();
+            if let Some(d) = self.delivery.filter(|_| mine) {
+                s.push_str(", ");
+                s.push_str(d.label());
+            }
+            s
+        } else {
             let mut s = String::new();
             if let Some((name, _)) = &self.sender {
                 s.push_str(name);
@@ -238,19 +305,31 @@ impl IntoElement for MessageBubble {
                 .px_3()
                 .pb(px(2.0))
         });
+        let bare = self.bare;
+        let body = match self.content {
+            Some(content) => content,
+            None => text(self.text).typeset(TextRole::Body).select_text().into_element(),
+        };
         let bubble = view()
             .relative()
-            .px(px(if p == Platform::MacOs { 10.0 } else { 12.0 }))
-            .py(px(if p == Platform::MacOs { 5.0 } else { 7.0 }))
+            .when(!bare, |v| {
+                v.px(px(if p == Platform::MacOs { 10.0 } else { 12.0 })).py(px(if p == Platform::MacOs {
+                    5.0
+                } else {
+                    7.0
+                }))
+            })
+            .when(bare, |v| v.overflow_hidden())
             .rounded_ss(px(ts))
             .rounded_se(px(te))
             .rounded_ee(px(be))
             .rounded_es(px(bs))
-            .bg(fill)
+            .when(!bare, |v| v.bg(fill))
             .text_color(ink)
-            .when(p == Platform::Windows && !mine, |v| v.border_1().border_color(tone(Role::Border)))
-            .child(text(self.text).typeset(TextRole::Body).select_text())
-            .child(apple_tail.then(|| {
+            .when(p == Platform::Windows && !mine && !bare, |v| v.border_1().border_color(tone(Role::Border)))
+            .child(self.quote)
+            .child(body)
+            .child((apple_tail && !bare).then(|| {
                 let side = 12.0;
                 let base = view()
                     .absolute()
@@ -274,6 +353,7 @@ impl IntoElement for MessageBubble {
                 .when(mine, |v| v.justify_end())
                 .text_color(move || if failed { color(Role::Destructive) } else { color(Role::MutedForeground) })
                 .accessibility_elements_hidden(!failed)
+                .child(self.edited.then(|| text("Edited").typeset(TextRole::Caption)))
                 .child(self.time.clone().map(|t| text(t).typeset(TextRole::Caption).tabular_nums()))
                 .child(self.delivery.filter(|_| mine).map(|d| super::icons::icon_points(d.icon(), 14.0, false)))
                 .child(retry.filter(|_| failed).map(|run| {
@@ -291,7 +371,9 @@ impl IntoElement for MessageBubble {
             .when(!mine, |v| v.items_start())
             .child(sender)
             .child(bubble)
-            .child(meta);
+            .child(self.attached)
+            .child(meta)
+            .child(self.footer);
         let avatar_side = m.avatar[0];
         let avatar_slot = (!mine && self.avatar_column).then(|| {
             view().w(px(avatar_side)).flex_shrink_0().justify_end().child(if position.ends() {
@@ -308,6 +390,7 @@ impl IntoElement for MessageBubble {
             .pt(px(gap))
             .px(px(m.margin))
             .when(mine, |v| v.justify_end())
+            .when(self.highlighted, |v| v.bg(tone(Role::Selection)))
             .accessible(true)
             .label(spoken)
             .when_some(arrive, |v, motion| v.bind_motion(&motion))

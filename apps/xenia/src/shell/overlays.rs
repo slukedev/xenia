@@ -1,0 +1,50 @@
+//! What opens over the window: the search palette (wide windows), Settings where each dialect
+//! puts them (their own window on the desktops, a page over the app on phones and tablets), and
+//! the verification someone asked for.
+
+use nsh_core::desktop::WindowKind;
+use nsh_core::element::desktop::{OpenChange, window as app_window};
+use nsh_core::prelude::*;
+
+use super::{Nav, mounts};
+use crate::engine::AppStore;
+use crate::screens::search;
+use crate::theme::platform;
+use crate::ui::{modal_page, palette_card};
+
+pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElement {
+    let mobile = untracked(platform).is_mobile();
+    let settings = if is_desktop() && !mobile {
+        // A window of its own, as Settings are on the desktops: it keeps its place, and the
+        // conversation stays usable beside it.
+        app_window()
+            .id("settings")
+            .kind(WindowKind::Dialog)
+            .parent("main")
+            .title("Settings")
+            .default_size(size(px(720.0), px(560.0)))
+            .restore_bounds(true)
+            .open(move || nav.settings.get())
+            .on_open_change(move |e: &OpenChange| nav.settings.set(e.open))
+            .content(mounts::settings)
+            .into_element()
+    } else {
+        when(
+            move || nav.settings.get(),
+            move || modal_page("Settings", mounts::settings(), move || nav.settings.set(false)),
+        )
+        .into_element()
+    };
+    view()
+        .child(when(
+            move || nav.palette.get() && !compact.get(),
+            move || {
+                palette_card("Search", search::palette(move || nav.palette.set(false)), move || nav.palette.set(false))
+            },
+        ))
+        .child(settings)
+        .child(dynamic(move || {
+            // A new request replaces the sheet; the sheet takes the request when it closes.
+            store.verification().map(|request| untracked(move || mounts::verification(request)))
+        }))
+}

@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod platform;
+pub mod screens;
 mod shell;
 pub mod theme;
 pub mod ui;
@@ -22,6 +23,13 @@ fn native(registry: &mut Registry) {
 /// `XENIA_GALLERY` set it shows the `ui` gallery instead.
 #[component]
 pub fn App() -> impl IntoElement {
+    #[cfg(debug_assertions)]
+    if let Some(which) = screens::conversation::preview::requested() {
+        return screens::conversation::preview::root(which).into_element();
+    }
+    if screens::settings::preview_requested() {
+        return screens::settings::preview_root().into_element();
+    }
     if ui::gallery::requested() {
         return app_window().id("main").content(ui::gallery::gallery).into_element();
     }

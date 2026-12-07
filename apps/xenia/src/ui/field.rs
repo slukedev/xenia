@@ -1,6 +1,7 @@
 //! Text fields and the search field.
 
 use nsh_base::input;
+use nsh_core::AutoFill;
 use nsh_core::prelude::*;
 
 use super::{Icon, IconSize, icon, icon_button};
@@ -17,11 +18,35 @@ pub struct TextField {
     leading: Option<Icon>,
     error: Option<Box<dyn Fn() -> Option<SharedString>>>,
     disabled: Option<Box<dyn Fn() -> bool>>,
+    content: Option<FieldContent>,
+}
+
+/// What a field holds, for the system keyboard, autofill and password managers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldContent {
+    /// A sign-in name or address: no capitals or corrections, the username autofill.
+    Username,
+    /// The password of an existing account.
+    Password,
+    /// A password being made: the password manager may suggest one.
+    NewPassword,
+    /// A server address: the URL keyboard, no capitals or corrections.
+    Url,
+    /// A code or key typed exactly: no capitals or corrections, no autofill.
+    Code,
 }
 
 /// A text field named `label` for screen readers and shown above the field on the desktops.
 pub fn text_field(label: impl Into<SharedString>) -> TextField {
-    TextField { label: label.into(), placeholder: None, masked: false, leading: None, error: None, disabled: None }
+    TextField {
+        label: label.into(),
+        placeholder: None,
+        masked: false,
+        leading: None,
+        error: None,
+        disabled: None,
+        content: None,
+    }
 }
 
 impl TextField {
@@ -52,6 +77,12 @@ impl TextField {
     /// Refuses input while `disabled` holds.
     pub fn disabled(mut self, disabled: impl Fn() -> bool + 'static) -> Self {
         self.disabled = Some(Box::new(disabled));
+        self
+    }
+
+    /// What the field holds: sets the keyboard, autofill and corrections.
+    pub fn content(mut self, content: FieldContent) -> Self {
+        self.content = Some(content);
         self
     }
 
@@ -104,6 +135,7 @@ impl TextField {
                     .on_change(move |text: &str| on_change(text.to_owned()))
                     .on_submit(move |text: &str| on_submit(text.to_owned()))
                     .masked(self.masked)
+                    .when_some(self.content, apply_content)
                     .readonly(is_disabled)
                     .placeholder(self.placeholder.unwrap_or_else(|| self.label.clone()).to_string())
                     .placeholder_color(|| nsh_core::prelude::color(theme_color(Role::MutedForeground)))
@@ -136,6 +168,17 @@ impl TextField {
                             .accessibility_live_region(|| nsh_core::LiveRegion::Polite),
                     )
             }))
+    }
+}
+
+fn apply_content(field: nsh_core::element::Input, content: FieldContent) -> nsh_core::element::Input {
+    let field = field.auto_capitalize(AutoCapitalize::None).auto_correct(false);
+    match content {
+        FieldContent::Username => field.auto_fill(AutoFill::Username),
+        FieldContent::Password => field.auto_fill(AutoFill::Password),
+        FieldContent::NewPassword => field.auto_fill(AutoFill::NewPassword),
+        FieldContent::Url => field.keyboard_type(KeyboardType::Url).auto_fill(AutoFill::Off),
+        FieldContent::Code => field.auto_fill(AutoFill::Off),
     }
 }
 

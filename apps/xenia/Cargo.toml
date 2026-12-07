@@ -21,6 +21,10 @@ xenia-core = { path = "../../crates/xenia-core" }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
 thiserror = "2.0.21"
 keyring-core = "1.1.0"
+# Thumbnails and avatars are decoded off the UI thread; times are shown in the device's zone.
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+serde = "1.0.228"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 directories = "6.0.0"
