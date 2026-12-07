@@ -62,14 +62,24 @@ fn page(store: crate::engine::AppStore, conversation: ConversationRef, preview: 
             members.set(Some(answer.map_err(|_| ())));
         });
     }
-    let seed = name.clone();
+    let face = {
+        let (name, summary) = (name.clone(), summary.clone());
+        move || {
+            let room = summary().filter(|s| !s.is_dm && !s.is_direct).map(|s| person_index(&s.avatar_seed));
+            let face = avatar(name()).size(AvatarSize::Points(72.0));
+            match room {
+                Some(index) => face.kind(AvatarKind::Room).color(index),
+                None => face,
+            }
+        }
+    };
     let head = view()
         .items_center()
         .gap_2()
         .px_4()
         .pt_6()
         .pb_2()
-        .child(dynamic(move || avatar(seed()).kind(AvatarKind::Room).size(AvatarSize::Points(72.0))))
+        .child(dynamic(face))
         .child(
             text(move || SharedString::from(name()))
                 .typeset(TextRole::Title)
@@ -88,6 +98,20 @@ fn page(store: crate::engine::AppStore, conversation: ConversationRef, preview: 
     let notify = can(|c| c.notification_modes).then(|| {
         let summary = summary.clone();
         let reference = conversation.clone();
+        // The choice shows at once; the store's own word can't tell Mentions Only from All
+        // Messages until the core confirms it.
+        let chosen = signal(None::<NotificationMode>);
+        let effective = computed(move || summary().map(|s| store.notification_mode(&s)));
+        let in_flight = {
+            let reference = reference.clone();
+            computed(move || store.pending(&reference).is_some_and(|p| p.is_muted.is_some()))
+        };
+        effect(move || {
+            let settled = effective.get() == chosen.get() || !in_flight.get();
+            if settled && untracked(|| chosen.get()).is_some() {
+                chosen.set(None);
+            }
+        });
         row("Notifications").trailing(select(
             "Notifications",
             vec![
@@ -95,7 +119,7 @@ fn page(store: crate::engine::AppStore, conversation: ConversationRef, preview: 
                 ("mentions".into(), "Mentions Only".into()),
                 ("mute".into(), "Mute".into()),
             ],
-            move || summary().map(|s| mode_value(s.notification_mode)),
+            move || chosen.get().or_else(|| effective.get()).map(mode_value),
             move |value| {
                 let mode = match value.as_deref() {
                     Some("mentions") => NotificationMode::MentionsOnly,
@@ -103,6 +127,7 @@ fn page(store: crate::engine::AppStore, conversation: ConversationRef, preview: 
                     _ => NotificationMode::AllMessages,
                 };
                 store.set_notification_mode(reference.clone(), mode);
+                chosen.set(Some(mode));
             },
         ))
     });

@@ -16,7 +16,8 @@ use crate::theme::{
     motion_tokens, platform, tone,
 };
 use crate::ui::{
-    ButtonVariant, Icon, IconSize, MenuEntry, avatar, button, icon, icon_button, menu, message_input, show_toast,
+    ButtonVariant, Icon, IconSize, MenuEntry, avatar, button, icon, icon_button, icon_points, menu, message_input,
+    show_toast,
 };
 
 /// A message being replied to.
@@ -74,6 +75,15 @@ impl Composer {
             typing_sent: stored(false),
             draft_epoch: stored(0),
             next_key: stored(0),
+        }
+    }
+
+    /// The draft to keep: the text being written, or what an edit set aside. Reading subscribes.
+    pub fn draft_text(&self) -> String {
+        if self.editing.with(Option::is_some) {
+            self.editing.get().map(|e| e.stashed).unwrap_or_default()
+        } else {
+            self.text.get()
         }
     }
 
@@ -255,14 +265,15 @@ impl Ctx {
     }
 
     pub fn save_draft(&self) {
+        let text = untracked(|| self.composer.draft_text());
+        self.save_draft_text(text);
+    }
+
+    /// Saves `text` as the draft; reads no signal, so a closing screen's cleanup can call it.
+    pub fn save_draft_text(&self, text: String) {
         if self.preview_name.is_some() {
             return;
         }
-        let c = self.composer;
-        let text = untracked(|| {
-            if c.editing.with(Option::is_some) { c.editing.get().map(|e| e.stashed) } else { Some(c.text.get()) }
-        })
-        .unwrap_or_default();
         let conversation = self.conversation.clone();
         let root = self.thread_root.clone();
         drop(self.store.request(move |m| async move { m.save_draft(conversation, root, text).await }));
@@ -596,7 +607,7 @@ pub fn composer(ctx: &Ctx) -> impl IntoElement {
                             _ => Role::Secondary,
                         }))
                         .when(glass, |v| v.glass_effect(nsh_core::GlassEffect::Regular))
-                        .when(matches!(p, Platform::Windows | Platform::MacOs), |v| {
+                        .when(matches!(p, Platform::Windows | Platform::MacOs | Platform::Ios), |v| {
                             v.border_1().border_color(tone(Role::Input))
                         })
                         .moves_colors(MotionDuration::Instant, Ease::Move)
@@ -788,11 +799,13 @@ fn account_label(ctx: &Ctx) -> impl IntoElement {
                 .items_center()
                 .gap_1()
                 .px_3()
+                .child(view().text_color(move || crate::theme::person_color(tint as usize)).child(icon_points(
+                    Icon::from_symbol(&info.symbol),
+                    12.0,
+                    true,
+                )))
                 .child(
-                    view().w(px(8.0)).h(px(8.0)).rounded_full().bg(move || crate::theme::person_color(tint as usize)),
-                )
-                .child(
-                    text(format!("From {}", info.name))
+                    text(format!("From {}", info.title))
                         .typeset(TextRole::Caption)
                         .text_color(tone(Role::MutedForeground)),
                 ),

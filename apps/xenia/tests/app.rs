@@ -125,7 +125,7 @@ fn a_secret_store_that_does_not_answer_stops_the_app() -> Result<(), String> {
         ..engine::ephemeral_options(dir.path())
     };
     let mut app = start::<AppHarness>(options);
-    app.wait_for_within("text:Keyring unavailable", Duration::from_secs(20))?;
+    app.wait_for_within("text:Keyring Unavailable", Duration::from_secs(20))?;
     assert!(!dir.path().join("stores").exists(), "nothing is written without a secret store");
     Ok(())
 }

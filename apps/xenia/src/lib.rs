@@ -2,12 +2,14 @@
 //! through `engine::app_store()`; the platform's services are in `platform`.
 
 pub mod engine;
+pub mod integrations;
 pub mod platform;
 pub mod screens;
 mod shell;
 pub mod theme;
 pub mod ui;
 
+use nsh_core::desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 
@@ -39,10 +41,13 @@ pub fn App() -> impl IntoElement {
 /// The root's content for `store`: what tests mount with an engine of their own.
 pub fn root(store: AppStore) -> impl IntoElement {
     theme::install();
+    // Appearance, contrast and the core's settings as the user left them, before the first frame.
+    store.restore_preferences();
     engine::follow_lifecycle(store);
+    integrations::start(store);
     // One declaration everywhere: off the desktops `window()` shows its content in the app's
-    // one surface.
-    app_window().id("main").content(move || {
+    // one surface. On the desktops the app draws its own title row.
+    app_window().id("main").attributes(main_window_attributes()).content(move || {
         view().flex_1().child(shell::content(store)).child(
             view()
                 .absolute()
@@ -54,4 +59,22 @@ pub fn root(store: AppStore) -> impl IntoElement {
                 .child(ui::toaster()),
         )
     })
+}
+
+/// On desktop the main window hides the system's title bar: each column's own bar takes its
+/// place, as tall as the dialect's, with the window controls centered in it. Phone dialects
+/// (previewed in a desktop window) keep the system's bar above their own header.
+fn main_window_attributes() -> WindowAttributes {
+    let height = match untracked(theme::platform) {
+        theme::Platform::MacOs => 52.0,
+        theme::Platform::Windows => 48.0,
+        theme::Platform::Gnome => 47.0,
+        theme::Platform::Ios | theme::Platform::Android => return WindowAttributes::default(),
+    };
+    let mut bar = TitleBarOptions::default();
+    bar.style = TitleBarStyle::Hidden;
+    bar.height = Some(px(height));
+    let mut attributes = WindowAttributes::default();
+    attributes.title_bar = Some(bar);
+    attributes
 }

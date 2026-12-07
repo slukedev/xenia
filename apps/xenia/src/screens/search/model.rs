@@ -53,7 +53,9 @@ pub struct SearchModel {
 impl SearchModel {
     /// A search owned by the current owner: closing what shows it stops everything.
     pub fn new(store: AppStore) -> Self {
-        let model = SearchModel {
+        // Its signals live in a root of their own, which the cleanup below lets go after it has
+        // read them: an owner's cleanups run after what it owns is gone.
+        let (signals, model) = nsh_core::element::create_root(|| SearchModel {
             store,
             query: signal(String::new()),
             conversations: signal(Vec::new()),
@@ -68,12 +70,13 @@ impl SearchModel {
             found: Latest::new(),
             waits: stored(Vec::new()),
             open: stored(None),
-        };
+        });
         // Closed: the core stops reading history for it.
         cleanup(move || {
-            if let Some(Some(search)) = model.open.try_with(Option::take) {
+            if let Some(search) = model.open.with(Option::take) {
                 search.cancel();
             }
+            signals.dispose();
         });
         model
     }

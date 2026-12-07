@@ -7,6 +7,7 @@ mod bridge;
 mod errors;
 mod lifecycle;
 mod lists;
+mod notifications;
 mod request;
 mod store;
 

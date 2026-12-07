@@ -6,7 +6,6 @@ mod model;
 
 use std::collections::HashMap;
 
-use nsh_base::{CommandEntry, CommandItem, command};
 use nsh_core::keymap::Keystroke;
 use nsh_core::prelude::*;
 use xenia_core::{ConversationRef, ConversationSummary, MessageHit};
@@ -18,7 +17,8 @@ use crate::screens::lists::{self, copy};
 use crate::shell::{Nav, nav};
 use crate::theme::{Role, TextRole, Typeset, person_index, platform, tone};
 use crate::ui::{
-    AvatarKind, AvatarSize, Icon, IconSize, avatar, empty_state, icon, marked_text, press_row, search_field, spinner,
+    AvatarKind, AvatarSize, CommandEntry, CommandItem, Icon, IconSize, avatar, command_palette, empty_state, icon,
+    marked_text, press_row, search_field, spinner,
 };
 
 /// A command search can run, found by its name or a word for it.
@@ -299,38 +299,27 @@ pub fn palette(on_close: impl Fn() + Clone + 'static) -> impl IntoElement {
     let close = on_close.clone();
     let render = move |entry: &CommandEntry| {
         let hit = by_id.with_untracked(|m| m.get(entry.id.as_str()).cloned());
-        view().flex_row().items_center().flex_1().px_2().py(px(6.0)).child(hit.map(|h| hit_row(store, &h)))
+        view().flex_1().min_w(px(0.0)).child(hit.map(|h| hit_row(store, &h))).into_element()
     };
     view()
         .w_full()
         .gap_1()
         .child(
-            command()
-                .items(items)
-                .filterable(false)
-                .query(move || Some(SharedString::from(search.query.get())))
-                .on_query_change(move |q: &SharedString| search.set_query(q.to_string()))
-                .on_select(move |id: &SharedString| {
-                    if let Some(hit) = by_id.with_untracked(|m| m.get(id.as_str()).cloned()) {
-                        close();
-                        choose(store, nav, &hit, false);
-                    }
-                })
-                .on_cancel(on_close)
-                .placeholder("Search conversations, people and messages")
-                .accessibility_label("Search conversations, people and messages")
-                .auto_focus(true)
-                .loading(move || search.searching_messages.get() || search.searching_people.get())
-                .separator(false)
-                .search_bar_class("flex-row items-center gap-2 px-3 h-11")
-                .search_class("flex-1 text-base")
-                .list_class("max-h-[420px]")
-                .item_class("flex-row items-center rounded-md mx-1 focus:bg-selection hover:bg-hover")
-                .group_class("px-3 pt-3 pb-1 text-xs font-semibold text-muted-foreground")
-                .search_prefix(
-                    view().text_color(tone(Role::MutedForeground)).child(icon(Icon::Search, IconSize::Inline)),
-                )
-                .render_item(render),
+            command_palette(
+                "Search conversations, people and messages",
+                items,
+                move || SharedString::from(search.query.get()),
+                move |q| search.set_query(q.to_string()),
+                render,
+            )
+            .on_select(move |id: &SharedString| {
+                if let Some(hit) = by_id.with_untracked(|m| m.get(id.as_str()).cloned()) {
+                    close();
+                    choose(store, nav, &hit, false);
+                }
+            })
+            .on_cancel(on_close)
+            .loading(move || search.searching_messages.get() || search.searching_people.get()),
         )
         .child(status(search))
 }

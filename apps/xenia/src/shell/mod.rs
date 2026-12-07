@@ -17,7 +17,7 @@ use nsh_core::prelude::*;
 
 use crate::engine::{AppStore, Phase, StartError};
 use crate::platform::SecretsError;
-use crate::theme::{MotionDuration, Role, enter_motion, motion_tokens, tone};
+use crate::theme::{MotionDuration, Platform, Role, enter_motion, motion_tokens, tone};
 use crate::ui::{ButtonVariant, Icon, button, empty_state};
 
 /// The window's content for where the app is.
@@ -55,6 +55,8 @@ fn shell(store: AppStore) -> impl IntoElement {
     let nav = Nav::new(store);
     provide_context(nav);
     commands::install(store, nav);
+    #[cfg(debug_assertions)]
+    open_requested(store, nav);
     let compact = computed(|| horizontal_size_class() == SizeClass::Compact);
     view()
         .flex_1()
@@ -73,13 +75,18 @@ fn shell(store: AppStore) -> impl IntoElement {
 
 /// Why the app can't start, and the one thing to do.
 fn failed(error: &StartError) -> impl IntoElement {
+    // Apple and GNOME title their alerts in Title Case; Windows and Material in sentence case.
+    let title_case = matches!(untracked(crate::theme::platform), Platform::Ios | Platform::MacOs | Platform::Gnome);
+    let (keyring, cant_start) = if title_case {
+        ("Keyring Unavailable", "Xenia Can\u{2019}t Start")
+    } else {
+        ("Keyring unavailable", "Xenia can\u{2019}t start")
+    };
     let (title, detail) = match error {
-        StartError::Secrets(SecretsError::Unsupported) => {
-            ("Keyring unavailable", "This device has no secure place for passwords.")
-        }
-        StartError::Secrets(_) => ("Keyring unavailable", keyring_help()),
-        StartError::Storage(_) => ("Xenia Can\u{2019}t Start", "Free some space, then open Xenia again."),
-        StartError::Stopped => ("Xenia Can\u{2019}t Start", "Open Xenia again."),
+        StartError::Secrets(SecretsError::Unsupported) => (keyring, "This device has no secure place for passwords."),
+        StartError::Secrets(_) => (keyring, keyring_help()),
+        StartError::Storage(_) => (cant_start, "Free some space, then open Xenia again."),
+        StartError::Stopped => (cant_start, "Open Xenia again."),
     };
     let action = is_desktop().then(|| {
         button()
@@ -107,4 +114,31 @@ fn keyring_help() -> &'static str {
     } else {
         "Start GNOME Keyring or KWallet, then open Xenia again."
     }
+}
+
+/// Debug builds: `XENIA_OPEN=<conversation name>` opens it once the lists know it, and
+/// `XENIA_DETAILS=1` shows its details too, for screenshots.
+#[cfg(debug_assertions)]
+fn open_requested(store: AppStore, nav: Nav) {
+    let Some(name) = std::env::var("XENIA_OPEN").ok().filter(|n| !n.trim().is_empty()) else { return };
+    let details = std::env::var("XENIA_DETAILS").is_ok_and(|v| v == "1");
+    let done = stored(false);
+    effect(move || {
+        let found = store.directory().by_ref.iter().find(|(_, c)| c.name == name).map(|(r, _)| r.clone());
+        if let Some(conversation) = found
+            && !done.replace(true)
+        {
+            untracked(|| {
+                let compact = horizontal_size_class() == SizeClass::Compact;
+                nav.open(conversation.clone(), compact);
+                if details {
+                    if compact {
+                        nav.push(Route::Details(conversation));
+                    } else {
+                        nav.details.set(true);
+                    }
+                }
+            });
+        }
+    });
 }

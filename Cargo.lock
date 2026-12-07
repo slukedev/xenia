@@ -10206,6 +10206,7 @@ dependencies = [
  "tokio",
  "windows-native-keyring-store",
  "xenia-core",
+ "xenia-xmpp",
  "zbus-secret-service-keyring-store",
 ]
 

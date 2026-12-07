@@ -77,7 +77,7 @@ pub use mentions::*;
 pub use messenger::*;
 pub use models::*;
 pub use network::{AccountCapabilities, EncryptionIdentity, IdentityTrust};
-pub use notifications::{IncomingMessage, NotificationContext};
+pub use notifications::{IncomingMessage, NotificationContext, effective_notification_mode};
 pub use organize::{Category, CategorySuggestion, OrganizeMode, OrganizeSettings, SuggestedCategory};
 pub use platform::*;
 pub use push::*;

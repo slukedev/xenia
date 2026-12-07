@@ -7,7 +7,7 @@ use super::{Nav, mounts, sidebar};
 use crate::engine::AppStore;
 use crate::screens::lists::{self, compose_button, filter_chips, filter_menu, find_field, list_title};
 use crate::theme::{MotionDuration, Platform, Role, TextRole, Typeset, platform, tone};
-use crate::ui::{Icon, icon_button, toolbar, window_title_bar};
+use crate::ui::{Icon, icon_button, toolbar, window_title_bar, window_title_bar_on};
 
 /// Where the pane collapses to icons on Windows.
 const PANE_COLLAPSES_BELOW: f32 = 1000.0;
@@ -56,8 +56,10 @@ fn sidebar_column(store: AppStore, nav: Nav, p: Platform) -> impl IntoElement {
         }
     };
     let top = move || match p {
+        // The sidebar's own material runs up under the traffic lights (GNOME: its header bar).
         Platform::MacOs | Platform::Gnome => Some(
-            window_title_bar(
+            window_title_bar_on(
+                Role::Sidebar,
                 || if untracked(platform) == Platform::Gnome { "Xenia".into() } else { SharedString::default() },
                 Vec::new(),
                 vec![
@@ -112,8 +114,9 @@ fn list_column(store: AppStore, nav: Nav, p: Platform) -> impl IntoElement {
             .into_element(),
     ];
     let bar = match p {
+        // Each column carries its own color up to the window's top edge.
         Platform::MacOs | Platform::Gnome | Platform::Windows => {
-            window_title_bar(title, leading, actions).into_element()
+            window_title_bar_on(Role::Background, title, leading, actions).into_element()
         }
         _ => crate::ui::page_header(title, leading, actions, false).into_element(),
     };
@@ -135,13 +138,13 @@ fn list_column(store: AppStore, nav: Nav, p: Platform) -> impl IntoElement {
 fn detail_column(nav: Nav) -> impl IntoElement {
     view().flex_1().h_full().min_w(px(0.0)).bg(tone(Role::Background)).child(dynamic(move || {
         match nav.selected.get() {
+            // The conversation's own title bar is the column's share of the title row.
             Some(conversation) => untracked(move || {
                 let arrive = motion().entering(crate::theme::enter_motion(MotionDuration::Base, 0.0, false));
                 view()
                     .flex_1()
                     .bind_motion(&arrive)
-                    .child(window_drag_strip())
-                    .child(mounts::conversation(conversation))
+                    .child(mounts::conversation(conversation, nav.details))
                     .into_element()
             }),
             None => untracked(|| {
@@ -166,7 +169,7 @@ fn detail_column(nav: Nav) -> impl IntoElement {
 fn window_drag_strip() -> AnyElement {
     match untracked(platform) {
         Platform::MacOs | Platform::Gnome => {
-            window_title_bar(SharedString::default, Vec::new(), Vec::new()).into_element()
+            window_title_bar_on(Role::Background, SharedString::default, Vec::new(), Vec::new()).into_element()
         }
         _ => view().into_element(),
     }

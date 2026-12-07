@@ -90,24 +90,7 @@ pub fn toggle_muted(store: AppStore, t: &Target) {
 
 /// The mode the conversation notifies with now, what's been chosen since included.
 pub fn notification_mode(store: AppStore, t: &Target) -> NotificationMode {
-    match store.pending(&t.reference()).and_then(|p| p.is_muted) {
-        Some(true) => NotificationMode::Mute,
-        Some(false) => NotificationMode::AllMessages,
-        None => effective_mode(&t.summary),
-    }
-}
-
-/// The core's rule (`xenia_core::effective_notification_mode`, which the crate doesn't export to
-/// Rust): the room's own choice, else direct chats notify for everything and groups for mentions.
-/// Groups set to notify for everything in Settings aren't readable from the store yet.
-fn effective_mode(summary: &ConversationSummary) -> NotificationMode {
-    if summary.has_own_notification_mode {
-        summary.notification_mode
-    } else if summary.is_direct {
-        NotificationMode::AllMessages
-    } else {
-        NotificationMode::MentionsOnly
-    }
+    store.notification_mode(&t.summary)
 }
 
 /// Asks, then leaves (or deletes the chat); screens showing it go back first.
@@ -180,7 +163,6 @@ pub fn menu(store: AppStore, nav: Nav, t: &Target) -> Vec<MenuEntry> {
         entries.push(MenuEntry::item(Some(Icon::Archive), label, move || toggle_archived(store, &target)));
     }
     if t.can.notification_modes {
-        let current = notification_mode(store, t);
         let modes = [
             (NotificationMode::AllMessages, "All Messages"),
             (NotificationMode::MentionsOnly, "Mentions Only"),
@@ -190,9 +172,10 @@ pub fn menu(store: AppStore, nav: Nav, t: &Target) -> Vec<MenuEntry> {
             .into_iter()
             .map(|(mode, label)| {
                 let target = t.reference();
+                let summary = t.summary.clone();
                 MenuEntry::Check {
                     label: label.into(),
-                    checked: std::rc::Rc::new(move || current == mode),
+                    checked: std::rc::Rc::new(move || store.notification_mode(&summary) == mode),
                     toggle: std::rc::Rc::new(move || store.set_notification_mode(target.clone(), mode)),
                 }
             })

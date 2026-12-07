@@ -34,7 +34,7 @@ use crate::theme::{
 };
 use crate::ui::{
     AvatarKind, AvatarSize, ButtonVariant, Icon, IconSize, avatar, button, empty_state, icon, icon_button, icon_points,
-    page_header, spinner, window_title_bar,
+    page_header, spinner, window_title_bar_on,
 };
 
 /// Everything a conversation's parts share.
@@ -134,40 +134,124 @@ impl Ctx {
 }
 
 /// The conversation screen: its header, timeline and composer, with details beside it on wide
-/// windows.
-pub fn conversation_screen(conversation: ConversationRef) -> impl IntoElement {
-    let store = app_store();
-    let (tx, rx) = mpsc::unbounded_channel();
-    let timeline = Timeline::new();
-    let backend = CoreBackend::open(store, conversation.clone(), tx, move |error| timeline.failed.set(Some(error)));
-    timeline.follow(rx);
-    let ctx = Ctx::new(store, conversation.clone(), backend, timeline, None);
-    store.set_open_conversation(Some(conversation));
-    cleanup(move || store.set_open_conversation(None));
-    screen(ctx, true)
+/// windows. `details` says whether they show; the host owns it (the shell's Show Details, the
+/// header's button and the sheet all set the same signal).
+pub fn conversation_screen(conversation: ConversationRef, details: Signal<bool>) -> impl IntoElement {
+    screen(open_ctx(conversation, details), true)
 }
 
-/// The conversation without its header, for a host that draws one; `conversation_actions` gives
-/// the header's buttons.
+/// The conversation without its header, for a host that draws one with
+/// [`conversation_header_title`] (phones, where the stack's header carries Back and Details).
 pub fn conversation_body(conversation: ConversationRef) -> impl IntoElement {
+    screen(open_ctx(conversation, signal(false)), false)
+}
+
+fn open_ctx(conversation: ConversationRef, details: Signal<bool>) -> Ctx {
     let store = app_store();
     let (tx, rx) = mpsc::unbounded_channel();
     let timeline = Timeline::new();
     let backend = CoreBackend::open(store, conversation.clone(), tx, move |error| timeline.failed.set(Some(error)));
     timeline.follow(rx);
-    let ctx = Ctx::new(store, conversation.clone(), backend, timeline, None);
-    store.set_open_conversation(Some(conversation));
-    cleanup(move || store.set_open_conversation(None));
-    screen(ctx, false)
+    let mut ctx = Ctx::new(store, conversation.clone(), backend, timeline, None);
+    ctx.details = details;
+    store.set_open_conversation(Some(conversation.clone()));
+    // Opening another one may already have told the store; only this one's own goes.
+    cleanup(move || {
+        if untracked(|| store.open_conversation()).as_ref() == Some(&conversation) {
+            store.set_open_conversation(None);
+        }
+    });
+    ctx
+}
+
+/// What a host's header shows for `conversation`: its face and name, and the lock when it is
+/// encrypted. iOS stacks the face over the name, as Messages does; elsewhere they sit in a row.
+pub fn conversation_header_title(conversation: ConversationRef) -> impl IntoElement {
+    let store = app_store();
+    let p = untracked(platform);
+    let summary = computed(move || store.conversation(&conversation));
+    let name =
+        move || -> SharedString { summary.with(|s| s.as_ref().map(|s| s.name.clone()).unwrap_or_default()).into() };
+    let face = dynamic(move || {
+        let (seed, room, color) = summary.with(|s| {
+            s.as_ref().map_or((String::new(), false, 0), |s| {
+                (s.name.clone(), !s.is_dm && !s.is_direct, crate::theme::person_index(&s.avatar_seed))
+            })
+        });
+        untracked(move || {
+            let mut face = avatar(seed).kind(if room { AvatarKind::Room } else { AvatarKind::Person }).size(
+                AvatarSize::Points(match p {
+                    Platform::Ios => 28.0,
+                    Platform::Android => 40.0,
+                    _ => 28.0,
+                }),
+            );
+            if room {
+                face = face.color(color);
+            }
+            face
+        })
+    });
+    let lock = dynamic(move || {
+        summary.with(|s| s.as_ref().is_some_and(|s| s.encryption.is_encrypted())).then(|| {
+            view()
+                .text_color(tone(Role::MutedForeground))
+                .accessible(true)
+                .label("End-to-end encrypted")
+                .child(icon_points(Icon::Lock, 11.0, true))
+        })
+    });
+    let label = text(name)
+        .typeset_weight(
+            match p {
+                Platform::Ios => TextRole::Caption,
+                Platform::Android => TextRole::Title,
+                _ => TextRole::Headline,
+            },
+            if p == Platform::Android { FontWeight::NORMAL } else { FontWeight::SEMIBOLD },
+        )
+        .number_of_lines(1)
+        .flex_shrink(1.0)
+        .role(AccessibilityRole::Header);
+    let line = view().flex_row().items_center().gap_1().min_w(px(0.0)).child(label).child(lock);
+    if p == Platform::Ios {
+        view().items_center().gap(px(2.0)).min_w(px(0.0)).child(face).child(line).into_element()
+    } else {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .min_w(px(0.0))
+            .when(p == Platform::Gnome, |v| v.justify_center())
+            .child(face)
+            .child(line)
+            .into_element()
+    }
 }
 
 /// The whole screen around `ctx`, with its own header when `header`.
 pub fn screen(ctx: Ctx, header: bool) -> impl IntoElement {
     ctx.load_draft();
+    // A cleanup runs after its owner's signals are gone, so the draft it saves is kept here, a
+    // plain value, from the first change on (one never touched isn't saved over the stored one).
+    let draft = Rc::new(std::cell::RefCell::new(None::<String>));
+    {
+        let mirror = draft.clone();
+        let c = ctx.composer;
+        let first = std::cell::Cell::new(true);
+        effect(move || {
+            let now = c.draft_text();
+            if !first.replace(false) {
+                mirror.replace(Some(now));
+            }
+        });
+    }
     let closing = ctx.clone();
     cleanup(move || {
         closing.backend.set_typing(false);
-        closing.save_draft();
+        if let Some(text) = draft.take() {
+            closing.save_draft_text(text);
+        }
     });
     follow_reading(&ctx);
     let p = untracked(platform);
@@ -192,11 +276,15 @@ pub fn screen(ctx: Ctx, header: bool) -> impl IntoElement {
             let ctx = ctx.clone();
             move || {
                 let slide = motion().entering(enter_motion(MotionDuration::Slow, 0.0, false));
+                let surface = if p == Platform::MacOs { Role::Sidebar } else { Role::Layer };
                 view()
                     .bind_motion(&slide)
                     .w(px(if p == Platform::MacOs { 300.0 } else { 340.0 }))
                     .h_full()
-                    .bg(tone(if p == Platform::MacOs { Role::Sidebar } else { Role::Layer }))
+                    .bg(tone(surface))
+                    .child(
+                        (!p.is_mobile()).then(|| window_title_bar_on(surface, SharedString::default, vec![], vec![])),
+                    )
                     .child(details::details_page(&ctx, true))
                     .into_element()
             }
@@ -296,14 +384,19 @@ fn title_bar(ctx: &Ctx) -> AnyElement {
         .into_element();
     let seed = name.clone();
     let group = ctx.is_group;
+    let color_ref = ctx.conversation.clone();
     let face = dynamic(move || {
-        avatar(seed())
+        let face = avatar(seed())
             .kind(if group { AvatarKind::Room } else { AvatarKind::Person })
-            .size(AvatarSize::Points(if p.is_mobile() { 32.0 } else { 28.0 }))
+            .size(AvatarSize::Points(if p.is_mobile() { 32.0 } else { 28.0 }));
+        match store.conversation(&color_ref).filter(|_| group) {
+            Some(s) => face.color(crate::theme::person_index(&s.avatar_seed)),
+            None => face,
+        }
     });
     match p {
         Platform::MacOs | Platform::Gnome | Platform::Windows => {
-            window_title_bar(name, vec![face, lock], vec![info]).into_element()
+            window_title_bar_on(Role::Background, name, vec![face, lock], vec![info]).into_element()
         }
         _ => page_header(name, vec![face], vec![lock, info], false).into_element(),
     }
@@ -400,7 +493,11 @@ fn jump_button(ctx: &Ctx) -> impl IntoElement {
                         .items_center()
                         .justify_center()
                         .bg(tone(if p.is_apple() { Role::GlassTint } else { Role::Popover }))
-                        .when(p.is_apple(), |v| v.glass_effect(nsh_core::GlassEffect::Regular))
+                        .when(p.is_apple(), |v| {
+                            v.glass_effect(nsh_core::GlassEffect::Regular)
+                                .border_1()
+                                .border_color(tone(Role::Separator))
+                        })
                         .shadow_md()
                         .hover(|s| s.bg(tone(Role::Hover)))
                         .active(|s| s.scale(0.95))

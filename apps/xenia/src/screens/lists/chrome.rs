@@ -70,16 +70,9 @@ pub(super) fn notices(source: impl Fn() -> ListSource + Clone + 'static) -> impl
                             .label("Sign In Again")
                             .variant(ButtonVariant::Primary)
                             .control_size(Size::Small)
-                            .on_press(move || nav.settings.set(true))
+                            .on_press(move || nav.signing_in.set(Some(account.id.clone())))
                             .into_element();
-                        notice_banner(
-                            Icon::Warning,
-                            Role::Warning,
-                            title,
-                            Some("Sign in to get new messages.".into()),
-                            Some(action),
-                        )
-                        .into_element()
+                        notice_banner(Icon::Warning, Role::Warning, title, None, Some(action)).into_element()
                     })
                 })
                 .collect::<Vec<_>>()

@@ -3,7 +3,7 @@
 //! compact width keeps it.
 
 use nsh_core::prelude::*;
-use xenia_core::{ConversationRef, ConversationSummary, Scope};
+use xenia_core::{AccountId, ConversationRef, ConversationSummary, Scope};
 
 use crate::engine::{AppStore, ListSource};
 
@@ -58,8 +58,11 @@ pub struct Nav {
     pub settings: Signal<bool>,
     /// The archive shown in the regular layout's list column.
     pub archive: Signal<bool>,
-    /// Details of the open conversation beside it (regular) .
+    /// Details of the open conversation beside it (wide windows); the conversation reads and
+    /// sets this one signal.
     pub details: Signal<bool>,
+    /// Signing this account in again.
+    pub signing_in: Signal<Option<AccountId>>,
     /// Asks before leaving this conversation.
     pub leaving: Signal<Option<ConversationSummary>>,
     /// Find in the list takes the keyboard (Cmd F).
@@ -82,6 +85,7 @@ impl Nav {
             settings: signal(false),
             archive: signal(false),
             details: signal(false),
+            signing_in: signal(None),
             leaving: signal(None),
             find: signal(0),
             pane_collapsed: signal(false),
@@ -93,7 +97,6 @@ impl Nav {
     /// (replacing one open already, so back returns to the list).
     pub fn open(&self, conversation: ConversationRef, compact: bool) {
         self.selected.set(Some(conversation.clone()));
-        self.details.set(false);
         self.store.set_open_conversation(Some(conversation.clone()));
         if compact {
             self.routes.update(|r| {
@@ -195,7 +198,6 @@ impl Nav {
     }
 }
 
-/// The navigation the shell provided.
 /// The next commit's column widths animate (instant with reduced motion).
 fn resize_columns() {
     if untracked(reduce_motion) {
@@ -206,6 +208,7 @@ fn resize_columns() {
     animate_layout(LayoutAnimation::all(LayoutTransition::new(LayoutCurve::EaseInEaseOut, ms)));
 }
 
+/// The navigation the shell provided.
 pub fn nav() -> Nav {
     use_context::<Nav>().unwrap_or_else(|| panic!("the shell provides Nav before the lists"))
 }

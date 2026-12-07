@@ -5,6 +5,7 @@
 pub mod gallery;
 pub mod icons;
 
+mod account_badge;
 mod avatar;
 mod bars;
 mod bubble;
@@ -26,10 +27,14 @@ mod sidebar;
 mod switch;
 mod toast;
 
+pub use account_badge::badged_avatar;
 pub use avatar::{
     AccountBadge, Avatar, AvatarKind, AvatarSize, BadgeTone, avatar, badge, count_badge, room_marker, unread_dot,
 };
-pub use bars::{page_header, page_header_on, tab_bar, toolbar, toolbar_cluster, toolbar_divider, window_title_bar};
+pub use bars::{
+    page_header, page_header_on, page_header_titled, tab_bar, toolbar, toolbar_cluster, toolbar_divider,
+    window_title_bar, window_title_bar_on,
+};
 pub use bubble::{Delivery, MessageBubble, RunPosition, message_bubble, message_bubble_with};
 pub use button::{Button, ButtonEvent, ButtonProps, ButtonVariant, button, icon_button};
 pub use conversation_row::{
@@ -46,7 +51,7 @@ pub use lifted::{Backdrop, lifted};
 pub use list::{ListRow, SwipeAction, divider, grouped_background, list_row, row, section};
 pub use message_field::message_input;
 pub use overlays::{MenuEntry, confirm, context_menu, dialog_action, dialog_card, menu, popover, sheet};
-pub use palette::{modal_page, palette_card};
+pub use palette::{CommandEntry, CommandItem, command_palette, modal_page, palette_card};
 pub use panes::{PaneItem, pane_switcher};
 pub use qr::{QrMatrix, encode as encode_qr, qr_code};
 pub use segmented::{SegmentStyle, segmented};

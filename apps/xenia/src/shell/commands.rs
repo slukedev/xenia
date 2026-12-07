@@ -243,7 +243,8 @@ fn menu(store: AppStore, nav: Nav, p: Platform) -> Vec<MenuItem> {
                 .disabled(!has_open),
             item(store, nav, if muted { "Unmute" } else { "Mute" }, Command::ToggleMuted).disabled(!has_open),
             MenuItem::separator(),
-            item(store, nav, "Show Details", Command::ShowDetails).disabled(!has_open),
+            item(store, nav, if nav.details.get() { "Hide Details" } else { "Show Details" }, Command::ShowDetails)
+                .disabled(!has_open),
             MenuItem::separator(),
             item(store, nav, "Next Conversation", Command::NextConversation),
             item(store, nav, "Previous Conversation", Command::PreviousConversation),

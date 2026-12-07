@@ -15,10 +15,10 @@ pub use chrome::{category_bar, compose_button, filter_chips, filter_menu, find_f
 
 use crate::engine::{AppStore, ListSource, app_store};
 use crate::shell::{Nav, Page, nav};
-use crate::theme::{Role, metrics, person_index, platform};
+use crate::theme::{Platform, Role, metrics, person_index, platform};
 use crate::ui::{
-    AccountBadge, AvatarKind, ButtonVariant, ConversationRowData, Icon, PreviewLead, Size, UnreadMark, avatar, button,
-    context_menu, conversation_row, conversation_row_skeleton, list_link_row,
+    AccountBadge, AvatarKind, AvatarSize, ButtonVariant, ConversationRowData, Icon, PreviewLead, Size, UnreadMark,
+    avatar, badged_avatar, button, context_menu, conversation_row, conversation_row_skeleton, list_link_row,
 };
 use actions::{Target, reference};
 
@@ -168,9 +168,8 @@ fn row_element(store: AppStore, nav: Nav, row: RowEntry, compact: bool) -> AnyEl
     let room = (!summary.is_dm && !summary.is_direct).then_some(summary.is_public);
     let time = copy::list_time(summary.timestamp_ms, untracked(locale_settings).hour_cycle.twelve_hour());
     let label = accessibility_label(&t, row.account_title.as_deref(), room, &preview, &time);
-    let mut face = avatar(summary.name.clone())
-        .kind(if room.is_some() { AvatarKind::Room } else { AvatarKind::Person })
-        .badge(row.badge);
+    let mut face =
+        avatar(summary.name.clone()).kind(if room.is_some() { AvatarKind::Room } else { AvatarKind::Person });
     if room.is_some() {
         face = face.color(person_index(&summary.avatar_seed));
     }
@@ -203,10 +202,10 @@ fn row_element(store: AppStore, nav: Nav, row: RowEntry, compact: bool) -> AnyEl
         time: time.into(),
         unread,
         muted: t.shown.is_muted,
-        pinned: t.shown.is_pinned && !p.is_mobile(),
+        pinned: t.shown.is_pinned && p != Platform::Ios,
         room,
         reserve_mark: row.reserve,
-        avatar: face.into_element(),
+        avatar: badged_avatar(face, AvatarSize::Row, row.badge),
         footer,
         accessibility_label: label.into(),
     };

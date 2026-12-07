@@ -3,14 +3,16 @@
 
 use nsh_base::{nav_page, nav_stack};
 use nsh_core::prelude::*;
-use xenia_core::{AccountId, OrganizeMode};
+use xenia_core::{AccountId, ConversationRef, OrganizeMode};
 
 use super::{Nav, Page, Route, mounts};
 use crate::engine::{AppStore, ListSource};
 use crate::screens::lists::{self, compose_button, filter_chips, filter_menu, list_title};
 use crate::screens::search::search_page;
 use crate::theme::{Platform, Role, platform, tone};
-use crate::ui::{ButtonVariant, Icon, button, icon_button, page_header, search_trigger, tab_bar, tab_item};
+use crate::ui::{
+    ButtonVariant, Icon, button, icon_button, page_header, page_header_titled, search_trigger, tab_bar, tab_item,
+};
 
 pub fn stack(store: AppStore, nav: Nav) -> impl IntoElement {
     // Opened while the window was wide: it stays open over the list.
@@ -25,13 +27,7 @@ pub fn stack(store: AppStore, nav: Nav) -> impl IntoElement {
         |route: &Route| route.key(),
         move |route, index| {
             let page = match route.get_untracked() {
-                Route::Conversation(c) => {
-                    let info = c.clone();
-                    let details = icon_button(Icon::Info, "Details")
-                        .on_press(move || nav.push(Route::Details(info.clone())))
-                        .into_element();
-                    pushed(nav, p, title_of(store, &c), mounts::conversation_body(c), vec![details])
-                }
+                Route::Conversation(c) => conversation_page(store, nav, p, c),
                 Route::Details(c) => pushed(nav, p, "Details".into(), mounts::details(c), Vec::new()),
                 Route::Archive(source) => pushed(
                     nav,
@@ -50,16 +46,38 @@ pub fn stack(store: AppStore, nav: Nav) -> impl IntoElement {
     ))
 }
 
-fn title_of(store: AppStore, conversation: &xenia_core::ConversationRef) -> SharedString {
-    store.conversation(conversation).map(|c| c.name).unwrap_or_default().into()
+/// The open conversation under the stack's one header: Back, its face and name, Details. iOS
+/// and Android show it in the system bar (`header_title`, `header_right`); the desktops' narrow
+/// windows draw the same header themselves.
+fn conversation_page(store: AppStore, nav: Nav, p: Platform, conversation: ConversationRef) -> NavPage {
+    let title = {
+        let c = conversation.clone();
+        move || -> SharedString { store.conversation(&c).map(|c| c.name).unwrap_or_default().into() }
+    };
+    let details = {
+        let c = conversation.clone();
+        move || {
+            let c = c.clone();
+            icon_button(Icon::Info, "Details").on_press(move || nav.push(Route::Details(c.clone()))).into_element()
+        }
+    };
+    let back = icon_button(back_icon(p), "Back").on_press(move || nav.pop()).into_element();
+    nav_page()
+        .title(title)
+        .header_title(mounts::conversation_title(conversation.clone()))
+        .header_right(details())
+        .header(page_header_titled(mounts::conversation_title(conversation.clone()), vec![back], vec![details()]))
+        .child(view().flex_1().bg(tone(Role::Background)).child(mounts::conversation_body(conversation)))
+}
+
+fn back_icon(p: Platform) -> Icon {
+    if p == Platform::Ios { Icon::ChevronLeft } else { Icon::ArrowLeft }
 }
 
 /// A page pushed over the list: the system header on iOS and Android, ours elsewhere.
 fn pushed(nav: Nav, p: Platform, title: SharedString, content: AnyElement, trailing: Vec<AnyElement>) -> NavPage {
     let header_title = title.clone();
-    let back = icon_button(if p == Platform::Ios { Icon::ChevronLeft } else { Icon::ArrowLeft }, "Back")
-        .on_press(move || nav.pop())
-        .into_element();
+    let back = icon_button(back_icon(p), "Back").on_press(move || nav.pop()).into_element();
     nav_page()
         .title(title)
         .header(page_header(move || header_title.clone(), vec![back], trailing, false))
@@ -79,6 +97,7 @@ fn list_page(store: AppStore, nav: Nav, p: Platform) -> NavPage {
         if p != Platform::Android { compose_button().into_element() } else { view().into_element() },
     ];
     let header = view()
+        .bg(tone(Role::Background))
         .child(page_header(title, vec![settings().into_element()], trailing, true))
         .child(view().px_4().pb_2().child(search_trigger("Search", move || nav.push(Route::Search))))
         .child(filter_chips(move || nav.page.get()));

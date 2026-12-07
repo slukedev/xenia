@@ -35,7 +35,39 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
         )
         .into_element()
     };
+    // Signing an account in again goes straight to its form: a small window of its own on the
+    // desktops, a page over the app on phones.
+    let sign_in_again = if is_desktop() && !mobile {
+        app_window()
+            .id("sign-in-again")
+            .kind(WindowKind::Dialog)
+            .parent("main")
+            .title("Sign In Again")
+            .default_size(size(px(460.0), px(520.0)))
+            .open(move || nav.signing_in.with(Option::is_some))
+            .on_open_change(move |e: &OpenChange| {
+                if !e.open {
+                    nav.signing_in.set(None);
+                }
+            })
+            .content(move || {
+                let account = untracked(|| nav.signing_in.get());
+                account.map(|id| mounts::sign_in_again(id, move || nav.signing_in.set(None)))
+            })
+            .into_element()
+    } else {
+        dynamic(move || {
+            nav.signing_in.get().map(|id| {
+                untracked(move || {
+                    let close = move || nav.signing_in.set(None);
+                    modal_page("Sign In Again", mounts::sign_in_again(id, close), close)
+                })
+            })
+        })
+        .into_element()
+    };
     view()
+        .child(sign_in_again)
         .child(when(
             move || nav.palette.get() && !compact.get(),
             move || {

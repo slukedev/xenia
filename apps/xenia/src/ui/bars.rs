@@ -14,6 +14,21 @@ pub fn window_title_bar(
     leading: Vec<AnyElement>,
     trailing: Vec<AnyElement>,
 ) -> impl IntoElement {
+    let surface = match untracked(platform) {
+        Platform::Windows => Role::Background,
+        _ => Role::Layer,
+    };
+    window_title_bar_on(surface, title, leading, trailing)
+}
+
+/// [`window_title_bar`] on `surface`: a column's own color carried up to the window's top edge
+/// (a sidebar's material under the traffic lights), so the bar and its column read as one.
+pub fn window_title_bar_on(
+    surface: Role,
+    title: impl Fn() -> SharedString + 'static,
+    leading: Vec<AnyElement>,
+    trailing: Vec<AnyElement>,
+) -> impl IntoElement {
     let p = untracked(platform);
     let centered = p == Platform::Gnome;
     title_bar()
@@ -26,10 +41,7 @@ pub fn window_title_bar(
             _ => 47.0,
         }))
         .px_2()
-        .bg(tone(match p {
-            Platform::Windows => Role::Background,
-            _ => Role::Layer,
-        }))
+        .bg(tone(surface))
         .child(view().flex_row().items_center().gap_1().children(leading))
         .child(
             text(title)
@@ -116,6 +128,50 @@ pub fn page_header_on(
                 .child(view().flex_row().items_center().children(trailing)),
         )
         .child(large.then(|| text(title).typeset(TextRole::Display).px_4().pb_2().role(AccessibilityRole::Header)))
+}
+
+/// A page header whose title is an element (a conversation's face and name): back or leading
+/// actions, the title, trailing actions, at the dialect's bar height. The title names itself to
+/// screen readers (a header).
+pub fn page_header_titled(
+    title: impl IntoElement,
+    leading: Vec<AnyElement>,
+    trailing: Vec<AnyElement>,
+) -> impl IntoElement {
+    let p = untracked(platform);
+    // iOS and GNOME center the title between equal sides; the others lead with it.
+    let centered = matches!(p, Platform::Ios | Platform::Gnome);
+    let side = |items: Vec<AnyElement>, end: bool| {
+        view()
+            .flex_row()
+            .items_center()
+            .when(centered, |v| v.flex_1())
+            .when(centered && end, |v| v.justify_end())
+            .children(items)
+    };
+    view().pt_safe_area().bg(tone(Role::Background)).child(
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .min_h(px(match p {
+                Platform::Android => 64.0,
+                Platform::Ios => 52.0,
+                _ => 48.0,
+            }))
+            .px_2()
+            .py_1()
+            .child(side(leading, false))
+            .child(
+                view()
+                    .flex_row()
+                    .min_w(px(0.0))
+                    .when(centered, |v| v.justify_center().flex_shrink(1.0))
+                    .when(!centered, |v| v.flex_1().px_1())
+                    .child(title),
+            )
+            .child(side(trailing, true)),
+    )
 }
 
 /// A floating bar of tabs at the bottom (iOS Liquid Glass, Material navigation bar): one per

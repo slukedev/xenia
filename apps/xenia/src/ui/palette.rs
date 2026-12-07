@@ -4,10 +4,12 @@
 
 use std::rc::Rc;
 
-use nsh_base::dialog;
+use nsh_base::{CommandElement, command, dialog};
+pub use nsh_base::{CommandEntry, CommandItem};
 use nsh_core::prelude::*;
 
 use crate::theme::{MotionDuration, Platform, RadiusRole, Role, corner, enter_motion, motion_tokens, platform, tone};
+use crate::ui::{Icon, IconSize, icon};
 
 pub fn palette_card(
     label: impl Into<SharedString>,
@@ -80,4 +82,36 @@ pub fn modal_page(
                 .text_color(tone(Role::Foreground))
                 .child(content),
         )
+}
+
+/// The palette's search and results: a field with the search glyph over grouped rows the arrow
+/// keys walk (the highlight is the list's selection fill, hover its wash), Return chooses and
+/// Escape cancels. The caller owns the query and the items (`filterable(false)`: it filters),
+/// and draws each row's content with `render`; `label` names the field and the list.
+pub fn command_palette(
+    label: impl Into<SharedString>,
+    items: impl Fn() -> Vec<CommandItem> + 'static,
+    query: impl Fn() -> SharedString + 'static,
+    on_query_change: impl Fn(&SharedString) + 'static,
+    render: impl Fn(&CommandEntry) -> AnyElement + 'static,
+) -> CommandElement {
+    let label: SharedString = label.into();
+    command()
+        .items(items)
+        .filterable(false)
+        .query(move || Some(query()))
+        .on_query_change(move |q: &SharedString| on_query_change(q))
+        .placeholder(label.clone())
+        .accessibility_label(label)
+        .auto_focus(true)
+        .separator(false)
+        .search_bar_class("flex-row items-center gap-2 px-3 h-11")
+        .search_class("flex-1 text-base")
+        .list_class("max-h-[420px]")
+        .item_class("flex-col items-stretch justify-center min-w-0 rounded-md mx-1 focus:bg-selection hover:bg-hover")
+        .group_class("px-3 pt-3 pb-1 text-xs font-semibold text-muted-foreground")
+        .search_prefix(view().text_color(tone(Role::MutedForeground)).child(icon(Icon::Search, IconSize::Inline)))
+        .render_item(move |entry: &CommandEntry| {
+            view().flex_row().items_center().flex_1().min_w(px(0.0)).px_2().py(px(6.0)).child(render(entry))
+        })
 }

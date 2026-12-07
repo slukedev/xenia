@@ -55,3 +55,59 @@ including the app's, are in `target/demo/logs`.
 
 `nsh run --target android` needs a JDK 17, the Android SDK and NDK (`ANDROID_HOME`, `ANDROID_NDK_HOME`), the Rust
 targets (`rustup target add aarch64-linux-android x86_64-linux-android`) and a device or emulator.
+
+## Platform integrations
+
+`src/integrations/` connects the app to each system through NSH 0.8.1's own APIs; the root starts them once
+(`integrations::start`), outside its windows, so banners and the badge keep going with no window open.
+
+| | macOS | Windows | Linux | iOS | Android |
+| --- | --- | --- | --- | --- | --- |
+| Banners for new messages | UserNotifications | Toasts | freedesktop notifications | UserNotifications | Notifications |
+| Unread count on the icon | Dock tile | Taskbar overlay | Unity launcher API (Ubuntu dock, Plasma, Dash to Dock) | Home screen badge | Launchers mark it themselves |
+| Tray | None (stays in the Dock) | Notification area: New Message, pins, Quit | None (GNOME has no tray) | | |
+| Open at Login | Login Items | Run key | XDG autostart | | |
+| `matrix:` and `xmpp:` links | Yes | Yes | Yes (single instance) | Yes | Yes |
+
+- **Banners.** The core decides what deserves one (each conversation's mode, the Rooms setting, the conversation
+  on screen). One banner per conversation, replaced by its newest message and closed once the conversation is read
+  here or on another device, or its account is removed. Its id is an opaque hash, so the system's notification store
+  never sees account or room IDs. With previews off (`integrations::notifications::set_show_previews(false)`) a banner
+  says only "New Message". Sounds follow `set_sounds`. The system's permission is asked once, after the first
+  conversations load. A pressed banner opens its conversation, also when it started the app.
+- **Links.** `matrix:` and `xmpp:` are registered as the app's schemes (`nsh.json` `schemes`), and messages route
+  `https://matrix.to/#/…` through `integrations::open_link`. matrix.to can't be claimed as a web link, since that
+  needs files on matrix.to itself. Links are parsed strictly (one token, at most 2048 bytes, no controls), open only
+  what is already here, and ask before starting a chat, joining or adding anyone.
+- **Lifecycle.** iOS and Android stop syncing in the background and resume on return (`engine::follow_lifecycle`);
+  a network change or a wake from sleep reconnects.
+- **Quiet runs.** `XENIA_QUIET_NOTIFICATIONS=1` never asks, banners or badges (screenshots, CI). Debug builds open
+  `XENIA_OPEN_LINK` at launch.
+
+NSH 0.8.1 has no Dock menu, notification actions (Reply, Mark as Read), Time Sensitive interruption levels, pictures
+in banners, push registration or background fetch, so the Apple app's versions of those have no counterpart here yet.
+
+## Packaging
+
+`nsh.json` holds the metadata every package reads: the icons (`icons/`, drawn from `apple/Resources/Xenia.icon` by
+`scripts/icons.py`: a full square for iOS, Apple's inset grid for macOS, a rounded square for Windows and Linux, an
+adaptive icon for Android), the URL schemes, one instance on Windows and Linux, the Info.plist keys and usage
+descriptions, and the store listing that the Linux desktop entry and AppStream metainfo come from.
+
+```sh
+nsh package --target linux                       # .nsh/out/Xenia/ and Xenia.tar.gz; --format appimage, flatpak, deb or rpm
+nsh package --target windows                     # on Windows: .nsh/out/Xenia/ and Xenia.zip
+nsh package --target macos                       # on a Mac: Xenia.app, ad hoc signed; --sign "Developer ID Application: …"
+nsh package --target ios --sign "Apple Distribution: …" --profile Xenia.mobileprovision
+nsh package --target ios-simulator --run
+nsh package --target android                     # debug key; --keystore release.jks --key-alias upload for release
+```
+
+Each desktop packages only on itself. To install the Linux archive for one user:
+
+```sh
+tar -xzf .nsh/out/Xenia.tar.gz -C ~/.local/opt
+ln -s ~/.local/opt/Xenia/Xenia ~/.local/bin/xenia
+cp ~/.local/opt/Xenia/dev.xenia.app.desktop ~/.local/share/applications/
+cp ~/.local/opt/Xenia/dev.xenia.app.png ~/.local/share/icons/hicolor/256x256/apps/
+```

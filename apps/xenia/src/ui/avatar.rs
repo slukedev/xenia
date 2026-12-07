@@ -6,7 +6,8 @@ use nsh_core::prelude::*;
 
 use super::{Icon, icon_points};
 use crate::theme::{
-    Ease, MotionDuration, Moves, Role, TextRole, Typeset, color, metrics, motion_tokens, person_color, tone,
+    Ease, MotionDuration, Moves, Role, TextRole, Typeset, color, enter_motion, metrics, motion_tokens, person_color,
+    tone,
 };
 
 /// What an avatar stands for.
@@ -53,6 +54,9 @@ pub struct AccountBadge {
     pub color: usize,
 }
 
+/// Gets the avatar's side in points and gives back its picture as it loads.
+type PictureLoader = Box<dyn FnOnce(f32) -> Signal<Option<ImageSrc>>>;
+
 /// An avatar builder.
 pub struct Avatar {
     name: SharedString,
@@ -61,11 +65,20 @@ pub struct Avatar {
     src: Option<ImageSrc>,
     color: Option<usize>,
     badge: Option<AccountBadge>,
+    load: Option<PictureLoader>,
 }
 
 /// The avatar of `name` (its initials show until a picture loads, or without one).
 pub fn avatar(name: impl Into<SharedString>) -> Avatar {
-    Avatar { name: name.into(), kind: AvatarKind::Person, size: AvatarSize::Row, src: None, color: None, badge: None }
+    Avatar {
+        name: name.into(),
+        kind: AvatarKind::Person,
+        size: AvatarSize::Row,
+        src: None,
+        color: None,
+        badge: None,
+        load: None,
+    }
 }
 
 impl Avatar {
@@ -97,6 +110,14 @@ impl Avatar {
         self.badge = badge;
         self
     }
+
+    /// A picture that loads: `load` gets the avatar's side in points when it is built and gives
+    /// back the picture as it comes. One there from the start shows at once; one that arrives
+    /// later fades in over the initials. Screens pass a source (`Avatar::source` in `engine`).
+    pub fn load_picture(mut self, load: impl FnOnce(f32) -> Signal<Option<ImageSrc>> + 'static) -> Self {
+        self.load = Some(Box::new(load));
+        self
+    }
 }
 
 impl IntoElement for Avatar {
@@ -107,6 +128,7 @@ impl IntoElement for Avatar {
         let colored = self.color.or(room.then_some(crate::theme::person_index(&self.name)));
         let initials_size = side * if room { 0.38 } else { 0.4 };
         let label = self.name.clone();
+        let loaded = self.load.map(|load| loaded_picture(load(side), radius));
         nsh_base::avatar()
             .name(self.name)
             .src(self.src)
@@ -138,9 +160,30 @@ impl IntoElement for Avatar {
                         .gradient_to(tone(Role::MonogramBottom)),
                 }
             })
+            .child(loaded)
             .child(self.badge.map(|b| account_badge(b, side)))
             .into_element()
     }
+}
+
+/// A loaded picture over the initials, which stay under it: it cross-fades in on the base
+/// duration when it arrives, and shows at once when it was there already (in memory).
+fn loaded_picture(picture: Signal<Option<ImageSrc>>, radius: f32) -> impl IntoElement {
+    let instant = picture.with_untracked(Option::is_some);
+    when(
+        move || picture.with(Option::is_some),
+        move || {
+            let fade = motion().entering(enter_motion(MotionDuration::Base, 0.0, false));
+            image(move || picture.get().unwrap_or_else(|| ImageSrc::rgba(1, 1, [0, 0, 0, 0])))
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .rounded(px(radius))
+                .accessibility_elements_hidden(true)
+                .when(!instant, |i| i.bind_motion(&fade))
+        },
+    )
 }
 
 /// The account badge at an avatar's bottom end: 36 % of the avatar, the account's symbol at

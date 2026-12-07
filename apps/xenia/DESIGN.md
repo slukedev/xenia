@@ -11,8 +11,8 @@ Code: `src/theme/` (tokens, palettes, motion), `src/ui/` (styled controls over `
 ## Identity that travels
 
 - **Account color and symbol.** Every account has one of nine colors (red, orange, green, teal, blue, indigo,
-  purple, pink, brown, in the core's order) and a symbol. They mark the account everywhere: a small badge on avatars
-  when several accounts are signed in, tabs in By Account mode, the tint of my bubbles when Settings says so.
+  purple, pink, brown, in the core's order) and a symbol. They mark the account everywhere: a badge on avatars
+  when several accounts are signed in (42 % of the avatar, its symbol at 62 %, `ui::badged_avatar`), tabs in By Account mode, the tint of my bubbles when Settings says so.
 - **People and rooms.** People are circles; rooms are rounded squares (25 % of the side) so a group reads as a group at
   a glance. Photo, else initials on Messages-style gray (people) or the room's own color (rooms).
 - **My bubbles** take the account or chosen color, always with white text at 4.5:1 or better (7:1 with Increase
@@ -381,3 +381,30 @@ are an inspector at 900pt and wider on the desktops, a sheet elsewhere; the shel
 | Inspector shows / hides | pane slides in from the trailing edge, timeline narrows | `base`, move easing | jump |
 | Delete / leave / encryption confirms | `ui` dialog | `slow` | fade |
 | Reduced motion | every row above falls back to its last column; no scroll animation | | |
+
+## New Message
+
+From, To and an optional group name as Mail lays out its header, the suggestions under them, the first message at
+the bottom. iOS presents it as a large page sheet, Android as a full-screen dialog with a close button, the Mac as a
+sheet under the title bar with the action by the message, Windows as a content dialog with its band of buttons,
+GNOME as an Adwaita dialog with Cancel and the action in its header bar. Avatars everywhere load their pictures
+through the engine's avatar cache and keep their initials underneath.
+
+### Inventory: New Message
+
+| Change | Tool | Tokens | Reduce motion |
+|---|---|---|---|
+| Opens | iOS page sheet; Android page rises 24pt; Mac card slides down 24pt under the title bar; Windows and GNOME card rises 8pt from 0.97; scrim fades | `slow`, enter easing; scrim `base` | fade |
+| Closes (Cancel, Escape, back, opened) | dialog leaves | platform | instant |
+| A token is added | grows in from 0.96 and fades where its words were | `fast`, enter easing; selection haptic | fade |
+| Backspace selects a token | fill and ink move to the accent; its remove button appears | `fast`, move easing | swap |
+| A token is removed | leaves at once; the field moves after the tokens | none | same |
+| Group name row (second person) | fades in under To | `base` | fade |
+| Suggestions show, words change | list fades in; rows keyed by person, so they keep their place | `fast` | fade |
+| Highlight (arrows, desktops) | Selection wash moves with the row | `instant` | same |
+| Directory searching | spinner fades in beside the To line after the 250ms pause | `fast` | spinner keeps turning |
+| Note under the To line | fades in | `fast` | fade |
+| Action title Open / Create / Send | label swaps; spinner while it goes; disabled dims | `fast` | swap |
+| Send fails | error line fades in and nudges left and right; error haptic | `slow`, move easing | fade, no nudge |
+| Avatar picture arrives | cross-fades in over the initials, which stay under it; none when it was in memory | `base`, enter easing | instant |
+| Idle | nothing runs | | |

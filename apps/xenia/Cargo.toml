@@ -18,6 +18,8 @@ nsh-base = "0.8.1"
 env_logger = "0.11"
 log = "0.4.29"
 xenia-core = { path = "../../crates/xenia-core" }
+# Parses `xmpp:` links from other apps strictly, as the core does for invitations.
+xenia-xmpp = { path = "../../crates/xenia-xmpp" }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
 thiserror = "2.0.21"
 keyring-core = "1.1.0"
