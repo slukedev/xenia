@@ -1,5 +1,6 @@
-//! TLS settings shared by the XMPP connection and HTTP uploads: TLS 1.2 or newer, ring, and
-//! certificates checked by the operating system (or a verifier the host injects).
+//! TLS settings shared by the XMPP connection and HTTP uploads: TLS 1.2 or newer, aws-lc-rs
+//! (hybrid post-quantum key exchange first), and certificates checked by the operating system
+//! (or a verifier the host injects).
 
 use std::{io, sync::Arc};
 
@@ -23,7 +24,7 @@ pub(crate) struct TlsConfigs {
 
 impl TlsConfigs {
     pub fn new(trust: &TrustPolicy) -> Result<Self, XmppError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let base = base_config(trust, &provider)?;
         let mut direct = base.clone();
         direct.alpn_protocols = vec![ALPN_XMPP_CLIENT.to_vec()];
@@ -91,6 +92,15 @@ mod tests {
         let configs = TlsConfigs::new(&TrustPolicy::Custom(Arc::new(NoVerify))).expect("builds");
         assert_eq!(configs.direct.alpn_protocols, vec![ALPN_XMPP_CLIENT.to_vec()]);
         assert!(configs.starttls.alpn_protocols.is_empty());
+    }
+
+    #[test]
+    fn key_exchange_prefers_hybrid_post_quantum() {
+        let configs = TlsConfigs::new(&TrustPolicy::Custom(Arc::new(NoVerify))).expect("builds");
+        for config in [&*configs.direct, &*configs.starttls, &configs.http] {
+            let first = config.crypto_provider().kx_groups.first().map(|group| group.name());
+            assert_eq!(first, Some(rustls::NamedGroup::X25519MLKEM768));
+        }
     }
 
     #[derive(Debug)]

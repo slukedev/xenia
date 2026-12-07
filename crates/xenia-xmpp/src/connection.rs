@@ -500,7 +500,11 @@ async fn reconnect(shared: Weak<Shared>, mut slot: oneshot::Sender<tokio_xmpp::s
             kill,
             resolver: link.0.config.srv_resolver.clone().unwrap_or_else(|| Arc::new(crate::transport::HickoryResolver)),
         };
-        let password = link.0.config.secrets.load(&link.0.config.password_key());
+        // The platform's secret store may block (a D-Bus round trip, an unlock prompt), and this
+        // runs on every reconnect.
+        let (secrets, key) = (Arc::clone(&link.0.config.secrets), link.0.config.password_key());
+        let password =
+            tokio::task::spawn_blocking(move || secrets.load(&key).map(zeroize::Zeroizing::new)).await.ok().flatten();
         let timeouts = StreamTimeouts {
             read_timeout: link.0.config.timeouts.keepalive,
             response_timeout: link.0.config.timeouts.dead_after * 2,
