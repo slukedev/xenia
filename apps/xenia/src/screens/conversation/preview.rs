@@ -80,7 +80,14 @@ pub fn root(which: Preview) -> impl IntoElement {
         backend.push_typing(&["Maya"]);
         match which {
             Preview::Conversation => {}
-            Preview::Details => ctx.details.set(true),
+            Preview::Details => {
+                // As a press would: after the screen is up.
+                let details = ctx.details;
+                spawn(async move {
+                    timer(std::time::Duration::from_millis(800)).await;
+                    details.set(true);
+                });
+            }
             Preview::Menu => {
                 let lifted = ctx.lifted;
                 let prepared = ctx.timeline.prepared;

@@ -424,9 +424,10 @@ pub fn forward_sheet(ctx: &Ctx) -> impl IntoElement {
                 .text_color(tone(Role::MutedForeground))
                 .into_element();
         }
-        view()
-            .gap_1()
-            .children(targets.into_iter().map(|c| {
+        let tall = (untracked(window).height.0 * 0.6).max(240.0);
+        scroll()
+            .max_h(px(tall))
+            .child(view().gap_1().children(targets.into_iter().map(|c| {
                 let backend = backend.clone();
                 let to = xenia_core::ConversationRef { account_id: c.account_id.clone(), id: c.id.clone() };
                 let name = c.name.clone();
@@ -459,7 +460,7 @@ pub fn forward_sheet(ctx: &Ctx) -> impl IntoElement {
                     })
                     .child(crate::ui::avatar(name.clone()).size(crate::ui::AvatarSize::Points(32.0)))
                     .child(text(name).typeset(TextRole::Body).number_of_lines(1).flex_1())
-            }))
+            })))
             .into_element()
     })
 }

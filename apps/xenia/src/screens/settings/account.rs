@@ -143,8 +143,8 @@ pub fn account_page(id: AccountId, nav: SettingsNav) -> impl IntoElement {
     // In Xenia: how it looks here.
     groups.push(look_group(store, id.clone(), account.clone()).into_element());
 
-    // Share Contact.
-    {
+    // Share Contact: only XMPP accounts have a contact link in this core.
+    if first.network == Network::Xmpp {
         let id = id.clone();
         groups.push(
             group(

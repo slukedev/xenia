@@ -19,9 +19,15 @@ pub fn conversation_details(conversation: ConversationRef) -> impl IntoElement {
     page(store, conversation, None)
 }
 
+/// The page in the inspector, which it fills, or in a sheet, which sizes to its content: there
+/// it takes most of the window's height and scrolls.
 pub fn details_page(ctx: &Ctx, inspector: bool) -> impl IntoElement {
-    let _ = inspector;
-    page(ctx.store, ctx.conversation.clone(), ctx.preview_name.clone())
+    let content = page(ctx.store, ctx.conversation.clone(), ctx.preview_name.clone());
+    if inspector {
+        content.into_element()
+    } else {
+        view().h(px((untracked(window).height.0 * 0.7).max(320.0))).child(content).into_element()
+    }
 }
 
 fn mode_value(mode: NotificationMode) -> SharedString {

@@ -240,7 +240,7 @@ pub fn visual(account: AccountId, media: &MediaInfo, badge: Option<String>, on_o
                 .py(px(2.0))
                 .rounded_full()
                 .bg(tone(Role::Scrim))
-                .text_color(tone(Role::PrimaryForeground))
+                .text_color(crate::theme::readable_ink)
                 .child(video.then(|| icon_points(Icon::Video, 12.0, true)))
                 .child(text(label).typeset(TextRole::Caption))
         }))
@@ -265,7 +265,7 @@ pub fn duration(ms: u64) -> String {
 
 /// A file or audio card: an icon, the name and size, and what pressing it does.
 pub fn file_card(glyph: Icon, title: String, detail: String, mine: bool, on_open: impl Fn() + 'static) -> AnyElement {
-    let ink = move || if mine { color(Role::PrimaryForeground) } else { color(Role::BubbleInForeground) };
+    let ink = move || if mine { crate::theme::readable_ink() } else { color(Role::BubbleInForeground) };
     view()
         .flex_row()
         .items_center()

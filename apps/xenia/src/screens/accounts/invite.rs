@@ -118,7 +118,9 @@ pub fn contact_code(account: AccountId) -> impl IntoElement {
         let info = info.clone();
         move || info().map(|a| SharedString::from(a.title)).unwrap_or_default()
     };
-    let address = move || info().and_then(|a| a.address).map(SharedString::from).unwrap_or_default();
+    let address = move || {
+        info().and_then(|a| a.address.filter(|addr| *addr != a.title)).map(SharedString::from).unwrap_or_default()
+    };
     form_column(vec![
         view()
             .items_center()

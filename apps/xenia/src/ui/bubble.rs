@@ -10,7 +10,7 @@ use nsh_core::prelude::*;
 use super::Icon;
 use crate::theme::{
     MotionDuration, Platform, RadiusRole, Role, TextRole, Typeset, color, contrast, enter_motion, metrics,
-    motion_tokens, person_color, platform, radius, readable_fill, tone,
+    motion_tokens, person_color, platform, radius, readable_fill, readable_ink, tone,
 };
 
 /// Where a bubble sits in a run of messages from one sender.
@@ -263,7 +263,7 @@ impl IntoElement for MessageBubble {
             if mine { mine_fill(tint) } else { color(Role::BubbleIn) }
         };
         let ink = move || {
-            if mine { color(Role::PrimaryForeground) } else { color(Role::BubbleInForeground) }
+            if mine { readable_ink() } else { color(Role::BubbleInForeground) }
         };
         let gap = if position.starts() { m.bubble_gap.1 } else { m.bubble_gap.0 };
         let apple_tail = p.is_apple() && position.ends();

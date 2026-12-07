@@ -71,13 +71,13 @@ fn span(s: &Span, mine: bool, on_link: OnLink) -> AnyElement {
     if s.mention {
         t = t
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(move || if mine { color(Role::PrimaryForeground) } else { color(Role::Link) });
+            .text_color(move || if mine { crate::theme::readable_ink() } else { color(Role::Link) });
     }
     if let Some(link) = &s.link {
         let (url, confirm) = (link.url.clone(), link.confirm);
         t = t
             .underline()
-            .text_color(move || if mine { color(Role::PrimaryForeground) } else { color(Role::Link) })
+            .text_color(move || if mine { crate::theme::readable_ink() } else { color(Role::Link) })
             .role(AccessibilityRole::Link)
             .on_press(move || on_link(url.clone(), confirm));
     }

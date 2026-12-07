@@ -319,6 +319,11 @@ pub fn corner(role: RadiusRole) -> impl Fn() -> Length + Clone + 'static {
     move || radius(role)
 }
 
+/// The text on a [`readable_fill`]: white, in both appearances.
+pub fn readable_ink() -> AdaptiveColor {
+    AdaptiveColor { light: Hsla::white(), dark: Hsla::white() }
+}
+
 /// The color white text needs on `fill` to reach `target` contrast: `fill` darkened in steps until
 /// it does. My bubbles in a light account color stay readable this way.
 pub fn readable_fill(fill: Hsla, target: f32) -> Hsla {
