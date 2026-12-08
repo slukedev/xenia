@@ -34,7 +34,10 @@ hkdf = "0.12"
 hmac = "0.12.0"
 indexmap = "2.1.0"
 itertools = "0.14.0"
-libcrux-ml-kem = { version = "0.0.2", features = ["kyber", "mlkem1024"] }
+# 0.0.10 instead of upstream's 0.0.2 for libcrux-sha3 RUSTSEC-2026-0074/-0207/-0208. Default
+# features ("rand") are off: its rand 0.10 code does not build, and libsignal only uses the
+# seeded functions. See ../README.md.
+libcrux-ml-kem = { version = "0.0.10", default-features = false, features = ["kyber", "mlkem1024"] }
 log = "0.4"
 prost = "0.13.1"
 rand = "0.9"
