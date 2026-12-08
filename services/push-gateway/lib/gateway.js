@@ -6,6 +6,7 @@
 // the person's address), so a device signed in to several accounts opens the right one.
 
 import { expiresIn } from './apns.js';
+import { deliver } from './environments.js';
 
 /** Xenia's bundle ID: the only app this gateway pushes to. */
 export const TOPIC = 'dev.xenia.matrix';
@@ -38,13 +39,18 @@ export const MAX_UNREAD = 99_999;
 export const ALERT_TTL_SECONDS = 24 * 3600;
 export const WAKE_TTL_SECONDS = 3600;
 
+/** How long one device's push may take, a second try in the other environment included. Devices
+ *  go out in parallel, so a request answers well within the function's 15 seconds. */
+export const DELIVERY_BUDGET_MS = 9_000;
+
 /** Matrix room and event IDs, as Xenia's extension will look them up. */
 const ROOM_ID = /^![^\s]{1,254}$/;
 const EVENT_ID = /^\$[^\s]{1,254}$/;
 /** Xenia's account IDs: lowercase UUIDs. Anything else in a pusher's data is left out. */
 const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** APNs answers that mean the token will never work again: the homeserver should drop the pusher. */
+/** APNs answers that mean the token will never work again: the homeserver should drop the pusher.
+ *  BadDeviceToken counts only once both environments have said it (see environments.js). */
 const DEAD_TOKEN_REASONS = new Set(['BadDeviceToken', 'DeviceTokenNotForTopic', 'Unregistered']);
 
 /** The Xenia account a device's pusher belongs to, when its data names one. Pushers registered
@@ -155,14 +161,15 @@ export function isDeadToken(status, reason) {
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 /**
- * Handles one `/_matrix/push/v1/notify` body. `send(request)` delivers to APNs and resolves to
+ * Handles one `/_matrix/push/v1/notify` body. `send(request, timeoutMs)` delivers to APNs and resolves to
  * `{ status, reason }`; it throws on a network failure. `throttle`, when given, limits pushes per
  * device token (see throttle.js); a device over its limit misses this push but keeps its pusher.
+ * `environments`, when given, is an `environmentCache` of tokens found in the other environment.
  *
  * Resolves to the HTTP status and body for the homeserver: 200 with the pushkeys to forget, or
  * 502 when Apple couldn't be reached, so the homeserver tries again later.
  */
-export async function notify(body, send, log = console, throttle = undefined) {
+export async function notify(body, send, log = console, throttle = undefined, environments = undefined) {
   const notification = body?.notification;
   if (!isObject(notification) || !Array.isArray(notification.devices) || !notification.devices.every(isObject)) {
     return { status: 400, body: { errcode: 'M_BAD_JSON', error: 'Expected a notification with devices' } };
@@ -199,13 +206,13 @@ export async function notify(body, send, log = console, throttle = undefined) {
     // The alert and the wake-up go together, so a device costs one APNs round trip, not two.
     const answers = await Promise.all(requests.map(async (each) => {
       try {
-        const { status, reason } = await send(each);
+        const { status, reason, environment } = await deliver(each, send, { environments, budgetMs: DELIVERY_BUDGET_MS });
         if (status === 200) return 'sent';
         if (isDeadToken(status, reason)) {
-          log.warn(`APNs says a ${each.environment} token is dead (${status} ${reason ?? ''}); asking the homeserver to drop it`);
+          log.warn(`APNs says a ${environment} token is dead (${status} ${reason ?? ''}); asking the homeserver to drop it`);
           return 'dead';
         }
-        log.error(`APNs refused a push (${each.environment}): ${status} ${reason ?? ''}`);
+        log.error(`APNs refused a push (${environment}): ${status} ${reason ?? ''}`);
       } catch (error) {
         log.error(`Couldn't reach APNs (${each.environment}): ${error.message}`);
       }

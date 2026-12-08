@@ -214,3 +214,45 @@ test('an XMPP wake-up names its account the way a Matrix push does', async () =>
   const matrix = apnsPayload({ room_id: '!r:x', event_id: '$e', counts: {} }, { data: { account_id: ACCOUNT } });
   assert.equal(sent[0].payload.account_id, matrix.account_id);
 });
+
+test('a wake-up to the wrong environment is delivered in the other one, not refused', async () => {
+  const { environmentCache } = await import('../lib/environments.js');
+  const environments = environmentCache();
+  const { sent, send } = recorder((r) => (r.environment === 'production' ? { status: 200 } : { status: 400, reason: 'BadDeviceToken' }));
+  assert.deepEqual(await relay(signed(wake()), deps(send, { environments })), { status: 200, body: { ok: true } });
+  assert.deepEqual(sent.map((r) => r.environment), ['sandbox', 'production']);
+
+  sent.length = 0;
+  assert.equal((await relay(signed(wake()), deps(send, { environments }))).status, 200);
+  assert.deepEqual(sent.map((r) => r.environment), ['production'], 'later wake-ups go straight there');
+});
+
+test('a token is 410 only when both environments call it bad, and Unregistered at once', async () => {
+  const bad = recorder(() => ({ status: 400, reason: 'BadDeviceToken' }));
+  assert.equal((await relay(signed(wake()), deps(bad.send))).status, 410);
+  assert.deepEqual(bad.sent.map((r) => r.environment), ['sandbox', 'production']);
+
+  const gone = recorder(() => ({ status: 410, reason: 'Unregistered' }));
+  assert.equal((await relay(signed(wake()), deps(gone.send))).status, 410);
+  assert.equal(gone.sent.length, 1);
+
+  const otherApp = recorder(() => ({ status: 400, reason: 'DeviceTokenNotForTopic' }));
+  assert.equal((await relay(signed(wake()), deps(otherApp.send))).status, 410);
+  assert.equal(otherApp.sent.length, 1);
+
+  const keyThere = recorder((r) => (r.environment === 'sandbox' ? { status: 400, reason: 'BadDeviceToken' } : { status: 403, reason: 'InvalidProviderToken' }));
+  assert.equal((await relay(signed(wake()), deps(keyThere.send))).status, 502, 'no verdict from the other environment keeps the device');
+});
+
+test('a wake-up and its second try fit within Quark\'s 10 seconds', async () => {
+  const { DELIVERY_BUDGET_MS } = await import('../lib/xmpp.js');
+  const { deliver } = await import('../lib/environments.js');
+  const { TIMEOUT_MS } = await import('../lib/apns.js');
+  // The first answer comes as late as it can; the second try gets only what is left.
+  let clock = 0;
+  const timeouts = [];
+  const send = async (r, timeoutMs) => { timeouts.push(timeoutMs); clock += timeoutMs; return { status: 400, reason: 'BadDeviceToken' }; };
+  await deliver({ environment: 'sandbox', token: TOKEN }, send, { budgetMs: DELIVERY_BUDGET_MS, now: () => clock });
+  assert.equal(timeouts[0], TIMEOUT_MS);
+  assert.ok(TIMEOUT_MS + timeouts[1] <= DELIVERY_BUDGET_MS && DELIVERY_BUDGET_MS <= 7_000);
+});

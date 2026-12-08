@@ -85,11 +85,16 @@ what abuse can cost:
   count, so the app sums the badge itself. Pushers registered before accounts say neither and
   keep the badge.
 - Tokens Apple calls dead are handed back as `rejected`, and the homeserver removes the pusher.
+  Apple calls a token bad alike when it is garbage and when it belongs to the other environment,
+  so a bad token is tried once in the other environment first; if that one takes it, the push is
+  delivered, the pusher kept, and the instance remembers (for up to 10,000 tokens) to send that
+  token's pushes straight there.
   Anything else (Apple unreachable, a bad key) answers 502, so the homeserver retries and nobody
   loses their pusher over a gateway problem.
 - Message alerts expire after a day if the device can't take them; badges and wake-ups after an
-  hour. Apple gives up on a push after 4.5 seconds, and a device's badge and wake-up go out
-  together, so a request finishes well within the function's 15 seconds.
+  hour. Apple gives up on a push after 4.5 seconds, a device gets at most 9 seconds with its
+  second try, and devices and a device's badge and wake-up go out together, so a request finishes
+  well within the function's 15 seconds.
 
 The endpoint takes anyone's requests, as the Matrix spec has it, so it guards Xenia's key itself:
 
@@ -196,12 +201,13 @@ only when it is such an ID, so the app finds the account the same way whichever 
 any other label is checked by the signature but left out of the push. XMPP wake-ups never set the
 badge: the app counts it across its accounts itself.
 
-Answers to the relay: 200 when Apple took it; 410 when Apple calls the token dead (Quark then
-forgets the device, and the account's server its registration); 400 or 422 for a device this
+Answers to the relay: 200 when Apple took it; 410 when Apple calls the token dead, a bad token
+only once the other environment has refused it too (Quark then forgets the device, and the
+account's server its registration); 400 or 422 for a device this
 gateway will never serve, which Quark also forgets; 429 when the device or Apple asks to slow
 down; 502 or 503 when Apple is unreachable, refuses the gateway's key, or the gateway is busy, so
-nobody loses a registration over a gateway problem. Apple gets 4.5 seconds, so the answer comes
-well within Quark's 10.
+nobody loses a registration over a gateway problem. Apple gets 4.5 seconds a try and 7 for both,
+so the answer comes within Quark's 10.
 
 The signature does not cover `v`. Adding it would change the signed text, which every Quark
 server and this gateway would have to switch at once. Instead the gateway answers any `v` but 1

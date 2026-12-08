@@ -14,8 +14,9 @@ const DEFAULT_TEAM_ID = 'W3Y3Z7CJH2';
  *  Pinning `iat` to the start of a 30-minute window gives every warm instance the same lifetime. */
 const TOKEN_WINDOW_SECONDS = 30 * 60;
 
-/** How long one push may take. A Matrix push sends at most two per device at once and an XMPP
- *  wake-up one, so either answers well within its function's 15 seconds and Quark's 10. */
+/** How long one push may take. A push Apple calls a bad token is tried once more in the other
+ *  environment, within each endpoint's DELIVERY_BUDGET_MS, so a Matrix push answers well within
+ *  its function's 15 seconds and an XMPP wake-up within Quark's 10. */
 export const TIMEOUT_MS = 4_500;
 
 const base64url = (value) => Buffer.from(value).toString('base64url');

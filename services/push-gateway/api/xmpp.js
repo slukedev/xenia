@@ -3,11 +3,13 @@ import { relay, relaysFromEnvironment, replayCache } from '../lib/xmpp.js';
 import { credentialsFromEnvironment, send } from '../lib/apns.js';
 import { isJSON, readBody } from '../lib/request.js';
 import { throttle } from '../lib/throttle.js';
+import { environmentCache } from '../lib/environments.js';
 
 let credentials;
 let relays;
 const seen = replayCache();
 const limit = throttle();
+const environments = environmentCache();
 
 export default async function handler(req, res) {
   if (req.method === 'GET') {
@@ -34,7 +36,7 @@ export default async function handler(req, res) {
   const { body, size } = readBody(req);
   const result = await relay(
     { body, signature: req.headers['x-quark-signature'], size },
-    { relays, seen, throttle: limit, send: (r) => send(r, credentials) },
+    { relays, seen, throttle: limit, environments, send: (r, timeoutMs) => send(r, credentials, timeoutMs) },
   );
   return res.status(result.status).json(result.body);
 }

@@ -307,3 +307,69 @@ test('the endpoint takes only JSON, and a broken body is a bad request', async (
     process.env = saved;
   }
 });
+
+/** APNs as it answers a token that is only valid in `home`. */
+function onlyIn(home, answer = { status: 200 }) {
+  return recorder((r) => (r.environment === home ? answer : { status: 400, reason: 'BadDeviceToken' }));
+}
+
+test('a token sent to the wrong environment is delivered in the other one and kept', async () => {
+  const { environmentCache } = await import('../lib/environments.js');
+  const { sent, send } = onlyIn('sandbox');
+  const result = await notify(push([device()]), send, quiet, undefined, environmentCache());
+  assert.deepEqual(result, { status: 200, body: { rejected: [] } });
+  assert.deepEqual(sent.map((r) => r.environment), ['production', 'sandbox']);
+});
+
+test('a token both environments call bad is handed back', async () => {
+  const { sent, send } = recorder(() => ({ status: 400, reason: 'BadDeviceToken' }));
+  const result = await notify(push([device()]), send, quiet);
+  assert.deepEqual(result, { status: 200, body: { rejected: [TOKEN] } });
+  assert.deepEqual(sent.map((r) => r.environment), ['production', 'sandbox']);
+});
+
+test('Unregistered and DeviceTokenNotForTopic are handed back without trying the other environment', async () => {
+  for (const answer of [{ status: 410, reason: 'Unregistered' }, { status: 400, reason: 'DeviceTokenNotForTopic' }]) {
+    const { sent, send } = recorder(() => answer);
+    const result = await notify(push([device()]), send, quiet);
+    assert.deepEqual(result.body.rejected, [TOKEN], answer.reason);
+    assert.equal(sent.length, 1, answer.reason);
+  }
+});
+
+test('once corrected, a token\'s later pushes go straight to its environment', async () => {
+  const { environmentCache } = await import('../lib/environments.js');
+  const environments = environmentCache();
+  const { sent, send } = onlyIn('sandbox');
+  await notify(push([device()]), send, quiet, undefined, environments);
+  sent.length = 0;
+  const result = await notify(push([device()]), send, quiet, undefined, environments);
+  assert.deepEqual(result.body.rejected, []);
+  assert.deepEqual(sent.map((r) => r.environment), ['sandbox']);
+});
+
+test('a count-only push to the wrong environment still sends its badge and wake-up together', async () => {
+  const { environmentCache } = await import('../lib/environments.js');
+  const { sent, send } = onlyIn('production');
+  const result = await notify(push([device('dev.xenia.matrix.ios.dev')], { event_id: undefined, room_id: undefined, counts: { unread: 1 } }), send, quiet, undefined, environmentCache());
+  assert.deepEqual(result, { status: 200, body: { rejected: [] } });
+  const delivered = sent.filter((r) => r.environment === 'production').map((r) => r.headers['apns-push-type']).sort();
+  assert.deepEqual(delivered, ['alert', 'background']);
+});
+
+test('the second try gets only what is left of the budget, and none means retry later, not reject', async () => {
+  const { DELIVERY_BUDGET_MS } = await import('../lib/gateway.js');
+  const { MIN_RETRY_MS } = await import('../lib/environments.js');
+  assert.ok(DELIVERY_BUDGET_MS <= 10_000, 'well within the function\'s 15 seconds');
+  const realNow = Date.now;
+  let clock = 0;
+  Date.now = () => clock;
+  try {
+    const { sent, send } = recorder(() => { clock += DELIVERY_BUDGET_MS - MIN_RETRY_MS + 1; return { status: 400, reason: 'BadDeviceToken' }; });
+    const result = await notify(push([device()]), send, quiet);
+    assert.deepEqual(result, { status: 502, body: { error: 'APNs is unavailable; try again later', rejected: [] } });
+    assert.equal(sent.length, 1);
+  } finally {
+    Date.now = realNow;
+  }
+});

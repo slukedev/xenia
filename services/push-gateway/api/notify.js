@@ -3,9 +3,11 @@ import { MAX_BODY_BYTES, notify } from '../lib/gateway.js';
 import { credentialsFromEnvironment, send } from '../lib/apns.js';
 import { isJSON, readBody } from '../lib/request.js';
 import { throttle } from '../lib/throttle.js';
+import { environmentCache } from '../lib/environments.js';
 
 let credentials;
 const limit = throttle();
+const environments = environmentCache();
 
 export default async function handler(req, res) {
   if (req.method === 'GET') {
@@ -29,6 +31,6 @@ export default async function handler(req, res) {
   if (size > MAX_BODY_BYTES) {
     return res.status(413).json({ errcode: 'M_TOO_LARGE', error: 'Too large' });
   }
-  const result = await notify(body, (request) => send(request, credentials), console, limit);
+  const result = await notify(body, (request, timeoutMs) => send(request, credentials, timeoutMs), console, limit, environments);
   return res.status(result.status).json(result.body);
 }

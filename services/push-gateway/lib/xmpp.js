@@ -9,6 +9,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ALERT_TTL_SECONDS, TOPIC, WAKE_TTL_SECONDS, accountOf, isDeadToken } from './gateway.js';
 import { expiresIn } from './apns.js';
+import { deliver } from './environments.js';
 
 /** What the signature starts with, so it can't be taken for a signature over anything else. */
 export const SIGNATURE_CONTEXT = 'quark-push-v1';
@@ -29,6 +30,10 @@ export const MAX_SEEN = 50_000;
 
 /** Shared secrets shorter than this are too easy to guess. */
 const MIN_SECRET_LENGTH = 32;
+
+/** How long a wake-up may take at Apple, a second try in the other environment included, so the
+ *  relay has its answer well within Quark's 10 seconds. */
+export const DELIVERY_BUDGET_MS = 7_000;
 
 /** Checked against when the relay is unknown, so that answer takes as long as a bad signature. */
 const NO_SECRET = 'x'.repeat(MIN_SECRET_LENGTH);
@@ -146,15 +151,15 @@ export function apnsWake(body) {
 /**
  * Handles one relay request. `request` is `{ body, signature, size }`: the parsed JSON body, the
  * `X-Quark-Signature` header and the body's length in bytes. `deps` holds `relays` (from
- * `relaysFromEnvironment`), `seen` (a `replayCache`), `throttle` (see throttle.js), `send(request)`,
+ * `relaysFromEnvironment`), `seen` (a `replayCache`), `throttle` (see throttle.js), `send(request, timeoutMs)`,
  * which delivers to APNs and resolves to `{ status, reason }` or throws on a network failure, and
- * optionally `now` and `log`.
+ * optionally `environments` (an `environmentCache`), `now` and `log`.
  *
  * Resolves to the HTTP status and body for the relay: 200 when Apple took it, 410 when the token is
  * dead (the relay drops the device), 429 to slow down, 502 or 503 to try again later, and other 4xx
  * for requests that will never work.
  */
-export async function relay(request, { relays, seen, throttle, send, now = Date.now(), log = console }) {
+export async function relay(request, { relays, seen, throttle, send, environments, now = Date.now(), log = console }) {
   if (!(request.size <= MAX_BODY_BYTES)) return { status: 413, body: { error: 'Too large' } };
   const body = request.body;
   // Not a 4xx: Quark forgets a device over those, and a newer format is no fault of the device.
@@ -181,14 +186,14 @@ export async function relay(request, { relays, seen, throttle, send, now = Date.
   if (wake.status) return { status: wake.status, body: { error: wake.error } };
   if (!throttle.allow(wake.token, now)) return { status: 429, body: { error: 'Too many wake-ups for this device' } };
   try {
-    const { status, reason } = await send(wake);
+    const { status, reason, environment } = await deliver(wake, send, { environments, budgetMs: DELIVERY_BUDGET_MS });
     if (status === 200) return { status: 200, body: { ok: true } };
     if (isDeadToken(status, reason)) {
-      log.warn(`APNs says a ${wake.environment} token is dead (${status} ${reason ?? ''}); asking relay ${body.key} to drop it`);
+      log.warn(`APNs says a ${environment} token is dead (${status} ${reason ?? ''}); asking relay ${body.key} to drop it`);
       return { status: 410, body: { error: 'unregistered' } };
     }
     if (status === 429) return { status: 429, body: { error: 'APNs asks to slow down' } };
-    log.error(`APNs refused a wake-up (${wake.environment}): ${status} ${reason ?? ''}`);
+    log.error(`APNs refused a wake-up (${environment}): ${status} ${reason ?? ''}`);
   } catch (error) {
     log.error(`Couldn't reach APNs (${wake.environment}): ${error.message}`);
   }
