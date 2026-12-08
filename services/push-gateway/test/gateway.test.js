@@ -294,7 +294,9 @@ test('a device over its rate misses pushes but keeps its pusher', async () => {
   assert.equal(sent.length, 3, 'other devices are not held back');
 });
 
-test('a device\'s badge and wake-up go to Apple together, each expiring in time', async () => {
+test('a device\'s badge and wake-up go together once its environment is known, each expiring in time', async () => {
+  const { environmentCache } = await import('../lib/environments.js');
+  const environments = environmentCache();
   let inFlight = 0;
   let most = 0;
   const sent = [];
@@ -306,7 +308,11 @@ test('a device\'s badge and wake-up go to Apple together, each expiring in time'
     inFlight -= 1;
     return { status: 200 };
   };
-  await notify(push([device()], { event_id: undefined, room_id: undefined, counts: { unread: 1 } }), send, quiet);
+  const countOnly = push([device()], { event_id: undefined, room_id: undefined, counts: { unread: 1 } });
+  await notify(countOnly, send, quiet, undefined, environments);
+  assert.equal(most, 1, 'an unknown token\'s wake-up waits for the badge to find its environment');
+  assert.deepEqual(sent.map((r) => r.headers['apns-push-type']), ['alert', 'background']);
+  await notify(countOnly, send, quiet, undefined, environments);
   assert.equal(most, 2);
   const now = Date.now() / 1000;
   for (const request of sent) {
@@ -314,7 +320,7 @@ test('a device\'s badge and wake-up go to Apple together, each expiring in time'
     assert.ok(left > 3500 && left <= 3600, `a badge or wake-up is stale within the hour, not ${left}s`);
   }
   await notify(push([device()]), send, quiet);
-  const left = Number(sent[2].headers['apns-expiration']) - now;
+  const left = Number(sent[4].headers['apns-expiration']) - now;
   assert.ok(left > 86_000 && left <= 86_400, 'a message alert is still worth a day later');
 });
 
@@ -401,13 +407,80 @@ test('once corrected, a token\'s later pushes go straight to its environment', a
   assert.deepEqual(sent.map((r) => r.environment), ['sandbox']);
 });
 
-test('a count-only push to the wrong environment still sends its badge and wake-up together', async () => {
+const COUNT_ONLY = { event_id: undefined, room_id: undefined, counts: { unread: 1 } };
+const sentAs = (sent) => sent.map((r) => `${r.headers['apns-push-type']}@${r.environment}`);
+
+test('a count-only push to the wrong environment sends its wake-up only where the badge went', async () => {
   const { environmentCache } = await import('../lib/environments.js');
   const { sent, send } = onlyIn('production');
-  const result = await notify(push([device('dev.xenia.matrix.ios.dev')], { event_id: undefined, room_id: undefined, counts: { unread: 1 } }), send, quiet, undefined, environmentCache());
+  const result = await notify(push([device('dev.xenia.matrix.ios.dev')], COUNT_ONLY), send, quiet, undefined, environmentCache());
   assert.deepEqual(result, { status: 200, body: { rejected: [] } });
-  const delivered = sent.filter((r) => r.environment === 'production').map((r) => r.headers['apns-push-type']).sort();
-  assert.deepEqual(delivered, ['alert', 'background']);
+  assert.deepEqual(sentAs(sent), ['alert@sandbox', 'alert@production', 'background@production']);
+});
+
+test('the wake-up is never tried in the other environment, and skipped when both refuse the badge', async () => {
+  const bad = recorder(() => ({ status: 400, reason: 'BadDeviceToken' }));
+  const result = await notify(push([device()], COUNT_ONLY), bad.send, quiet);
+  assert.deepEqual(result, { status: 200, body: { rejected: [TOKEN] } });
+  assert.deepEqual(sentAs(bad.sent), ['alert@production', 'alert@sandbox']);
+
+  // Ten random tokens cost Apple twenty requests, not forty.
+  const flood = recorder(() => ({ status: 400, reason: 'BadDeviceToken' }));
+  const devices = Array.from({ length: 10 }, (_, i) => device('dev.xenia.matrix.ios', i.toString(16).padStart(64, '0')));
+  await notify(push(devices, COUNT_ONLY), flood.send, quiet);
+  assert.equal(flood.sent.length, 20);
+
+  // A wake-up that alone calls the token bad, after the badge went, is no verdict.
+  const wakeBad = recorder((r) => (r.headers['apns-push-type'] === 'background' ? { status: 400, reason: 'BadDeviceToken' } : { status: 200 }));
+  assert.deepEqual(await notify(push([device()], COUNT_ONLY), wakeBad.send, quiet), { status: 200, body: { rejected: [] } });
+  assert.equal(wakeBad.sent.length, 2);
+});
+
+test('a wake-up with no badge to go with it decides the device itself', async () => {
+  const shared = { ...device('dev.xenia.matrix.ios.dev'), data: { sets_badge: false } };
+  const { sent, send } = onlyIn('production');
+  assert.deepEqual(await notify(push([shared], COUNT_ONLY), send, quiet), { status: 200, body: { rejected: [] } });
+  assert.deepEqual(sentAs(sent), ['background@sandbox', 'background@production']);
+});
+
+test('the wake-up waits only within the budget the badge left', async () => {
+  const { DELIVERY_BUDGET_MS } = await import('../lib/gateway.js');
+  const { MIN_RETRY_MS } = await import('../lib/environments.js');
+  const realNow = Date.now;
+  let clock = 0;
+  Date.now = () => clock;
+  try {
+    const { sent, send } = recorder((r) => {
+      clock += DELIVERY_BUDGET_MS / 2;
+      return r.environment === 'sandbox' ? { status: 200 } : { status: 400, reason: 'BadDeviceToken' };
+    });
+    const result = await notify(push([device()], COUNT_ONLY), send, quiet);
+    assert.deepEqual(result, { status: 200, body: { rejected: [] } });
+    assert.ok(DELIVERY_BUDGET_MS - clock < MIN_RETRY_MS);
+    assert.deepEqual(sentAs(sent), ['alert@production', 'alert@sandbox'], 'no time left, so no wake-up');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('a token both environments called bad is refused for a while without asking Apple', async () => {
+  const { environmentCache, REFUSED_TTL_MS } = await import('../lib/environments.js');
+  const environments = environmentCache();
+  const { sent, send } = recorder(() => ({ status: 400, reason: 'BadDeviceToken' }));
+  await notify(push([device()]), send, quiet, undefined, environments);
+  assert.equal(sent.length, 2);
+  const again = await notify(push([device()]), send, quiet, undefined, environments);
+  assert.deepEqual(again, { status: 200, body: { rejected: [TOKEN] } });
+  assert.equal(sent.length, 2, 'Apple is not asked again');
+  const realNow = Date.now;
+  const later = realNow() + REFUSED_TTL_MS + 1;
+  Date.now = () => later;
+  try {
+    await notify(push([device()]), send, quiet, undefined, environments);
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(sent.length, 4, 'once it expires, Apple is asked again');
 });
 
 test('the second try gets only what is left of the budget, and none means retry later, not reject', async () => {

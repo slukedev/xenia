@@ -284,3 +284,13 @@ test('a wake-up and its second try fit within Quark\'s 10 seconds', async () => 
   assert.equal(timeouts[0], TIMEOUT_MS);
   assert.ok(TIMEOUT_MS + timeouts[1] <= DELIVERY_BUDGET_MS && DELIVERY_BUDGET_MS <= 7_000);
 });
+
+test('a token both environments called bad gets 410 again without asking Apple', async () => {
+  const { environmentCache } = await import('../lib/environments.js');
+  const environments = environmentCache();
+  const bad = recorder(() => ({ status: 400, reason: 'BadDeviceToken' }));
+  assert.equal((await relay(signed(wake()), deps(bad.send, { environments }))).status, 410);
+  assert.equal(bad.sent.length, 2);
+  assert.equal((await relay(signed(wake()), deps(bad.send, { environments }))).status, 410);
+  assert.equal(bad.sent.length, 2, 'Apple is not asked again');
+});

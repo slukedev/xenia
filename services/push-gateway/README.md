@@ -91,12 +91,16 @@ what abuse can cost:
   Apple calls a token bad alike when it is garbage and when it belongs to the other environment,
   so a bad token is tried once in the other environment first; if that one takes it, the push is
   delivered, the pusher kept, and the instance remembers (for up to 10,000 tokens) to send that
-  token's pushes straight there.
+  token's pushes straight there. Only the alert or badge gets that second try: a count-only push's
+  wake-up goes only where the badge was taken, and a token both environments refused is handed
+  back without asking Apple again for 10 minutes (up to 10,000 tokens per instance, the XMPP
+  endpoint alike).
   Anything else (Apple unreachable, a bad key) answers 502, so the homeserver retries and nobody
   loses their pusher over a gateway problem.
 - Message alerts expire after a day if the device can't take them; badges and wake-ups after an
   hour. Apple gives up on a push after 4.5 seconds, a device gets at most 9 seconds with its
-  second try, and devices and a device's badge and wake-up go out together, so a request finishes
+  second try, and devices go out together (as do a device's badge and wake-up once its environment
+  is known; otherwise the wake-up follows within what is left), so a request finishes
   well within the function's 15 seconds.
 
 The endpoint takes anyone's requests, as the Matrix spec has it, so it guards Xenia's key itself:
