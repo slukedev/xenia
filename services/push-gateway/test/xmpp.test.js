@@ -64,6 +64,32 @@ test('a high-priority wake-up is an alert the extension can handle, naming only 
   });
 });
 
+test('a high-priority wake-up for the Native Shell app also wakes it in the background', async () => {
+  const { sent, send } = recorder();
+  const result = await relay(signed(wake({ topic: 'dev.xenia.app' })), deps(send));
+  assert.deepEqual(result, { status: 200, body: { ok: true } });
+  const { 'apns-expiration': expiration, ...headers } = sent[0].headers;
+  assert.deepEqual(headers, { 'apns-topic': 'dev.xenia.app', 'apns-push-type': 'alert', 'apns-priority': '10' });
+  assertExpiresIn(expiration, 24 * 3600);
+  assert.deepEqual(sent[0].payload, {
+    aps: { 'mutable-content': 1, 'content-available': 1, alert: { 'loc-key': 'New Message' }, sound: 'default' },
+    network: 'xmpp',
+    account_id: ACCOUNT,
+  });
+
+  await relay(signed(wake({ topic: 'dev.xenia.app', priority: 'normal' })), deps(send));
+  assert.equal(sent[1].headers['apns-topic'], 'dev.xenia.app');
+  assert.equal(sent[1].headers['apns-push-type'], 'background');
+  assert.deepEqual(sent[1].payload, { aps: { 'content-available': 1 }, network: 'xmpp', account_id: ACCOUNT });
+});
+
+test('a wake-up naming no topic goes to the SwiftUI app', async () => {
+  const { sent, send } = recorder();
+  await relay(signed(wake({ topic: null })), deps(send));
+  assert.equal(sent[0].headers['apns-topic'], 'dev.xenia.matrix');
+  assert.equal(sent[0].payload.aps['content-available'], undefined);
+});
+
 test('a normal-priority wake-up is a silent background push', async () => {
   const { sent, send } = recorder();
   await relay(signed(wake({ priority: 'normal', environment: null, account: null })), deps(send));
@@ -147,6 +173,8 @@ test('oversized, malformed and unservable requests never reach Apple', async () 
   assert.equal((await relay(signed(wake({ platform: 'fcm', token: 'eeDX:APA91b' })), deps(send))).status, 422);
   assert.equal((await relay(signed(wake({ token: '../../3/device/x' })), deps(send))).status, 400);
   assert.equal((await relay(signed(wake({ topic: 'im.vector.app' })), deps(send))).status, 400);
+  assert.equal((await relay(signed(wake({ topic: 'dev.xenia.other' })), deps(send))).status, 400);
+  assert.equal((await relay(signed(wake({ topic: 'constructor' })), deps(send))).status, 400);
   assert.equal((await relay(signed(wake({ environment: 'staging' })), deps(send))).status, 400);
   assert.equal((await relay(signed(wake({ priority: 'urgent' })), deps(send))).status, 400);
   assert.equal(sent.length, 0);

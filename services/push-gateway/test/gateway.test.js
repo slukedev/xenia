@@ -59,6 +59,46 @@ test('a message push reaches the right APNs environment at once, carrying only I
   });
 });
 
+test('the Native Shell app\'s pushes go to its own topic and wake it, carrying the same IDs', async () => {
+  const account = '3f2a9c1e-7b4d-4e8f-9a6b-0c1d2e3f4a5b';
+  const { sent, send } = recorder();
+  const nsh = (appID, pushkey) => ({ ...device(appID, pushkey), data: { format: 'event_id_only', account_id: account } });
+  const result = await notify(push([
+    nsh('dev.xenia.app.ios', 'f6'.repeat(32)),
+    nsh('dev.xenia.app.ios.dev', 'a7'.repeat(32)),
+    device(),
+  ]), send, quiet);
+
+  assert.deepEqual(result, { status: 200, body: { rejected: [] } });
+  const byToken = Object.fromEntries(sent.map((r) => [r.token, r]));
+  for (const [token, environment] of [['f6'.repeat(32), 'production'], ['a7'.repeat(32), 'sandbox']]) {
+    const request = byToken[token];
+    assert.equal(request.environment, environment);
+    assert.deepEqual(
+      { topic: request.headers['apns-topic'], type: request.headers['apns-push-type'], priority: request.headers['apns-priority'] },
+      { topic: 'dev.xenia.app', type: 'alert', priority: '10' },
+    );
+    assert.deepEqual(request.payload, {
+      aps: { 'mutable-content': 1, 'content-available': 1, alert: { 'loc-key': 'New Message' }, sound: 'default', badge: 3 },
+      room_id: '!room:example.org',
+      event_id: '$event',
+      account_id: account,
+      unread_count: 3,
+    });
+  }
+  const matrix = byToken[TOKEN];
+  assert.equal(matrix.headers['apns-topic'], 'dev.xenia.matrix');
+  assert.equal(matrix.payload.aps['content-available'], undefined, 'the SwiftUI app has its extension');
+});
+
+test('a count-only push to the Native Shell app wakes it on its own topic', async () => {
+  const { sent, send } = recorder();
+  await notify(push([device('dev.xenia.app.ios')], { event_id: undefined, room_id: undefined, counts: { unread: 0 } }), send, quiet);
+  assert.deepEqual(sent.map((r) => r.headers['apns-topic']), ['dev.xenia.app', 'dev.xenia.app']);
+  assert.deepEqual(sent[0].payload, { aps: { badge: 0 } });
+  assert.deepEqual(sent[1].payload, { aps: { 'content-available': 1 }, xenia_read: true });
+});
+
 test('a count-only push updates the badge quietly and wakes Xenia to catch up, and one with neither sends nothing', async () => {
   const { sent, send } = recorder();
   await notify(push([device()], { event_id: undefined, room_id: undefined, counts: { unread: 0 } }), send, quiet);
@@ -102,11 +142,14 @@ test('dead tokens, other apps and forged pushkeys are handed back to be removed'
     device(),
     device('dev.xenia.matrix.ios', dead),
     device('im.vector.app.ios'),
+    device('dev.xenia.app'),
+    device('dev.xenia.app.mac'),
+    device('dev.xenia.app.android'),
     device('dev.xenia.matrix.ios', '../../3/device/x'),
   ]), send, quiet);
 
   assert.equal(result.status, 200);
-  assert.deepEqual(result.body.rejected.sort(), [dead, '../../3/device/x', TOKEN].sort());
+  assert.deepEqual(result.body.rejected.sort(), [dead, '../../3/device/x', TOKEN, TOKEN, TOKEN, TOKEN].sort());
   assert.equal(sent.length, 2, 'only Xenia devices with real tokens reach Apple');
 });
 
@@ -319,6 +362,16 @@ test('a token sent to the wrong environment is delivered in the other one and ke
   const result = await notify(push([device()]), send, quiet, undefined, environmentCache());
   assert.deepEqual(result, { status: 200, body: { rejected: [] } });
   assert.deepEqual(sent.map((r) => r.environment), ['production', 'sandbox']);
+});
+
+test('the second try in the other environment keeps the Native Shell app\'s topic and wake', async () => {
+  const { environmentCache } = await import('../lib/environments.js');
+  const { sent, send } = onlyIn('production');
+  const result = await notify(push([device('dev.xenia.app.ios.dev')]), send, quiet, undefined, environmentCache());
+  assert.deepEqual(result, { status: 200, body: { rejected: [] } });
+  assert.deepEqual(sent.map((r) => r.environment), ['sandbox', 'production']);
+  assert.deepEqual(sent.map((r) => r.headers['apns-topic']), ['dev.xenia.app', 'dev.xenia.app']);
+  assert.equal(sent[1].payload.aps['content-available'], 1);
 });
 
 test('a token both environments call bad is handed back', async () => {

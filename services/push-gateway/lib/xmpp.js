@@ -7,7 +7,7 @@
 // message from the account's archive itself.
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { ALERT_TTL_SECONDS, TOPIC, WAKE_TTL_SECONDS, accountOf, isDeadToken } from './gateway.js';
+import { ALERT_TTL_SECONDS, DEFAULT_TOPIC, TOPICS, WAKE_TTL_SECONDS, accountOf, alertAps, isDeadToken } from './gateway.js';
 import { expiresIn } from './apns.js';
 import { deliver } from './environments.js';
 
@@ -121,7 +121,9 @@ function wellFormed(body) {
 export function apnsWake(body) {
   if (body.platform !== 'apns') return { status: 422, error: 'Only APNs devices are served here' };
   if (!APNS_TOKEN.test(body.token)) return { status: 400, error: 'Malformed device token' };
-  if (body.topic != null && body.topic !== TOPIC) return { status: 400, error: `Unknown topic ${body.topic}` };
+  const topic = body.topic ?? DEFAULT_TOPIC;
+  const app = TOPICS.get(topic);
+  if (!app) return { status: 400, error: `Unknown topic ${topic}` };
   if (!ENVIRONMENTS.has(body.environment ?? 'production')) return { status: 400, error: 'Unknown APNs environment' };
   if (body.account != null && !ACCOUNT.test(body.account)) return { status: 400, error: 'Malformed account' };
   if (body.priority !== 'high' && body.priority !== 'normal') return { status: 400, error: 'Unknown priority' };
@@ -136,14 +138,14 @@ export function apnsWake(body) {
     environment: body.environment ?? 'production',
     token: body.token,
     headers: {
-      'apns-topic': TOPIC,
+      'apns-topic': topic,
       'apns-push-type': high ? 'alert' : 'background',
       // Background pushes must go out at 5; Apple refuses them at 10.
       'apns-priority': high ? '10' : '5',
       'apns-expiration': expiresIn(high ? ALERT_TTL_SECONDS : WAKE_TTL_SECONDS),
     },
     payload: high
-      ? { aps: { 'mutable-content': 1, alert: { 'loc-key': 'New Message' }, sound: 'default' }, ...custom }
+      ? { aps: alertAps(app.wakes), ...custom }
       : { aps: { 'content-available': 1 }, ...custom },
   };
 }

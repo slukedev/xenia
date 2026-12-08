@@ -8,18 +8,35 @@
 import { expiresIn } from './apns.js';
 import { deliver } from './environments.js';
 
-/** Xenia's bundle ID: the only app this gateway pushes to. */
-export const TOPIC = 'dev.xenia.matrix';
-
-/** The pusher app IDs Xenia registers, and the APNs environment each one's tokens belong to.
- *  Builds installed from Xcode get sandbox tokens; TestFlight and App Store builds get production
- *  ones. The iPhone and Mac apps share a bundle ID, so one topic serves both. */
+/** The pusher app IDs Xenia registers. Builds installed from Xcode get sandbox tokens; TestFlight
+ *  and App Store builds get production ones. The SwiftUI iPhone and Mac apps share the
+ *  `dev.xenia.matrix` bundle ID. The Native Shell iPhone app (`dev.xenia.app`) has no notification
+ *  extension, so its alerts also carry `content-available` (`wakes`) to wake it in the background. */
 export const APPS = new Map([
-  ['dev.xenia.matrix.ios', 'production'],
-  ['dev.xenia.matrix.ios.dev', 'sandbox'],
-  ['dev.xenia.matrix.mac', 'production'],
-  ['dev.xenia.matrix.mac.dev', 'sandbox'],
+  ['dev.xenia.matrix.ios', { topic: 'dev.xenia.matrix', environment: 'production', platform: 'ios', wakes: false }],
+  ['dev.xenia.matrix.ios.dev', { topic: 'dev.xenia.matrix', environment: 'sandbox', platform: 'ios', wakes: false }],
+  ['dev.xenia.matrix.mac', { topic: 'dev.xenia.matrix', environment: 'production', platform: 'mac', wakes: false }],
+  ['dev.xenia.matrix.mac.dev', { topic: 'dev.xenia.matrix', environment: 'sandbox', platform: 'mac', wakes: false }],
+  ['dev.xenia.app.ios', { topic: 'dev.xenia.app', environment: 'production', platform: 'ios', wakes: true }],
+  ['dev.xenia.app.ios.dev', { topic: 'dev.xenia.app', environment: 'sandbox', platform: 'ios', wakes: true }],
 ]);
+
+/** Each bundle ID served, and whether its alerts carry `content-available`. */
+export const TOPICS = new Map([...APPS.values()].map(({ topic, wakes }) => [topic, { wakes }]));
+
+/** The topic XMPP wake-ups go to when the relay names none. */
+export const DEFAULT_TOPIC = 'dev.xenia.matrix';
+
+/** The alert every message push shows until the app replaces it, with `content-available` for an
+ *  app that must be woken to do that. */
+export function alertAps(wakes) {
+  return {
+    'mutable-content': 1,
+    ...(wakes ? { 'content-available': 1 } : {}),
+    alert: { 'loc-key': 'New Message' },
+    sound: 'default',
+  };
+}
 
 /** Marks the silent push that wakes Xenia to catch up after something was read elsewhere. */
 export const READ_KEY = 'xenia_read';
@@ -73,7 +90,7 @@ export function unreadOf(notification) {
 }
 
 /** What Apple should deliver for one device, or null when there's nothing to send. */
-export function apnsPayload(notification, device) {
+export function apnsPayload(notification, device, wakes = false) {
   const unread = unreadOf(notification);
   const account = accountOf(device);
   const badge = Number.isInteger(unread) && setsBadge(device);
@@ -83,7 +100,7 @@ export function apnsPayload(notification, device) {
   }
   // Built here, never taken from the pusher's `default_payload`: anyone who knows a device's token
   // could otherwise put their own words on its lock screen.
-  const aps = { 'mutable-content': 1, alert: { 'loc-key': 'New Message' }, sound: 'default' };
+  const aps = alertAps(wakes);
   if (badge) aps.badge = unread;
   return {
     aps,
@@ -96,20 +113,21 @@ export function apnsPayload(notification, device) {
 
 /** The APNs request for one device, or a reason it can't have one. */
 export function apnsRequest(notification, device) {
-  const environment = APPS.get(device.app_id);
-  if (!environment) return { reject: 'unknown app' };
+  const app = APPS.get(device.app_id);
+  if (!app) return { reject: 'unknown app' };
+  const { environment, topic } = app;
   // APNs tokens are hex. Anything else is a stale or forged pushkey.
   if (typeof device.pushkey !== 'string' || !/^[0-9a-f]{32,200}$/i.test(device.pushkey)) {
     return { reject: 'malformed pushkey' };
   }
-  const payload = apnsPayload(notification, device);
+  const payload = apnsPayload(notification, device, app.wakes);
   if (!payload) return { skip: true, environment, token: device.pushkey.toLowerCase() };
   const isMessage = Boolean(notification.event_id);
   return {
     environment,
     token: device.pushkey.toLowerCase(),
     headers: {
-      'apns-topic': TOPIC,
+      'apns-topic': topic,
       'apns-push-type': 'alert',
       // Messages go out at once, even the ones the homeserver marks low priority (unencrypted
       // group messages without a sound): someone is waiting on them. Badge updates can wait.
@@ -133,7 +151,7 @@ export function wakeRequest(notification, device) {
     environment: request.environment,
     token: request.token,
     headers: {
-      'apns-topic': TOPIC,
+      'apns-topic': APPS.get(device.app_id).topic,
       'apns-push-type': 'background',
       'apns-priority': '5',
       'apns-expiration': expiresIn(WAKE_TTL_SECONDS),

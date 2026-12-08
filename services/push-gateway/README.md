@@ -73,9 +73,12 @@ what abuse can cost:
 
 - `dev.xenia.matrix.ios` pushers go to production APNs (TestFlight and App Store builds),
   `dev.xenia.matrix.ios.dev` to sandbox (builds installed from Xcode); the `.mac` and `.mac.dev`
-  IDs do the same for the Mac. Anything else is rejected.
+  IDs do the same for the Mac. The Native Shell iPhone app's `dev.xenia.app.ios` and
+  `dev.xenia.app.ios.dev` pushers go the same way to its own topic, `dev.xenia.app`. Anything else
+  is rejected.
 - Message pushes go out at priority 10 with `mutable-content`, so the extension can decrypt
-  them. Count-only pushes (read on another device) set the badge and also send a silent
+  them. The Native Shell app has no extension, so its alerts also carry `content-available`, which
+  wakes it in the background to decrypt the message itself; they carry the same IDs and counts. Count-only pushes (read on another device) set the badge and also send a silent
   background push (`xenia_read`) that wakes Xenia to take down the notifications of what was read.
 - Each pusher's data carries its Xenia account's ID (`account_id`, a UUID; anything else is left
   out) and whether its unread count is the app's badge (`sets_badge`). The ID goes into every
@@ -179,7 +182,7 @@ Every request is checked before Apple is asked:
   captured request can be sent again within those minutes, at most once per instance. That
   wakes a device, nothing more, since a wake-up carries no message.
 - The shape: `Content-Type: application/json`, `v` 1 (501 otherwise), exactly the fields Quark sends, at most 2 KB, a
-  hex token, `dev.xenia.matrix` as the topic, `production` or `sandbox`. FCM devices get 422.
+  hex token, `dev.xenia.matrix` (the default) or `dev.xenia.app` as the topic, `production` or `sandbox`. FCM devices get 422.
 - The rate: at most 100 wake-ups a minute to one device per instance; past that, 429.
 
 What goes to Apple:
@@ -187,7 +190,8 @@ What goes to Apple:
 - `high` (a message, a call): an alert at priority 10 with `mutable-content`, and only
   `{ "network": "xmpp", "account_id": "<account>" }` besides `aps`. The notification extension
   connects to that account for a moment, pulls what's new from its archive (MAM), decrypts it
-  and shows it.
+  and shows it. For `dev.xenia.app` the alert also carries `content-available`, so the app wakes
+  to do that itself.
 - `normal` (read markers, reactions): a background push at priority 5,
   `{ "aps": { "content-available": 1 }, "network": "xmpp", "account_id": "<account>" }`, so Xenia
   can catch up quietly. It carries no `apns-collapse-id`: that merges notifications the person
@@ -216,8 +220,9 @@ take both before servers send it.
 
 ## Running your own
 
-A fork that ships under its own bundle ID needs its own gateway: change `TOPIC` and `APPS` in
-`lib/gateway.js` to its IDs (the XMPP endpoint uses the same `TOPIC`), deploy with its team's key and `APNS_TEAM_ID`, and point
+A fork that ships under its own bundle ID needs its own gateway: change `APPS` and
+`DEFAULT_TOPIC` in `lib/gateway.js` to its app IDs and topics (the XMPP endpoint accepts the topics
+`APPS` names), deploy with its team's key and `APNS_TEAM_ID`, and point
 `XENIA_PUSH_GATEWAY` in `apple/project.yml` at it.
 
 ## Tests
