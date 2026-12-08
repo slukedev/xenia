@@ -280,3 +280,10 @@ pub struct Member {
     pub is_admin: bool,
     pub is_you: bool,
 }
+
+/// What I may change in a room, as its power levels allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Record)]
+pub struct RoomPowers {
+    pub rename: bool,
+    pub topic: bool,
+}

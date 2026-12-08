@@ -1,12 +1,15 @@
-//! Search everything: a command palette over the window on the desktops (`mod+k`), a pushed
-//! page on phones. An empty field is a switcher (pinned, recent, commands); words find
-//! conversations by name, people in directories and messages, with the matches marked.
+//! Search everything, in each platform's place for it: the Mac's toolbar field and Windows'
+//! title bar box with suggestions under them, GNOME's search bar filtering the list in place with
+//! messages below, a pushed page on phones. Words find conversations by name, people in
+//! directories, public rooms and messages, with the matches marked. The command palette
+//! (`mod+k`) runs commands and searches nothing else.
 
 pub mod conversation;
 mod model;
 pub mod syntax;
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use nsh_core::keymap::Keystroke;
 use nsh_core::prelude::*;
@@ -17,10 +20,11 @@ pub use model::{FoundPerson, FoundRoom, SearchModel, matching};
 use crate::engine::{AppStore, AvatarSource, app_store};
 use crate::screens::lists::{self, copy};
 use crate::shell::{Nav, nav};
-use crate::theme::{Role, TextRole, Typeset, person_index, platform, tone};
+use crate::theme::{DateStyle, Role, TextRole, Typeset, dates, person_index, platform, tone};
 use crate::ui::{
-    AvatarKind, AvatarSize, CommandEntry, CommandItem, Icon, IconSize, SearchKeys, avatar, command_palette,
-    empty_state, icon, marked_text, press_row, search_field_with, spinner,
+    AvatarKind, AvatarSize, CommandEntry, CommandItem, Icon, IconSize, SearchKeys, Suggest, SuggestItem, SuggestLook,
+    SuggestSection, avatar, command_palette, empty_state, icon, marked_text, press_row, search_field_with, spinner,
+    suggest_field,
 };
 
 /// A command search can run, found by its name or a word for it.
@@ -132,8 +136,7 @@ impl Hit {
 }
 
 /// The sections search shows now, in order, each with its results.
-/// `commands` adds the Commands section (the desktop palette; phones search only).
-pub fn sections(store: AppStore, search: SearchModel, commands: bool) -> Vec<(&'static str, Vec<Hit>)> {
+pub fn sections(store: AppStore, search: SearchModel) -> Vec<(&'static str, Vec<Hit>)> {
     let term = search.trimmed();
     let mut out: Vec<(&'static str, Vec<Hit>)> = Vec::new();
     let mut add = |title: &'static str, hits: Vec<Hit>| {
@@ -149,18 +152,12 @@ pub fn sections(store: AppStore, search: SearchModel, commands: bool) -> Vec<(&'
             list.rows.iter().filter(|c| !c.is_invite).take(6).cloned().map(Hit::Conversation).collect();
         add("Pinned", pins);
         add("Recent", recent);
-        if commands {
-            add("Commands", PaletteAction::available(store).map(Hit::Action).collect());
-        }
         return out;
     }
     let conversations = search.conversations.get();
     add("Top Hit", conversations.iter().take(1).cloned().map(Hit::Conversation).collect());
     add("Conversations", conversations.iter().skip(1).take(7).cloned().map(Hit::Conversation).collect());
     add("People", search.people.get().into_iter().take(6).map(Hit::Person).collect());
-    if commands {
-        add("Commands", PaletteAction::available(store).filter(|a| a.matches(&term)).map(Hit::Action).collect());
-    }
     add("Public Rooms", search.rooms.get().into_iter().take(5).map(Hit::PublicRoom).collect());
     add("Messages", search.messages.get().into_iter().map(Hit::Message).collect());
     out
@@ -253,7 +250,7 @@ fn hit_row(store: AppStore, hit: &Hit) -> AnyElement {
             // In a chat with one person the place already says who.
             let mut runs = if direct { Vec::new() } else { vec![(format!("{who}: "), false)] };
             runs.extend(m.snippet.iter().map(|mark| (mark.text.clone(), mark.is_match)));
-            let time = copy::list_time(m.timestamp_ms, untracked(locale_settings).hour_cycle.twelve_hour());
+            let time = dates::list_time(m.timestamp_ms, untracked(DateStyle::current));
             (
                 avatar(m.sender_name.clone())
                     .size(AvatarSize::Points(28.0))
@@ -377,52 +374,176 @@ fn status(search: SearchModel) -> impl IntoElement {
     })
 }
 
-/// The desktop palette's content: a search field over results the arrow keys walk, Return
-/// chooses, Escape clears and then closes.
-pub fn palette(on_close: impl Fn() + Clone + 'static) -> impl IntoElement {
+/// The command palette (`mod+k`): the app's commands, found by name or a word for them, with
+/// their shortcuts. It runs commands; searching is the platform's search field.
+pub fn command_palette_panel(on_close: impl Fn() + Clone + 'static) -> impl IntoElement {
     let store = app_store();
     let nav = nav();
+    let query = signal(String::new());
+    let found = computed(move || {
+        let q = query.get();
+        PaletteAction::available(store).filter(|a| q.trim().is_empty() || a.matches(&q)).collect::<Vec<_>>()
+    });
+    let find = move |id: &str| found.with_untracked(|f| f.iter().find(|a| Hit::Action(**a).id() == id).copied());
+    let items = move || found.with(|f| f.iter().map(|a| CommandItem::new(Hit::Action(*a).id(), a.title())).collect());
+    let render = move |entry: &CommandEntry| {
+        let action = find(entry.id.as_str());
+        view().flex_1().min_w(px(0.0)).child(action.map(|a| hit_row(store, &Hit::Action(a)))).into_element()
+    };
+    let close = on_close.clone();
+    view()
+        .w_full()
+        .gap_1()
+        .test_id("command-palette")
+        .child(
+            command_palette(
+                "Commands",
+                items,
+                move || SharedString::from(query.get()),
+                move |q| query.set(q.to_string()),
+                render,
+            )
+            .on_select(move |id: &SharedString| {
+                if let Some(action) = find(id.as_str()) {
+                    close();
+                    choose(store, nav, &Hit::Action(action), false);
+                }
+            })
+            .on_cancel(on_close),
+        )
+        .child(when(move || found.with(Vec::is_empty), || empty_state(Icon::Search, "No Commands", None, None)))
+}
+
+/// The search field in the window's chrome (the Mac's toolbar, Windows' title bar, a tablet's list
+/// column), with suggestions under it: conversations, people, public rooms and messages. Search
+/// (`alt+mod+f`, or `mod+f` with no conversation open) gives it the keyboard. Nothing outside the
+/// shell.
+pub fn chrome_search(look: SuggestLook) -> Option<AnyElement> {
+    let nav = use_context::<Nav>()?;
+    let store = app_store();
     let search = SearchModel::new(store);
-    let found = computed(move || sections(store, search, true));
+    let found = computed(move || sections(store, search));
     let by_id = computed(move || {
         found.with(|s| {
             s.iter().flat_map(|(_, hits)| hits.iter().map(|h| (h.id(), h.clone()))).collect::<HashMap<_, _>>()
         })
     });
-    let items = move || {
-        found.with(|s| {
-            s.iter()
-                .flat_map(|(title, hits)| hits.iter().map(move |h| CommandItem::new(h.id(), h.label()).group(*title)))
-                .collect::<Vec<_>>()
-        })
-    };
-    let close = on_close.clone();
-    let render = move |entry: &CommandEntry| {
-        let hit = by_id.with_untracked(|m| m.get(entry.id.as_str()).cloned());
-        view().flex_1().min_w(px(0.0)).child(hit.map(|h| hit_row(store, &h))).into_element()
-    };
-    view()
-        .w_full()
-        .gap_1()
-        .test_id("search-everything")
-        .child(
-            command_palette(
-                "Search",
-                items,
-                move || SharedString::from(search.query.get()),
-                move |q| search.set_query(q.to_string()),
-                render,
-            )
-            .on_select(move |id: &SharedString| {
-                if let Some(hit) = by_id.with_untracked(|m| m.get(id.as_str()).cloned()) {
-                    close();
-                    choose(store, nav, &hit, false);
-                }
+    let field = element_ref();
+    let asked = nav.find.get_untracked();
+    effect(move || {
+        if nav.find.get() != asked {
+            field.focus();
+        }
+    });
+    let suggest = Suggest {
+        query: Rc::new(move || search.query.get()),
+        on_query: Rc::new(move |q| search.set_query(q)),
+        sections: Rc::new(move || {
+            found.with(|s| {
+                s.iter()
+                    .map(|(title, hits)| SuggestSection {
+                        title: (*title).into(),
+                        items: hits
+                            .iter()
+                            .take(SUGGESTED)
+                            .map(|h| SuggestItem { id: h.id().into(), label: h.label().into() })
+                            .collect(),
+                    })
+                    .collect()
             })
-            .on_cancel(on_close)
-            .loading(move || search.searching_messages.get() || search.searching_people.get()),
-        )
-        .child(status(search))
+        }),
+        render: Rc::new(move |id: &str| {
+            let hit = by_id.with_untracked(|m| m.get(id).cloned());
+            hit.map(|h| hit_row(store, &h)).unwrap_or_else(|| view().into_element())
+        }),
+        on_choose: Rc::new(move |id: &str| {
+            if let Some(hit) = by_id.with_untracked(|m| m.get(id).cloned()) {
+                choose(store, nav, &hit, false);
+            }
+        }),
+        status: Some(Rc::new(move || status(search).into_element())),
+        field,
+    };
+    Some(
+        view()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .when(look == SuggestLook::Field, |v| v.flex_1().flex_row())
+            .test_id("search-everything")
+            .child(suggest_field(look, suggest))
+            .into_element(),
+    )
+}
+
+/// Suggestions a section shows under the chrome's field.
+const SUGGESTED: usize = 8;
+
+/// GNOME's search bar finds messages too: their section under the conversations the bar filters
+/// in place, following `words`.
+pub fn message_results(words: impl Fn() -> String + 'static) -> impl IntoElement {
+    let store = app_store();
+    let nav = nav();
+    let search = SearchModel::new(store);
+    effect(move || {
+        let typed = words();
+        untracked(|| search.set_query(typed));
+    });
+    let margin = untracked(crate::theme::metrics).margin;
+    view().test_id("message-results").child(dynamic(move || {
+        let hits = search.messages.get();
+        let typed = !search.trimmed().is_empty();
+        untracked(move || {
+            typed.then(|| {
+                view()
+                    .pt_3()
+                    .child((!hits.is_empty()).then(|| {
+                        text("Messages")
+                            .typeset_weight(TextRole::Subhead, FontWeight::SEMIBOLD)
+                            .text_color(tone(Role::MutedForeground))
+                            .px(px(margin))
+                            .pb_1()
+                            .role(AccessibilityRole::Header)
+                    }))
+                    .children(hits.into_iter().map(|m| {
+                        let hit = Hit::Message(m);
+                        let chosen = hit.clone();
+                        press_row(
+                            hit.label(),
+                            move || choose(store, nav, &chosen, crate::shell::is_compact()),
+                            view().flex_1().min_w(px(0.0)).py(px(6.0)).child(hit_row(store, &hit)),
+                        )
+                    }))
+                    .child(dynamic(move || {
+                        let progress = search.shows_progress.get();
+                        let failed = search.messages_failed.get();
+                        untracked(move || message_status(progress, failed))
+                    }))
+            })
+        })
+    }))
+}
+
+fn message_status(progress: bool, failed: bool) -> Option<AnyElement> {
+    if progress {
+        return Some(
+            view()
+                .flex_row()
+                .gap_2()
+                .p_3()
+                .items_center()
+                .text_color(tone(Role::MutedForeground))
+                .child(spinner(IconSize::Inline))
+                .child(text("Searching messages").typeset(TextRole::Footnote))
+                .into_element(),
+        );
+    }
+    failed.then(|| {
+        text("Messages couldn\u{2019}t be searched. Check your connection.")
+            .typeset(TextRole::Footnote)
+            .text_color(tone(Role::MutedForeground))
+            .p_3()
+            .into_element()
+    })
 }
 
 /// The phone search page: its field (for the page's header, with the keyboard on arrival) and its
@@ -431,16 +552,23 @@ pub fn search_parts() -> (AnyElement, AnyElement) {
     let store = app_store();
     let nav = nav();
     let search = SearchModel::new(store);
-    let found = computed(move || sections(store, search, false));
+    let found = computed(move || sections(store, search));
     let margin = untracked(crate::theme::metrics).margin;
     let field = element_ref();
-    spawn(async move {
-        timer(std::time::Duration::from_millis(0)).await;
-        field.focus();
-    });
+    // The field takes the keyboard once it is laid out in the page's header, wherever the
+    // platform's header mounts it.
+    let arrived = signal(false);
     let keys = SearchKeys { field: Some(field), ..SearchKeys::default() };
-    let input =
-        search_field_with("Search", move || search.query.get(), move |q| search.set_query(q), keys).into_element();
+    let input = view()
+        .w_full()
+        .on_layout(move |_: &Bounds<Points>| {
+            if !arrived.get_untracked() {
+                arrived.set(true);
+                field.focus();
+            }
+        })
+        .child(search_field_with("Search", move || search.query.get(), move |q| search.set_query(q), keys))
+        .into_element();
     let results = scroll()
         .flex_1()
         .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)

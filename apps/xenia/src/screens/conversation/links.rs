@@ -39,7 +39,8 @@ pub fn open(url: &str) {
     }
     if is_openable(url) {
         let url = url.to_owned();
-        spawn(async move {
+        // The root's: the dialog that asked closes as the link opens.
+        crate::integrations::run_task(async move {
             open_url(url).await;
         });
     }

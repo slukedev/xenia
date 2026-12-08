@@ -128,7 +128,7 @@ impl Ctx {
         c.text.set(item.copy_text.clone().unwrap_or_default());
         c.focus.update(|f| *f += 1);
         let reply = self.backend.editable_text(row_id.clone());
-        spawn(async move {
+        self.spawn(async move {
             if let Ok(Some(found)) = reply.await
                 && c.editing.with(|e| e.as_ref().is_some_and(|e| e.row_id == row_id))
             {
@@ -285,7 +285,7 @@ impl Ctx {
             *e
         });
         let this = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             timer(Duration::from_secs(5)).await;
             if c.typing_epoch.with(|e| *e == epoch) {
                 this.stop_typing();
@@ -301,7 +301,7 @@ impl Ctx {
             *e
         });
         let this = self.clone();
-        spawn(async move {
+        self.spawn(async move {
             timer(Duration::from_millis(600)).await;
             if c.draft_epoch.with(|e| *e == epoch) {
                 this.save_draft();
@@ -332,7 +332,7 @@ impl Ctx {
         let conversation = self.conversation.clone();
         let root = self.thread_root.clone();
         let reply = self.store.request(move |m| async move { m.load_draft(conversation, root).await });
-        spawn(async move {
+        self.spawn(async move {
             if let Ok(Some(draft)) = reply.await
                 && c.text.with(String::is_empty)
             {
@@ -349,7 +349,7 @@ impl Ctx {
         c.members.set(Some(Vec::new()));
         let conversation = self.conversation.clone();
         let reply = self.store.call(move |m| async move { m.members(conversation).await });
-        spawn(async move {
+        self.spawn(async move {
             if let Ok(found) = reply.await {
                 c.members.set(Some(found));
             }
@@ -363,7 +363,7 @@ impl Ctx {
         let reply = self.store.call_for(account.clone(), move |m| async move {
             Ok::<_, xenia_core::XeniaError>(m.upload_limit(account).await)
         });
-        spawn(async move {
+        self.spawn(async move {
             if let Ok(Some(limit)) = reply.await
                 && limit > 0
             {
@@ -396,7 +396,7 @@ impl Ctx {
                 *k
             });
             let folder = folder.clone();
-            spawn(async move {
+            self.spawn(async move {
                 match blocking(move || write_staged(&folder, key, file)).await {
                     Ok(Some(attachment)) => queue(c, Staged { key, attachment }),
                     _ => show_toast("Xenia couldn\u{2019}t read this file.", Some(Icon::WarningCircle), None),
@@ -418,7 +418,7 @@ impl Ctx {
                 *k += 1;
                 *k
             });
-            spawn(async move {
+            self.spawn(async move {
                 let checked = blocking(move || {
                     let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     if len > limit { Err(path) } else { Ok(describe(&path, None)) }
@@ -883,10 +883,10 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The clipboard's image, when a paste brought no file and no text.
-fn paste_image(ctx: &Ctx) {
-    let ctx = ctx.clone();
+fn paste_image(host: &Ctx) {
+    let ctx = host.clone();
     let limit = untracked(|| ctx.composer.upload_limit.get());
-    spawn(async move {
+    host.spawn(async move {
         let Some(found) = clipboard_image().await else { return };
         let decoded = blocking(move || data_url_bytes(&found.url)).await;
         let Ok(Some((mime, bytes))) = decoded else { return };
@@ -932,9 +932,9 @@ pub fn dropped(ctx: &Ctx, e: &FileDropEvent) {
     }
 }
 
-fn pick(ctx: &Ctx, images: bool) {
-    let ctx = ctx.clone();
-    spawn(async move {
+fn pick(host: &Ctx, images: bool) {
+    let ctx = host.clone();
+    host.spawn(async move {
         let limit = untracked(|| ctx.composer.upload_limit.get());
         let files = if images {
             let mut request = nsh_core::picker::PickRequest::default();
@@ -1006,7 +1006,7 @@ fn banners(ctx: &Ctx) -> impl IntoElement {
                 .bg(tone(Role::Layer))
                 .child(
                     icon(if editing { Icon::Edit } else { Icon::Reply }, IconSize::Inline)
-                        .text_color(tone(Role::Primary)),
+                        .text_color(tone(Role::AccentText)),
                 )
                 .child(
                     view().flex_1().child(text(title).typeset_weight(TextRole::Footnote, FontWeight::SEMIBOLD)).child(

@@ -132,7 +132,7 @@ pub fn open_received(store: AppStore, account: AccountId, source: String, filena
     }
     let name = display_name(&filename);
     let reply = store.call_for(account.clone(), move |m| async move { m.save_media(account, source, filename).await });
-    spawn(async move {
+    crate::integrations::run_task(async move {
         let Ok(path) = reply.await else {
             show_toast("Xenia couldn\u{2019}t open this file.", Some(Icon::WarningCircle), None);
             return;
@@ -159,7 +159,7 @@ pub fn save_received(store: AppStore, account: AccountId, source: String, filena
     }
     let name = display_name(&filename);
     let reply = store.call_for(account.clone(), move |m| async move { m.save_media(account, source, filename).await });
-    spawn(async move {
+    crate::integrations::run_task(async move {
         match reply.await {
             Ok(path) => save_copy(PathBuf::from(path), name).await,
             Err(_) => show_toast("Xenia couldn\u{2019}t save this file.", Some(Icon::WarningCircle), None),
@@ -188,7 +188,7 @@ async fn save_copy(from: PathBuf, name: String) {
     }
     let reveal: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
         let path = chosen.clone();
-        spawn(async move {
+        crate::integrations::run_task(async move {
             let _ = reveal_path(path).await;
         });
     });

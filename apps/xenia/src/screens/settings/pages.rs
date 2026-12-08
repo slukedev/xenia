@@ -11,11 +11,11 @@ use crate::engine::{AppStore, AppearanceChoice, AvatarSource, app_store};
 use crate::integrations::{login_item, notifications as notify};
 use crate::screens::accounts::{AccountRoute, copy};
 use crate::theme::{
-    Ease, MotionDuration, Moves, Platform, Role, TextRole, Typeset, metrics, motion_tokens, platform, tone,
+    Ease, MotionDuration, Moves, Platform, Role, TextRole, Typeset, cased, metrics, motion_tokens, platform, tone,
 };
 use crate::ui::{
     AccountBadge, AvatarSize, ButtonVariant, Footer, Icon, MenuEntry, SegmentStyle, avatar, button, context_menu,
-    control_row, group, list_row, row_icon, segmented, select, settings_page, switch, value_row,
+    control_row, group, list_row, row, row_icon, segmented, select, settings_page, switch, value_row,
 };
 
 /// The phones' first page: accounts, then a row per page.
@@ -30,7 +30,7 @@ pub fn home(nav: SettingsNav) -> impl IntoElement {
         rows
     };
     let pane_row = move |pane: Pane| {
-        let row = list_row(move || pane.title().into()).leading(row_icon(pane.icon(), pane.tint()));
+        let row = list_row(move || cased(pane.title()).into()).leading(row_icon(pane.icon(), pane.tint()));
         let row = if pane == Pane::Storage {
             row.trailing(text(extra::storage_value).typeset(TextRole::Body).text_color(tone(Role::MutedForeground)))
         } else {
@@ -134,12 +134,9 @@ fn accounts_group(nav: SettingsNav, reorder: bool) -> impl IntoElement {
             .collect();
         // Apple's settings read an action row as tinted text; elsewhere it leads with its icon.
         let apple = matches!(untracked(platform), Platform::Ios | Platform::MacOs);
-        let add =
-            list_row(
-                || {
-                    if untracked(platform) == Platform::Ios { "Add Account".into() } else { "Add Account…".into() }
-                },
-            );
+        let add = list_row(|| {
+            cased(if untracked(platform) == Platform::Ios { "Add Account" } else { "Add Account…" }).into()
+        });
         let add = if apple { add.action() } else { add.leading(row_icon(Icon::Plus, Role::Primary)) };
         rows.push(
             add.on_press(move || nav.push(SettingsRoute::Flow(AccountRoute::Choose)))
@@ -239,6 +236,8 @@ fn notification_groups() -> Vec<AnyElement> {
     let store = app_store();
     let permission: Signal<Option<NotificationPermission>> = signal(None);
     let asking = signal(false);
+    // The answer outlives the row that asked: it hides once the permission changes.
+    let owner = Owner::current();
     {
         let answer = notification_permission();
         spawn(async move {
@@ -257,7 +256,7 @@ fn notification_groups() -> Vec<AnyElement> {
             None,
             None,
             vec![
-                value_row("Notifications", move || permission_value(permission.get()).into()),
+                value_row(cased("Notifications"), move || permission_value(permission.get()).into()),
                 when(
                     move || permission.get() == Some(NotificationPermission::Default),
                     move || {
@@ -269,13 +268,13 @@ fn notification_groups() -> Vec<AnyElement> {
                                 .on_press(move || {
                                     asking.set(true);
                                     let answer = request_notification_permission();
-                                    spawn(async move {
+                                    drop(crate::engine::spawn_in(owner, async move {
                                         let now = answer.await;
                                         asking.set(false);
                                         {
                                             permission.set(Some(now));
                                         }
-                                    });
+                                    }));
                                 }),
                         )
                     },
@@ -302,10 +301,13 @@ fn notification_groups() -> Vec<AnyElement> {
                     Some(previews),
                     vec![
                         control_row(
-                            "Show Previews",
+                            cased("Show Previews"),
                             switch(|| notify::preferences().show_previews, "Show Previews", notify::set_show_previews),
                         ),
-                        control_row("Sounds", switch(|| notify::preferences().sounds, "Sounds", notify::set_sounds)),
+                        control_row(
+                            cased("Sounds"),
+                            switch(|| notify::preferences().sounds, "Sounds", notify::set_sounds),
+                        ),
                     ],
                 )
             },
@@ -315,10 +317,13 @@ fn notification_groups() -> Vec<AnyElement> {
             None,
             Some(rooms),
             vec![control_row(
-                "Rooms Notify For",
+                cased("Rooms Notify For"),
                 select(
-                    "Rooms Notify For",
-                    vec![("all".into(), "All Messages".into()), ("mentions".into(), "Mentions Only".into())],
+                    cased("Rooms Notify For"),
+                    vec![
+                        ("all".into(), cased("All Messages").into()),
+                        ("mentions".into(), cased("Mentions Only").into()),
+                    ],
                     move || Some(if store.preferences().rooms_notify_for_all { "all" } else { "mentions" }.into()),
                     move |value| store.set_rooms_notify_preference(value.as_deref() == Some("all")),
                 ),
@@ -346,7 +351,7 @@ fn login_item_group() -> AnyElement {
         None,
         Some(footer),
         vec![control_row(
-            "Open at Login",
+            cased("Open at Login"),
             switch(
                 move || on.get(),
                 "Open at Login",
@@ -382,7 +387,7 @@ fn privacy_groups() -> Vec<AnyElement> {
             None,
             Some(receipts),
             vec![control_row(
-                "Read Receipts",
+                cased("Read Receipts"),
                 switch(
                     move || store.preferences().send_read_receipts,
                     "Read Receipts",
@@ -402,7 +407,7 @@ fn conversation_groups() -> Vec<AnyElement> {
             // The switch says it all: no footer restating it.
             None,
             vec![control_row(
-                "Joins and Leaves",
+                cased("Joins and Leaves"),
                 switch(
                     move || store.preferences().show_membership_changes,
                     "Joins and Leaves",
@@ -445,7 +450,7 @@ fn appearance_groups() -> Vec<AnyElement> {
         .into_element(),
         // Sized to its labels: "Automatic" whole.
         Platform::MacOs => control_row(
-            "Appearance",
+            cased("Appearance"),
             view().w(px(260.0)).child(segmented(
                 SegmentStyle::Segmented,
                 "Appearance",
@@ -454,10 +459,10 @@ fn appearance_groups() -> Vec<AnyElement> {
                 move |value: SharedString| set(Some(value)),
             )),
         ),
-        _ => control_row("Appearance", select("Appearance", options, move || Some(choice()), set)),
+        _ => control_row(cased("Appearance"), select(cased("Appearance"), options, move || Some(choice()), set)),
     };
     let contrast = control_row(
-        "Increase Contrast",
+        cased("Increase Contrast"),
         switch(
             move || store.preferences().increase_contrast,
             "Increase Contrast",
@@ -475,8 +480,8 @@ fn about_groups(nav: SettingsNav) -> Vec<AnyElement> {
             Some("About".into()),
             None,
             vec![
-                value_row("Version", || env!("CARGO_PKG_VERSION").into()),
-                list_row(|| "Licenses".into())
+                value_row(cased("Version"), || env!("CARGO_PKG_VERSION").into()),
+                row("Licenses")
                     .chevron()
                     .on_press(move || nav.push(SettingsRoute::Licenses))
                     .surface(Role::Card)
@@ -494,7 +499,7 @@ pub fn licenses() -> impl IntoElement {
             Some("Phosphor Icons".into()),
             None,
             vec![
-                value_row("License", || "MIT".into()),
+                value_row(cased("License"), || "MIT".into()),
                 crate::ui::content_row(
                     text(include_str!("../../ui/icons/PHOSPHOR-LICENSE"))
                         .typeset(TextRole::Footnote)

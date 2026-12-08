@@ -39,7 +39,7 @@ pub use panels::{
 
 use crate::engine::{AppStore, AvatarSource, app_store};
 use crate::theme::{
-    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, corner, enter_motion, metrics,
+    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, cased, corner, enter_motion, metrics,
     motion_tokens, platform, tone,
 };
 use crate::ui::{
@@ -102,6 +102,8 @@ pub struct Ctx {
     pub to_live: Option<Rc<dyn Fn()>>,
     /// Opens the conversation again after it couldn't open.
     pub retry: Option<Rc<dyn Fn()>>,
+    /// The owner the conversation's state lives under; see [`Ctx::spawn`].
+    pub owner: Owner,
 }
 
 /// How far the times and read faces wait past the trailing edge (the SwiftUI app's
@@ -158,7 +160,14 @@ impl Ctx {
             refocus: None,
             to_live: None,
             retry: None,
+            owner: Owner::current(),
         }
+    }
+
+    /// Runs `work` for as long as this conversation is open, not the row, menu, sheet or effect
+    /// run that started it.
+    pub fn spawn(&self, work: impl std::future::Future<Output = ()> + 'static) {
+        drop(crate::engine::spawn_in(self.owner, work));
     }
 
     /// Whether the account allows something; unknown accounts (previews) allow everything.
@@ -196,7 +205,7 @@ impl Ctx {
         self.list.scroll_to_index(index as u32, Percentage(0.5), Points(0.0), !untracked(reduce_motion));
         self.highlight.set(Some(id));
         let highlight = self.highlight;
-        spawn(async move {
+        self.spawn(async move {
             timer(std::time::Duration::from_millis(1600)).await;
             highlight.set(None);
         });
@@ -392,11 +401,13 @@ fn open_ctx_at(conversation: ConversationRef, details: Signal<bool>, around: Opt
 }
 
 /// What a host's header shows for `conversation`: its face and name, and the lock when it is
-/// encrypted. iOS stacks the face over the name, as Messages does; elsewhere they sit in a row.
+/// encrypted. iOS stacks a larger face over the name in a glass capsule that opens Details, as
+/// Messages does; elsewhere they sit in a row.
 pub fn conversation_header_title(conversation: ConversationRef) -> impl IntoElement {
     let store = app_store();
     let p = untracked(platform);
     let lock_ref = conversation.clone();
+    let details_ref = conversation.clone();
     let summary = computed(move || store.conversation(&conversation));
     let name =
         move || -> SharedString { summary.with(|s| s.as_ref().map(|s| s.name.clone()).unwrap_or_default()).into() };
@@ -415,8 +426,7 @@ pub fn conversation_header_title(conversation: ConversationRef) -> impl IntoElem
             let mut face = avatar(seed)
                 .kind(if room { AvatarKind::Room } else { AvatarKind::Person })
                 .size(AvatarSize::Points(match p {
-                    Platform::Ios => 28.0,
-                    Platform::Android => 40.0,
+                    Platform::Ios | Platform::Android => 40.0,
                     _ => 28.0,
                 }))
                 .source(source);
@@ -450,10 +460,17 @@ pub fn conversation_header_title(conversation: ConversationRef) -> impl IntoElem
         .number_of_lines(1)
         .flex_shrink(1.0)
         .role(AccessibilityRole::Header);
-    let line = view().flex_row().items_center().gap_1().min_w(px(0.0)).child(label).child(lock);
     if p == Platform::Ios {
-        view().items_center().gap(px(2.0)).min_w(px(0.0)).child(face).child(line).into_element()
-    } else {
+        return view()
+            .items_center()
+            .gap(px(4.0))
+            .min_w(px(0.0))
+            .child(face)
+            .child(name_capsule(details_ref, name))
+            .into_element();
+    }
+    let line = view().flex_row().items_center().gap_1().min_w(px(0.0)).child(label).child(lock);
+    {
         view()
             .flex_row()
             .items_center()
@@ -464,6 +481,49 @@ pub fn conversation_header_title(conversation: ConversationRef) -> impl IntoElem
             .child(line)
             .into_element()
     }
+}
+
+/// iOS's "Name ›" on glass under the face: it opens Details (pushed on phones, beside the
+/// conversation on an iPad), so the header needs no separate Details button.
+fn name_capsule(conversation: ConversationRef, name: impl Fn() -> SharedString + Clone + 'static) -> AnyElement {
+    let nav = use_context::<crate::shell::Nav>();
+    let label = name.clone();
+    nsh_base::button()
+        .accessibility_label(move || Some(label()))
+        .accessibility_description("Details")
+        .on_press(move || {
+            let Some(nav) = nav else { return };
+            if crate::shell::is_compact() {
+                nav.push(crate::shell::Route::Details(conversation.clone()));
+            } else {
+                nav.details.update(|d| *d = !*d);
+            }
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .h(px(30.0))
+        .max_w(px(240.0))
+        .px_3()
+        .rounded_full()
+        .glass_effect(nsh_core::GlassEffect::Regular)
+        .bg(tone(Role::GlassTint))
+        .border_1()
+        .border_color(tone(Role::Separator))
+        .shadow_md()
+        .moves_all(MotionDuration::Fast, Ease::Move)
+        .active(|s| s.scale(0.96))
+        .focus_visible(crate::ui::focus_ring)
+        .test_id("conversation-name")
+        .child(
+            text(name)
+                .typeset_weight(TextRole::Subhead, FontWeight::SEMIBOLD)
+                .number_of_lines(1)
+                .flex_shrink(1.0)
+                .role(AccessibilityRole::Header),
+        )
+        .child(view().text_color(tone(Role::MutedForeground)).child(icon_points(crate::ui::disclosure(), 12.0, false)))
+        .into_element()
 }
 
 /// The whole screen around `ctx`, with its own header when `header`.
@@ -525,7 +585,16 @@ pub fn screen(ctx: Ctx, header: bool) -> impl IntoElement {
                     .h_full()
                     .bg(tone(surface))
                     .child(
-                        (!p.is_mobile()).then(|| window_title_bar_on(surface, SharedString::default, vec![], vec![])),
+                        // The Mac's inspector sits under the one toolbar; Windows and GNOME title it.
+                        (!p.is_mobile()).then(|| {
+                            let titled = matches!(p, Platform::Windows | Platform::Gnome);
+                            window_title_bar_on(
+                                surface,
+                                move || if titled { "Details".into() } else { SharedString::default() },
+                                vec![],
+                                vec![],
+                            )
+                        }),
                     )
                     .child(details::details_page(&ctx, true))
                     .into_element()
@@ -671,8 +740,44 @@ fn title_bar(ctx: &Ctx) -> AnyElement {
         }
     });
     match p {
-        Platform::MacOs | Platform::Gnome | Platform::Windows => {
-            window_title_bar_on(Role::Background, name, vec![face, lock], vec![info]).into_element()
+        // The Mac's toolbar ends with the search field, as Mail's does.
+        Platform::MacOs => {
+            let search = crate::screens::search::chrome_search(crate::ui::SuggestLook::Toolbar);
+            let trailing = std::iter::once(info).chain(search).collect();
+            window_title_bar_on(Role::Background, name, vec![face, lock], trailing).into_element()
+        }
+        // GNOME centers the face with the name, as one title.
+        Platform::Gnome => {
+            let title = view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_w(px(0.0))
+                .child(face)
+                .child(
+                    text(name)
+                        .typeset_weight(TextRole::Body, FontWeight::SEMIBOLD)
+                        .number_of_lines(1)
+                        .flex_shrink(1.0)
+                        .role(AccessibilityRole::Header),
+                )
+                .child(lock)
+                .into_element();
+            crate::ui::window_title_bar_with(
+                Role::Background,
+                SharedString::default,
+                || None,
+                Vec::new(),
+                Some(title),
+                vec![info],
+            )
+            .into_element()
+        }
+        Platform::Windows => window_title_bar_on(Role::Background, name, vec![face, lock], vec![info]).into_element(),
+        // iPad: the face over the name's capsule, which opens Details.
+        Platform::Ios => {
+            crate::ui::page_header_titled(conversation_header_title(ctx.conversation.clone()), Vec::new(), vec![lock])
+                .into_element()
         }
         _ => page_header(name, vec![face], vec![lock, info], false).into_element(),
     }
@@ -972,7 +1077,7 @@ fn failed_overlay(ctx: &Ctx) -> impl IntoElement {
                 .bg(tone(Role::Background))
                 .child(empty_state(
                     Icon::WarningCircle,
-                    "Couldn\u{2019}t Open the Conversation",
+                    cased("Couldn\u{2019}t Open the Conversation"),
                     Some("Check your connection, then try again.".into()),
                     action,
                 ))

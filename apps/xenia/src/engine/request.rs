@@ -41,6 +41,7 @@ impl<T> Future for Reply<T> {
 pub struct Latest {
     generation: Stored<u64>,
     running: Stored<Option<Spawned<()>>>,
+    owner: Owner,
 }
 
 /// One request's place in a [`Latest`].
@@ -48,9 +49,10 @@ pub struct Latest {
 pub struct Ticket(u64);
 
 impl Latest {
-    /// Owned by the current owner: its waits stop when that owner goes.
+    /// Owned by the current owner: its waits stop when that owner goes, not when the effect
+    /// run, menu or sheet that asked goes.
     pub fn new() -> Self {
-        Self { generation: stored(0), running: stored(None) }
+        Self { generation: stored(0), running: stored(None), owner: Owner::current() }
     }
 
     /// A new request starts: every earlier ticket is stale from now on.
@@ -79,7 +81,7 @@ impl Latest {
         self.cancel();
         let ticket = self.begin();
         let this = *self;
-        let task = spawn(async move {
+        let task = spawn_in(self.owner, async move {
             let answer = reply.await;
             if this.is_current(ticket) {
                 apply(answer);
@@ -87,6 +89,13 @@ impl Latest {
         });
         self.running.replace(Some(task));
     }
+}
+
+/// Spawns `work` under `owner` rather than whatever runs now. A screen captures its owner while
+/// building and starts work from presses, menus, sheets and effect runs through it, so closing a
+/// sheet or rerunning an effect doesn't cancel work whose state outlives them.
+pub fn spawn_in<T: 'static>(owner: Owner, work: impl Future<Output = T> + 'static) -> Spawned<T> {
+    owner.run(|| spawn(work))
 }
 
 impl Default for Latest {

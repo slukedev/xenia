@@ -1,6 +1,5 @@
 //! The words lists put the core's values in: a row's preview, its time, filters, the connection.
 
-use chrono::{DateTime, Datelike, Local, TimeZone};
 use xenia_core::{
     Body, ConnectionState, ConversationSummary, ListFilter, MembershipNote, Note, PreviewSender, RoomPreview, Scope,
 };
@@ -155,60 +154,4 @@ pub fn kind_icon(kind: Scope) -> Icon {
 pub fn archived(count: u32, unread: u32) -> String {
     let total = if count == 1 { "1 conversation".to_owned() } else { format!("{count} conversations") };
     if unread > 0 { format!("{total}, {unread} unread") } else { total }
-}
-
-/// A conversation row's time, as Messages writes it: "9:41 AM", "Yesterday", "Tuesday", then
-/// the date.
-pub fn list_time(ms: i64, twelve_hour: bool) -> String {
-    list_time_at(ms, Local::now(), twelve_hour)
-}
-
-pub(crate) fn list_time_at<Tz: TimeZone>(ms: i64, now: DateTime<Tz>, twelve_hour: bool) -> String
-where
-    Tz::Offset: Copy + std::fmt::Display,
-{
-    if ms <= 0 {
-        return String::new();
-    }
-    let Some(then) = now.timezone().timestamp_millis_opt(ms).single() else {
-        return String::new();
-    };
-    let days = (now.date_naive() - then.date_naive()).num_days();
-    match days {
-        ..=0 => clock(&then, twelve_hour),
-        1 => "Yesterday".into(),
-        2..=6 => then.format("%A").to_string(),
-        _ if then.year() == now.year() => then.format("%-d %b").to_string(),
-        _ => then.format("%-d %b %Y").to_string(),
-    }
-}
-
-/// "9:41 AM" or "21:41", as the device's settings say.
-pub fn clock<Tz: TimeZone>(at: &DateTime<Tz>, twelve_hour: bool) -> String
-where
-    Tz::Offset: Copy + std::fmt::Display,
-{
-    if twelve_hour { at.format("%-I:%M %p").to_string() } else { at.format("%H:%M").to_string() }
-}
-
-#[cfg(test)]
-mod tests {
-    use chrono::{FixedOffset, TimeZone};
-
-    use super::*;
-
-    #[test]
-    fn times_read_as_messages_writes_them() {
-        let zone = FixedOffset::east_opt(3600).unwrap_or_else(|| unreachable!());
-        let now = zone.with_ymd_and_hms(2026, 12, 7, 15, 0, 0).single().unwrap_or_else(|| unreachable!());
-        let ms = |d, h, m| zone.with_ymd_and_hms(2026, 12, d, h, m, 0).single().map_or(0, |t| t.timestamp_millis());
-        assert_eq!(list_time_at(ms(7, 9, 41), now, true), "9:41 AM");
-        assert_eq!(list_time_at(ms(7, 21, 41), now, false), "21:41");
-        assert_eq!(list_time_at(ms(6, 9, 41), now, true), "Yesterday");
-        assert_eq!(list_time_at(ms(3, 9, 41), now, true), "Thursday");
-        assert_eq!(list_time_at(ms(1, 9, 41), now, true), "Tuesday");
-        let november = zone.with_ymd_and_hms(2026, 11, 30, 9, 41, 0).single().map_or(0, |t| t.timestamp_millis());
-        assert_eq!(list_time_at(november, now, true), "30 Nov");
-        assert_eq!(list_time_at(0, now, true), "");
-    }
 }

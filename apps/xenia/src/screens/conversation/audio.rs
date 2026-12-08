@@ -29,6 +29,8 @@ pub struct Playback {
     progress: AnimatedValue,
     player: Rc<RefCell<Option<Rc<RefCell<AudioPlayer>>>>>,
     generation: Stored<u64>,
+    /// The conversation's: a clip keeps playing and reporting after its row scrolls away.
+    owner: Owner,
 }
 
 impl Playback {
@@ -41,6 +43,7 @@ impl Playback {
             progress: animated_value(0.0),
             player: Rc::new(RefCell::new(None)),
             generation: stored(0),
+            owner: Owner::current(),
         };
         let closing = this.player.clone();
         cleanup(move || {
@@ -116,7 +119,8 @@ impl Playback {
         let this = self.clone();
         let reply =
             store.call_for(account.clone(), move |m| async move { m.save_media(account, source, filename).await });
-        spawn(async move {
+        let owner = self.owner;
+        drop(crate::engine::spawn_in(owner, async move {
             let path = reply.await;
             if this.generation.with(|g| *g) != generation {
                 return;
@@ -129,7 +133,7 @@ impl Playback {
             player.borrow().play();
             this.player.borrow_mut().replace(Rc::clone(&player));
             this.follow(player, generation).await;
-        });
+        }));
     }
 
     fn failed(&self) {
@@ -281,7 +285,7 @@ pub fn player(
                 .items_center()
                 .justify_center()
                 .bg(move || if mine { readable_ink().opacity(0.2) } else { color(Role::Layer) })
-                .text_color(move || if mine { readable_ink() } else { color(Role::Primary) })
+                .text_color(move || if mine { readable_ink() } else { color(Role::AccentText) })
                 .active(|s| s.scale(0.95))
                 .moves_all(MotionDuration::Fast, Ease::Move)
                 .role(AccessibilityRole::Button)

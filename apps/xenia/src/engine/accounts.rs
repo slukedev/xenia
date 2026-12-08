@@ -65,6 +65,8 @@ pub struct Verifying {
     failed: Signal<Option<ActionError>>,
     handle: Stored<Option<Arc<Verification>>>,
     store: AppStore,
+    /// The owner it started under: an answer's button is replaced as the state moves.
+    owner: Owner,
 }
 
 struct Forward(mpsc::UnboundedSender<VerificationState>);
@@ -100,7 +102,7 @@ impl Verifying {
         let Some(handle) = self.handle.with(|h| h.clone()) else { return };
         let failed = self.failed;
         let reply = self.store.call(move |_| async move { work(handle).await });
-        spawn(async move {
+        super::spawn_in(self.owner, async move {
             if let Err(error) = reply.await {
                 failed.set(Some(error));
             }
@@ -287,6 +289,7 @@ impl AppStore {
             failed: signal(None),
             handle: stored(None),
             store: *self,
+            owner: Owner::current(),
         };
         let (sender, mut states) = mpsc::unbounded_channel();
         let listener: Arc<dyn VerificationListener> = Arc::new(Forward(sender));

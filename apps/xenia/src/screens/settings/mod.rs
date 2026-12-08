@@ -299,14 +299,14 @@ fn settings_page_for(route: SettingsRoute, nav: SettingsNav, back: Option<Rc<dyn
     match route {
         SettingsRoute::Home => page("Settings", None, Vec::new(), true, pages::home(nav).into_element()),
         SettingsRoute::Pane(pane) if !p.is_mobile() && back.is_none() => {
-            nsh_base::nav_page().title(pane.title()).child(
+            nsh_base::nav_page().title(crate::theme::cased(pane.title())).child(
                 view()
                     .flex_1()
                     .bg(tone(Role::GroupedBackground))
                     .text_color(tone(Role::Foreground))
                     // Windows Settings heads each page with its name, 28pt semibold.
                     .child((p == Platform::Windows).then(|| {
-                        text(pane.title())
+                        text(crate::theme::cased(pane.title()))
                             .typeset(crate::theme::TextRole::Display)
                             .role(AccessibilityRole::Header)
                             .px(px(24.0))

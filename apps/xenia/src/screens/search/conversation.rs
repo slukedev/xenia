@@ -16,10 +16,10 @@ use xenia_core::{
 
 use super::model::Stopper;
 use super::syntax::{self, KINDS, Refinements, SearchDate};
-use crate::engine::{AppStore, AvatarSource, Latest};
+use crate::engine::{AppStore, AvatarSource, Latest, spawn_in};
 use crate::screens::conversation::Ctx;
 use crate::screens::lists::copy;
-use crate::theme::{MotionDuration, motion_tokens};
+use crate::theme::{DateStyle, MotionDuration, dates, motion_tokens};
 use crate::theme::{Platform, Role, TextRole, Typeset, enter_motion, metrics, platform, tone};
 use crate::ui::{
     AvatarSize, ButtonVariant, Icon, IconSize, MenuEntry, SearchKeys, avatar, button, choice_chip, empty_state,
@@ -226,11 +226,11 @@ impl FindState {
         let term = self.query.with_untracked(|q| q.trim().to_owned());
         let filters = self.refinements.with_untracked(Refinements::filters);
         let model = *self;
-        let wait = spawn(async move {
+        let wait = spawn_in(self.owner, async move {
             timer(DEBOUNCE).await;
             model.start(term, filters);
         });
-        let progress = spawn(async move {
+        let progress = spawn_in(self.owner, async move {
             timer(PROGRESS_AFTER).await;
             if model.searching.get_untracked() {
                 model.progress.set(true);
@@ -550,8 +550,13 @@ fn chips(find: FindState, is_direct: bool) -> impl IntoElement {
         choice_chip(
             Icon::Clock,
             move || -> SharedString {
-                find.refinements
-                    .with(|r| if r.date == SearchDate::AnyTime { "Date".into() } else { r.date.title().into() })
+                find.refinements.with(|r| {
+                    if r.date == SearchDate::AnyTime {
+                        "Date".into()
+                    } else {
+                        r.date.title(untracked(DateStyle::current)).into()
+                    }
+                })
             },
             move || find.refinements.with(|r| r.date != SearchDate::AnyTime),
             None,
@@ -559,7 +564,7 @@ fn chips(find: FindState, is_direct: bool) -> impl IntoElement {
         SearchDate::PRESETS
             .into_iter()
             .map(|date| MenuEntry::Check {
-                label: date.title().into(),
+                label: date.title(untracked(DateStyle::current)).into(),
                 checked: Rc::new(move || find.refinements.with(|r| r.date == date)),
                 toggle: Rc::new(move || find.refine(|r| r.date = date)),
             })
@@ -615,7 +620,7 @@ fn results(ctx: &Ctx, find: FindState, show: Rc<dyn Fn(String)>) -> impl IntoEle
 
 fn hit_row(hit: MessageHit, find: FindState, show: Rc<dyn Fn(String)>) -> AnyElement {
     let who = if hit.is_own { "You".to_owned() } else { hit.sender_name.clone() };
-    let time = copy::list_time(hit.timestamp_ms, untracked(locale_settings).hour_cycle.twelve_hour());
+    let time = dates::list_time(hit.timestamp_ms, untracked(DateStyle::current));
     let words: String = hit.snippet.iter().map(|m| m.text.as_str()).collect();
     let label = format!("{who}, {words}, {time}");
     let runs: Vec<(String, bool)> = hit.snippet.iter().map(|m| (m.text.clone(), m.is_match)).collect();
@@ -696,7 +701,7 @@ fn status(find: FindState, encrypted: bool) -> impl IntoElement {
             let reached = coverage
                 .searched_back_to_ms
                 .and_then(|ms| Local.timestamp_millis_opt(ms).single())
-                .map(|t| t.format("%-d %b %Y").to_string());
+                .map(|t| dates::full_date(t.date_naive(), untracked(DateStyle::current)));
             let line = if searching {
                 match &reached {
                     Some(day) => format!("Searching messages from {day}"),

@@ -8,10 +8,13 @@ use xenia_core::{AccountId, BackupStatus, ConversationRef, Session, Verification
 
 use crate::engine::{AppStore, VerificationRequest, VerifyTarget, app_store};
 use crate::screens::accounts::copy;
-use crate::theme::{MotionDuration, Role, TextRole, Typeset, enter_motion, metrics, motion_tokens, platform, tone};
+use crate::theme::{
+    DateStyle, MotionDuration, Role, TextRole, Typeset, cased, dates, enter_motion, metrics, motion_tokens, platform,
+    tone,
+};
 use crate::ui::{
     BadgeTone, ButtonVariant, FieldContent, Footer, Icon, IconSize, MenuEntry, Size, SkeletonShape, badge, button,
-    code_well, confirm, content_row, context_menu, group, hero, hero_tile, icon, icon_button, list_row, menu,
+    code_well, confirm, content_row, context_menu, group, hero, hero_tile, icon, icon_button, list_row, menu, row,
     settings_page, sheet, skeleton, spinner, status_line, text_field, value_row,
 };
 
@@ -73,6 +76,9 @@ pub fn chat_backup(account: AccountId) -> impl IntoElement {
     let working = signal(false);
     let failed: Signal<Option<SharedString>> = signal(None);
     let key_entry = signal(String::new());
+    // The buttons are redrawn as the backup's state moves, which turning it on does; the new
+    // key must still arrive.
+    let owner = Owner::current();
     let run = {
         let account = account.clone();
         Rc::new(move |kind: KeyAction| {
@@ -80,10 +86,10 @@ pub fn chat_backup(account: AccountId) -> impl IntoElement {
                 return;
             }
             let account = account.clone();
-            spawn(async move {
+            crate::engine::spawn_in(owner, async move {
                 if matches!(kind, KeyAction::Replace)
                     && !confirm(
-                        "Replace Your Recovery Key?",
+                        cased("Replace Your Recovery Key?"),
                         "Your old key will stop working. You’ll get a new one to save.",
                         "Replace Key",
                     )
@@ -146,7 +152,7 @@ pub fn chat_backup(account: AccountId) -> impl IntoElement {
                         Some(footer),
                         vec![
                             content_row(
-                                text_field("Recovery Key")
+                                text_field(cased("Recovery Key"))
                                     .masked(true)
                                     .content(FieldContent::Code)
                                     .disabled(move || working.get())
@@ -171,7 +177,7 @@ pub fn chat_backup(account: AccountId) -> impl IntoElement {
                         None,
                         None,
                         vec![
-                            list_row(|| "Lost Your Key? Replace It…".into())
+                            row("Lost Your Key? Replace It…")
                                 .destructive()
                                 .on_press(move || run(KeyAction::Replace))
                                 .surface(Role::Card)
@@ -184,7 +190,7 @@ pub fn chat_backup(account: AccountId) -> impl IntoElement {
                 None,
                 None,
                 vec![
-                    list_row(|| "Change Recovery Key…".into())
+                    row("Change Recovery Key…")
                         .on_press(move || run(KeyAction::Replace))
                         .surface(Role::Card)
                         .into_element(),
@@ -210,7 +216,7 @@ pub fn chat_backup(account: AccountId) -> impl IntoElement {
     settings_page(vec![
         hero(
             hero_tile(move || backup_glyph(tile_backup()).0, move || backup_glyph(tile_tint()).1),
-            || "Chat Backup".into(),
+            || cased("Chat Backup").into(),
             Some(Rc::new(move || copy::backup_hero(hero_backup()).into())),
         ),
         body.into_element(),
@@ -286,13 +292,15 @@ fn recovery_key_group(key: String, shown: Signal<Option<String>>) -> impl IntoEl
 
 fn last_seen(session: &Session) -> SharedString {
     let Some(ms) = session.last_seen_ms else { return SharedString::default() };
-    let Some(seen) = chrono::DateTime::from_timestamp_millis(ms) else { return SharedString::default() };
-    let days = (chrono::Utc::now() - seen).num_days();
-    match days {
-        ..=0 => "Today".into(),
-        1 => "Yesterday".into(),
-        2..=30 => format!("{days} days ago").into(),
-        _ => seen.format("%b %Y").to_string().into(),
+    let style = untracked(DateStyle::current);
+    let Some(seen) = chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&chrono::Local)) else {
+        return SharedString::default();
+    };
+    let today = chrono::Local::now().date_naive();
+    match (today - seen.date_naive()).num_days() {
+        ..=6 => dates::day(ms, style).into(),
+        7..=180 => dates::short_date(seen.date_naive(), today, style).into(),
+        _ => dates::month_year(ms).into(),
     }
 }
 
@@ -357,11 +365,13 @@ pub fn devices(account: AccountId) -> impl IntoElement {
     let store = app_store();
     let p = untracked(platform);
     let sessions: Signal<Option<Result<Vec<Session>, SharedString>>> = signal(None);
+    // Dialogs and sheets that start work here close before it answers.
+    let owner = Owner::current();
     let load = {
         let account = account.clone();
         Rc::new(move || {
             let reply = store.sessions(account.clone());
-            spawn(async move {
+            crate::engine::spawn_in(owner, async move {
                 sessions.set(Some(reply.await.map_err(|e| SharedString::from(copy::error(&e)))));
             });
         })
@@ -392,6 +402,7 @@ pub fn devices(account: AccountId) -> impl IntoElement {
         working,
         error: ask_error,
         pending: stored(Vec::new()),
+        owner,
         done: {
             let load = load.clone();
             Rc::new(move || {
@@ -437,7 +448,7 @@ pub fn devices(account: AccountId) -> impl IntoElement {
                 working.set(true);
                 let reply = store.rename_session(account.clone(), device, name);
                 let load = load.clone();
-                spawn(async move {
+                crate::engine::spawn_in(owner, async move {
                     let answer = reply.await;
                     working.set(false);
                     match answer {
@@ -453,7 +464,7 @@ pub fn devices(account: AccountId) -> impl IntoElement {
                 working.set(true);
                 let reply = store.recover(account.clone(), typed.trim().to_owned());
                 let load = load.clone();
-                spawn(async move {
+                crate::engine::spawn_in(owner, async move {
                     let answer = reply.await;
                     working.set(false);
                     match answer {
@@ -541,7 +552,7 @@ pub fn devices(account: AccountId) -> impl IntoElement {
             if here_verified == Some(false) {
                 if !others.is_empty() {
                     this_rows.push(
-                        list_row(|| "Verify with Another Device\u{2026}".into())
+                        row("Verify with Another Device\u{2026}")
                             .leading(icon(Icon::Chats, IconSize::Inline))
                             .on_press(move || open_sheet.set(Some(DeviceSheet::Verify(VerifyTarget::ThisDevice))))
                             .surface(Role::Card)
@@ -551,7 +562,7 @@ pub fn devices(account: AccountId) -> impl IntoElement {
                 if can_use_key {
                     let recovery = list_recovery.clone();
                     this_rows.push(
-                        list_row(|| "Verify with Recovery Key\u{2026}".into())
+                        row("Verify with Recovery Key\u{2026}")
                             .leading(icon(Icon::Key, IconSize::Inline))
                             .on_press(move || recovery())
                             .surface(Role::Card)
@@ -559,7 +570,7 @@ pub fn devices(account: AccountId) -> impl IntoElement {
                     );
                 }
                 this_rows.push(
-                    list_row(|| "Can\u{2019}t Verify? Reset Encryption\u{2026}".into())
+                    row("Can\u{2019}t Verify? Reset Encryption\u{2026}")
                         .leading(icon(Icon::Retry, IconSize::Inline))
                         .on_press(move || open_sheet.set(Some(DeviceSheet::Reset)))
                         .surface(Role::Card)
@@ -590,7 +601,7 @@ pub fn devices(account: AccountId) -> impl IntoElement {
                 let sign_out = list_sign_out.clone();
                 let ids: Vec<String> = others.iter().map(|s| s.device_id.clone()).collect();
                 other_rows.push(
-                    list_row(|| "Sign Out of Other Devices\u{2026}".into())
+                    row("Sign Out of Other Devices\u{2026}")
                         .destructive()
                         .on_press(move || manage::confirm_sign_out(sign_out.clone(), ids.clone(), None))
                         .surface(Role::Card)
@@ -601,7 +612,10 @@ pub fn devices(account: AccountId) -> impl IntoElement {
             view()
                 .gap_6()
                 .child(group(Some(format!("This {}", copy::device_kind()).into()), None, this_rows))
-                .child((!other_rows.is_empty()).then(|| group(Some("Other Devices".into()), Some(footer), other_rows)))
+                .child(
+                    (!other_rows.is_empty())
+                        .then(|| group(Some(cased("Other Devices").into()), Some(footer), other_rows)),
+                )
                 .into_element()
         }
     });
@@ -618,7 +632,7 @@ pub fn devices(account: AccountId) -> impl IntoElement {
     view()
         .flex_1()
         .child(settings_page(vec![
-            hero(hero_tile(|| Icon::Shield, || Role::Primary), || "Devices".into(), Some(subtitle)),
+            hero(hero_tile(|| Icon::Shield, || Role::Primary), || cased("Devices").into(), Some(subtitle)),
             list.into_element(),
         ]))
         .child(sheet(open, "Devices", move || {
@@ -705,31 +719,26 @@ fn device_page(
     let mut facts = Vec::new();
     let seen = last_seen(session);
     if !seen.is_empty() {
-        facts.push(value_row("Last Active", move || seen.clone()));
+        facts.push(value_row(cased("Last Active"), move || seen.clone()));
     }
     let id: SharedString = session.device_id.clone().into();
-    facts.push(value_row("Device ID", move || id.clone()));
+    facts.push(value_row(cased("Device ID"), move || id.clone()));
     if let Some(ip) = session.last_seen_ip.clone() {
         let ip: SharedString = ip.into();
-        facts.push(value_row("IP Address", move || ip.clone()));
+        facts.push(value_row(cased("IP Address"), move || ip.clone()));
     }
     let mut actions = Vec::new();
     if !session.is_verified && can_verify {
         let device = session.device_id.clone();
         actions.push(
-            list_row(|| "Verify\u{2026}".into())
+            row("Verify\u{2026}")
                 .on_press(move || open_sheet.set(Some(DeviceSheet::Verify(VerifyTarget::Session(device.clone())))))
                 .surface(Role::Card)
                 .into_element(),
         );
     }
     let renamed = session.clone();
-    actions.push(
-        list_row(|| "Rename\u{2026}".into())
-            .on_press(move || rename(renamed.clone()))
-            .surface(Role::Card)
-            .into_element(),
-    );
+    actions.push(row("Rename\u{2026}").on_press(move || rename(renamed.clone())).surface(Role::Card).into_element());
     let (device, shown) = (session.device_id.clone(), name.clone());
     let verified = session.is_verified;
     view()
@@ -751,7 +760,7 @@ fn device_page(
             None,
             None,
             vec![
-                list_row(|| "Sign Out of This Device\u{2026}".into())
+                row("Sign Out of This Device\u{2026}")
                     .destructive()
                     .on_press(move || {
                         manage::confirm_sign_out(sign_out.clone(), vec![device.clone()], Some(shown.clone()))

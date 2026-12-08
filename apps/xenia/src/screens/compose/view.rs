@@ -267,13 +267,16 @@ fn name_typed(ctx: &Ctx) {
     let services = ctx.services.clone();
     let unnamed = computed(move || state.with(Compose::unnamed));
     let asked: Stored<HashSet<String>> = stored(HashSet::new());
+    // Each name is asked once, so its answer must outlive the run: the next address typed
+    // reruns the effect.
+    let owner = Owner::current();
     effect(move || {
         for person in unnamed.get() {
             if !asked.with(|a| a.insert(person.key())) {
                 continue;
             }
             let services = services.clone();
-            spawn(async move {
+            crate::engine::spawn_in(owner, async move {
                 if let Ok(found) = services.profile(person.account.clone(), person.address.clone()).await {
                     state.update(|c| c.named(&person, &found));
                 }

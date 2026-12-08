@@ -100,8 +100,12 @@ fn start(options: EngineOptions, look: Platform, size: (f32, f32), sign_in: bool
     Headless::start(config).expect("the engine starts")
 }
 
-/// Search Everything's field in the palette.
-const PALETTE_FIELD: &str = "id:search-everything >> label:Search";
+/// The command palette's field.
+const PALETTE_FIELD: &str = "id:command-palette >> label:Commands";
+/// The search field in the window's chrome (the Mac's toolbar, Windows' title bar, a tablet's list).
+const CHROME_FIELD: &str = "id:search-everything >> label:Search";
+/// GNOME's search bar.
+const SEARCH_BAR: &str = "id:search-bar >> label:Search";
 /// The phone search page's field.
 const PHONE_FIELD: &str = "id:search-field >> label:Search";
 
@@ -186,7 +190,7 @@ fn the_unread_filter_shows_a_chip_that_clears_it() -> Result<(), String> {
 fn the_context_menu_pins_and_unpins() -> Result<(), String> {
     let Some((mut app, _dir)) = signed_in(Platform::Windows, WIDE)? else { return Ok(()) };
     app.right_click(&format!("text:{ROOM}"))?;
-    app.wait_for("text:/^Mark as (Read|Unread)$/")?;
+    app.wait_for("text:/^Mark as ([Rr]ead|[Uu]nread)$/")?;
     let (first, second) = if app.screen().shows("Unpin") { ("Unpin", "Pin") } else { ("Pin", "Unpin") };
     app.press(&format!("text:{first}"))?;
     app.wait_for_gone(&format!("text:{first}"), SLOW)?;
@@ -199,32 +203,147 @@ fn the_context_menu_pins_and_unpins() -> Result<(), String> {
 }
 
 #[test]
-fn the_palette_finds_a_room_clears_and_cancels() -> Result<(), String> {
+fn the_mac_searches_from_its_toolbar_and_a_suggestion_opens() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::MacOs, WIDE)? else { return Ok(()) };
+    // No conversation open: the toolbar's field holds the window's search.
+    app.wait_for(CHROME_FIELD)?;
+    app.press_key("ctrl+alt+f")?;
+    // A query with no answer, replaced at once by one with: only the newer one's results show.
+    app.type_text(CHROME_FIELD, "zzqx")?;
+    app.clear(CHROME_FIELD)?;
+    app.type_text(CHROME_FIELD, "weekend")?;
+    app.wait_for_within("id:suggestions >> text:Top Hit", SLOW)?;
+    assert!(!app.screen().shows("No Results"), "a stale answer replaced the newer one");
+    app.press_key("enter")?;
+    app.wait_for_within("id:conversation", SLOW)?;
+    app.wait_for_gone("id:suggestions", SLOW)?;
+    // The field stays in the toolbar beside the open conversation; a message hit opens at it.
+    app.type_text(CHROME_FIELD, "ewoldsen")?;
+    app.wait_for_within("id:suggestions >> text:Messages", SLOW)?;
+    app.press("id:suggestions >> label:/Ewoldsen/")?;
+    app.wait_for_gone("id:suggestions", SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn escape_closes_the_suggestions_and_clears_the_field() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::MacOs, WIDE)? else { return Ok(()) };
+    app.type_text(CHROME_FIELD, "weekend")?;
+    app.wait_for_within("id:suggestions >> text:Top Hit", SLOW)?;
+    app.press_key("escape")?;
+    app.wait_for_gone("id:suggestions", SLOW)?;
+    assert_eq!(app.screen().input_text(CHROME_FIELD)?, Some(""));
+    Ok(())
+}
+
+#[test]
+fn windows_searches_from_the_title_bar_and_the_arrows_move_the_pill() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::Windows, WIDE)? else { return Ok(()) };
+    app.type_text(CHROME_FIELD, "e")?;
+    app.wait_for_within("id:suggestions >> text:Conversations", SLOW)?;
+    let first = "id:suggestions >> text:Top Hit";
+    app.wait_for(first)?;
+    let rows = app.screen().count("id:suggestions >> role:button")?;
+    assert!(rows > 1, "the flyout lists more than one suggestion");
+    let highlighted = |app: &Headless| -> Result<usize, String> {
+        let mut at = None;
+        for i in 0..rows {
+            if app.screen().selected(&format!("id:suggestions >> role:button >> nth={i}"))? {
+                at = Some(i);
+            }
+        }
+        at.ok_or_else(|| "nothing highlighted".to_owned())
+    };
+    assert_eq!(highlighted(&app)?, 0, "the first suggestion starts highlighted");
+    app.press_key("down")?;
+    assert_eq!(highlighted(&app)?, 1, "Down moves the highlight");
+    app.press_key("up")?;
+    assert_eq!(highlighted(&app)?, 0, "Up moves it back");
+    app.press_key("enter")?;
+    app.wait_for_within("id:conversation", SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn gnome_slides_in_a_search_bar_that_filters_the_list_and_finds_messages() -> Result<(), String> {
     let Some((mut app, _dir)) = signed_in(Platform::Gnome, WIDE)? else { return Ok(()) };
+    assert!(!app.screen().matches(SEARCH_BAR)?, "the bar waits for Search");
+    // Ctrl+F with no conversation open is Search; the bar takes the keyboard as it opens.
+    app.press_key("ctrl+f")?;
+    app.wait_for(SEARCH_BAR)?;
+    app.type_text(SEARCH_BAR, "ewoldsen")?;
+    app.wait_for_within("id:message-results >> text:Messages", SLOW)?;
+    app.wait_for_within("id:message-results >> label:/Ewoldsen/", SLOW)?;
+    // The list itself narrows to what matches.
+    app.wait_for_gone(&format!("id:conversation-list >> text:{ROOM}"), SLOW)?;
+    app.press_key("escape")?;
+    app.wait_for_gone(SEARCH_BAR, SLOW)?;
+    app.wait_for_within(&format!("id:conversation-list >> text:{ROOM}"), SLOW)?;
+    // The search button opens it too.
+    app.press("label:Search")?;
+    app.wait_for(SEARCH_BAR)?;
+    Ok(())
+}
+
+#[test]
+fn gnome_keeps_preferences_in_the_primary_menu_at_the_end() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::Gnome, WIDE)? else { return Ok(()) };
+    app.wait_for("label:Main Menu")?;
+    assert!(!app.screen().matches("label:Settings")?, "no gear in the sidebar");
+    app.press("label:Main Menu")?;
+    app.press("text:Settings")?;
+    app.wait_for_within("id:settings", SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn the_command_palette_runs_commands_and_searches_nothing() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::MacOs, WIDE)? else { return Ok(()) };
     app.press_key("ctrl+k")?;
     app.wait_for(PALETTE_FIELD)?;
-    // A query with no answer, replaced at once by one with: only the newer one's results show.
-    app.type_text(PALETTE_FIELD, "zzqx")?;
+    app.type_text(PALETTE_FIELD, "new")?;
+    app.wait_for("id:command-palette >> text:New Message")?;
+    app.wait_for("id:command-palette >> text:New Group")?;
     app.clear(PALETTE_FIELD)?;
     app.type_text(PALETTE_FIELD, "weekend")?;
-    app.wait_for_within("text:Top Hit", SLOW)?;
-    assert!(!app.screen().shows("No Results"), "a stale answer replaced the newer one");
-    app.clear(PALETTE_FIELD)?;
-    app.wait_for_gone("text:Top Hit", SLOW)?;
+    app.wait_for("id:command-palette >> text:No Commands")?;
+    assert!(!app.screen().shows("Top Hit"), "the palette is not search");
+    // Escape clears the query, then closes.
+    app.press_key("escape")?;
     app.press_key("escape")?;
     app.wait_for_gone(PALETTE_FIELD, SLOW)?;
     Ok(())
 }
 
 #[test]
-fn choosing_a_palette_result_opens_it() -> Result<(), String> {
-    let Some((mut app, _dir)) = signed_in(Platform::MacOs, WIDE)? else { return Ok(()) };
-    app.press_key("ctrl+k")?;
-    app.type_text(PALETTE_FIELD, "weekend")?;
-    app.wait_for_within("text:Top Hit", SLOW)?;
-    app.press_key("enter")?;
+fn windows_titles_the_inspector() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::Windows, WIDE)? else { return Ok(()) };
+    app.press(&format!("text:{ROOM}"))?;
     app.wait_for_within("id:conversation", SLOW)?;
-    app.wait_for_gone(PALETTE_FIELD, SLOW)?;
+    app.press("label:Details")?;
+    app.wait_for_within("text:Details", SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn the_android_rail_labels_its_destinations_and_starts_chats_from_its_top() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::Android, WIDE)? else { return Ok(()) };
+    app.wait_for("label:/^All/")?;
+    app.wait_for("text:All")?;
+    app.wait_for("label:Settings")?;
+    app.press("label:Start chat")?;
+    app.wait_for_within("text:/^New [Mm]essage$/", SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn ios_opens_details_from_the_name_under_the_face() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::Ios, PHONE)? else { return Ok(()) };
+    app.press(&format!("text:{ROOM}"))?;
+    app.wait_for_within("id:conversation", SLOW)?;
+    assert!(!app.screen().matches("label:Details")?, "no separate Details button");
+    app.press("id:conversation-name")?;
+    app.wait_for_within("text:Details", SLOW)?;
     Ok(())
 }
 
@@ -233,6 +352,11 @@ fn phones_search_on_a_page_of_their_own() -> Result<(), String> {
     let Some((mut app, _dir)) = signed_in(Platform::Android, PHONE)? else { return Ok(()) };
     app.press("label:Search")?;
     app.wait_for(PHONE_FIELD)?;
+    // The field has the keyboard once the page is in.
+    app.wait(Duration::from_millis(600))?;
+    app.press_key("w")?;
+    assert_eq!(app.screen().input_text(PHONE_FIELD)?, Some("w"));
+    app.clear(PHONE_FIELD)?;
     app.type_text(PHONE_FIELD, "weekend")?;
     app.wait_for_within("text:Top Hit", SLOW)?;
     app.back()?;
@@ -284,21 +408,6 @@ fn phones_search_a_conversation_from_its_header() -> Result<(), String> {
     app.wait_for("id:find-in-conversation")?;
     app.type_text("id:find-in-conversation >> label:Search Messages", "Ewoldsen")?;
     app.wait_for_within("id:find-in-conversation >> label:/Ewoldsen/", SLOW)?;
-    Ok(())
-}
-
-#[test]
-fn the_palette_offers_commands_and_a_message_hit_opens_at_it() -> Result<(), String> {
-    let Some((mut app, _dir)) = signed_in(Platform::MacOs, WIDE)? else { return Ok(()) };
-    app.press_key("ctrl+k")?;
-    app.type_text(PALETTE_FIELD, "new")?;
-    app.wait_for("id:search-everything >> text:New Message")?;
-    app.wait_for("id:search-everything >> text:New Group")?;
-    app.clear(PALETTE_FIELD)?;
-    app.type_text(PALETTE_FIELD, "ewoldsen")?;
-    app.wait_for_within("id:search-everything >> text:Messages", SLOW)?;
-    app.press("id:search-everything >> label:/Ewoldsen/")?;
-    app.wait_for_within("id:conversation", SLOW)?;
     Ok(())
 }
 

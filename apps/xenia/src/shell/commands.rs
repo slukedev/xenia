@@ -1,6 +1,6 @@
 //! The application menu and the keyboard: the same commands as the Mac app's menu bar (New
-//! Message, Add Account, Browse Rooms, Search Everything, find in the conversation and in the
-//! list, the sources by number, the open conversation's actions, Next and Previous
+//! Message, Add Account, Browse Rooms, the command palette, Search and Search in Conversation,
+//! the sources by number, the open conversation's actions, Next and Previous
 //! Conversation, Mark All as Read, Window > Xenia). The menu carries the shortcuts where the
 //! platform shows one (macOS, Windows); elsewhere they are bound as keys.
 
@@ -15,7 +15,7 @@ use crate::integrations::window;
 use crate::screens::accounts::AccountRoute;
 use crate::screens::conversation::{Request, panels};
 use crate::screens::lists::{self, actions};
-use crate::theme::{Platform, platform};
+use crate::theme::{Platform, cased, platform};
 
 /// A command, its menu label and its keystroke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,10 +24,12 @@ pub enum Command {
     NewGroup,
     AddAccount,
     BrowseRooms,
-    SearchEverything,
-    /// Search in Conversation; Find in List while none is open.
+    /// The command palette.
+    Commands,
+    /// The platform's search field (the Mac's toolbar, Windows' title bar, GNOME's search bar).
+    Search,
+    /// Search in Conversation; Search while none is open.
     Find,
-    FindInList,
     Settings,
     ToggleSidebar,
     Source(usize),
@@ -58,10 +60,10 @@ impl Command {
         Some(match self {
             Command::NewMessage => "mod+n",
             Command::NewGroup => "shift+mod+n",
-            Command::SearchEverything => "mod+k",
+            Command::Commands => "mod+k",
             Command::BrowseRooms => "shift+mod+b",
             Command::Find => "mod+f",
-            Command::FindInList => "alt+mod+f",
+            Command::Search => "alt+mod+f",
             Command::Settings => "mod+,",
             // Control-Command-S on the Mac; F9 elsewhere, as GNOME and Windows apps fold panes.
             Command::ToggleSidebar if apple => "ctrl+mod+s",
@@ -116,21 +118,9 @@ pub fn run(store: AppStore, nav: Nav, command: Command) {
         Command::NewGroup => nav.new_group(),
         Command::AddAccount => nav.add_account(AccountRoute::Choose),
         Command::BrowseRooms => nav.browse_rooms(),
-        Command::SearchEverything => {
-            if compact() {
-                nav.push(Route::Search);
-            } else {
-                nav.palette.set(true);
-            }
-        }
+        Command::Commands => nav.palette.set(true),
         Command::Find if has_open => nav.ask(Request::Find),
-        Command::Find | Command::FindInList => {
-            if compact() {
-                nav.push(Route::Search);
-            } else {
-                nav.find.update(|n| *n += 1);
-            }
-        }
+        Command::Find | Command::Search => nav.search(compact()),
         Command::JumpToLatest => nav.ask(Request::JumpToLatest),
         Command::Tapback => nav.ask(Request::Tapback),
         Command::ShowThreads => {
@@ -187,9 +177,9 @@ pub fn install(store: AppStore, nav: Nav) {
             Command::NewMessage,
             Command::NewGroup,
             Command::BrowseRooms,
-            Command::SearchEverything,
+            Command::Commands,
+            Command::Search,
             Command::Find,
-            Command::FindInList,
             Command::Settings,
             Command::ToggleSidebar,
             Command::ToggleRead,
@@ -212,7 +202,7 @@ pub fn install(store: AppStore, nav: Nav) {
 }
 
 fn item(store: AppStore, nav: Nav, label: impl Into<String>, command: Command) -> MenuItem {
-    let entry = MenuItem::new(label).on_select(move || run(store, nav, command));
+    let entry = MenuItem::new(cased(&label.into())).on_select(move || run(store, nav, command));
     match command.keystroke() {
         Some(keys) => entry.shortcut(keys),
         None => entry,
@@ -287,9 +277,10 @@ fn menu(store: AppStore, nav: Nav, p: Platform) -> Vec<MenuItem> {
             MenuItem::role(MenuRole::Paste),
             MenuItem::role(MenuRole::SelectAll),
             MenuItem::separator(),
+            item(store, nav, "Search", Command::Search),
             item(store, nav, "Search in Conversation\u{2026}", Command::Find).disabled(!can_search),
-            item(store, nav, "Find in List", Command::FindInList),
-            item(store, nav, "Search Everything\u{2026}", Command::SearchEverything),
+            MenuItem::separator(),
+            item(store, nav, "Command Palette\u{2026}", Command::Commands),
         ],
     ));
     let mut view_items =
@@ -361,9 +352,9 @@ mod tests {
         Command::NewGroup,
         Command::AddAccount,
         Command::BrowseRooms,
-        Command::SearchEverything,
+        Command::Commands,
+        Command::Search,
         Command::Find,
-        Command::FindInList,
         Command::Settings,
         Command::ToggleSidebar,
         Command::ToggleRead,

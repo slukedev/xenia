@@ -24,9 +24,11 @@ mod overlays;
 mod palette;
 mod panes;
 mod qr;
+mod rail;
 mod segmented;
 mod select;
 mod sidebar;
+mod suggest;
 mod switch;
 mod toast;
 
@@ -35,8 +37,8 @@ pub use avatar::{
     AccountBadge, Avatar, AvatarKind, AvatarSize, BadgeTone, avatar, badge, count_badge, room_marker, unread_dot,
 };
 pub use bars::{
-    page_header, page_header_on, page_header_titled, tab_bar, toolbar, toolbar_cluster, toolbar_divider, top_of_window,
-    window_title_bar, window_title_bar_on,
+    STACK_BELOW, compact_for, is_compact, page_header, page_header_on, page_header_titled, tab_bar, toolbar,
+    toolbar_cluster, toolbar_divider, top_of_window, window_title_bar, window_title_bar_on, window_title_bar_with,
 };
 pub use bubble::{Delivery, MessageBubble, RunPosition, bubble_fill, message_bubble, message_bubble_with};
 pub use button::{Button, ButtonEvent, ButtonProps, ButtonVariant, button, icon_button};
@@ -54,18 +56,20 @@ pub use form::{
 pub use header_fields::{bare_input, header_margin, header_row, token};
 pub use icons::{Icon, IconSize, disclosure, icon, icon_filled, icon_points, icon_when};
 pub use lifted::{Backdrop, lifted};
-pub use list::{ListRow, SwipeAction, divider, grouped_background, list_row, row, section};
+pub use list::{ListRow, RowTitle, SwipeAction, divider, grouped_background, list_row, row, section};
 pub use message_field::message_input;
 pub use overlays::{MenuEntry, confirm, context_menu, dialog_action, dialog_card, menu, popover, sheet};
 pub use palette::{CommandEntry, CommandItem, command_palette, modal_page, palette_card};
 pub use panes::{PaneItem, pane_switcher};
 pub use qr::{QrMatrix, encode as encode_qr, qr_code};
+pub use rail::{RailLead, rail_fab, rail_item};
 pub use segmented::{SegmentStyle, segmented};
 pub use select::select;
 pub use sidebar::{
     ItemTint, category_button, filter_chip, marked_text, notice_banner, press_row, search_trigger, sidebar_heading,
     sidebar_item, tab_item, tab_item_counted,
 };
+pub use suggest::{Suggest, SuggestItem, SuggestLook, SuggestSection, suggest_field};
 pub use switch::switch;
 pub use toast::{ToastMessage, Toaster, show_toast, toaster};
 

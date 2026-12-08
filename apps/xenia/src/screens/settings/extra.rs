@@ -13,12 +13,12 @@ use crate::engine::conversation_prefs::{
     conversation_prefs, set_bubble_color, set_bubbles_match_account, set_color_code_people,
     set_encrypted_link_previews, set_link_previews, set_mentions_button, set_threads_button, set_typing_status,
 };
-use crate::engine::{ActionError, AvatarSource, app_store};
+use crate::engine::{ActionError, AvatarSource, app_store, spawn_in};
 use crate::screens::accounts::copy;
-use crate::theme::{Role, TextRole, Typeset, platform, tone};
+use crate::theme::{Role, TextRole, Typeset, cased, platform, tone};
 use crate::ui::{
     AvatarSize, ButtonVariant, Footer, Icon, MenuEntry, avatar, button, content_row, control_row, group, icon_button,
-    list_row, menu, spinner, status_line, swatch_picker, switch, text_field, value_row,
+    list_row, menu, row, spinner, status_line, swatch_picker, switch, text_field, value_row,
 };
 
 fn footer(f: impl Fn() -> &'static str + 'static) -> Footer {
@@ -109,7 +109,7 @@ pub fn conversation_groups() -> Vec<AnyElement> {
             Some(bubbles),
             vec![
                 control_row(
-                    "Match Account Color",
+                    cased("Match Account Color"),
                     switch(
                         || conversation_prefs().bubbles_match_account,
                         "Match Account Color",
@@ -147,9 +147,12 @@ pub fn conversation_groups() -> Vec<AnyElement> {
                 format!("{threads} {mentions}").into()
             })),
             vec![
-                control_row("Threads", switch(|| conversation_prefs().threads_button, "Threads", set_threads_button)),
                 control_row(
-                    "Mentions",
+                    cased("Threads"),
+                    switch(|| conversation_prefs().threads_button, "Threads", set_threads_button),
+                ),
+                control_row(
+                    cased("Mentions"),
                     switch(|| conversation_prefs().mentions_button, "Mentions", set_mentions_button),
                 ),
             ],
@@ -175,11 +178,11 @@ pub fn push_problem_group() -> AnyElement {
                 None,
                 vec![
                     crate::ui::control_row_with(
-                        "Only While Xenia Is Open",
+                        cased("Only While Xenia Is Open"),
                         detail,
                         crate::ui::icon(Icon::Warning, crate::ui::IconSize::Inline).text_color(tone(Role::Warning)),
                     ),
-                    list_row(|| "Try Again".into()).on_press(retry).surface(Role::Card).into_element(),
+                    row("Try Again").on_press(retry).surface(Role::Card).into_element(),
                 ],
             )
         },
@@ -261,7 +264,7 @@ pub fn storage_groups() -> Vec<AnyElement> {
             Some("Storage".into()),
             Some(Rc::new(|| "Photos and files download again when opened. Messages stay.".into())),
             vec![
-                value_row("Photos and Files", storage_value),
+                value_row(cased("Photos and Files"), storage_value),
                 content_row(
                     button()
                         .label(move || {
@@ -297,11 +300,13 @@ pub fn keywords_group(id: AccountId) -> AnyElement {
     let words: Signal<Option<Vec<String>>> = signal(None);
     let typed = signal(String::new());
     let failed: Signal<Option<SharedString>> = signal(None);
+    // Removing a word redraws the row that asked; the answer must still land.
+    let owner = Owner::current();
     let load = {
         let id = id.clone();
         move || {
             let reply = store.notification_keywords(id.clone());
-            spawn(async move {
+            spawn_in(owner, async move {
                 match reply.await {
                     Ok(found) => words.set(Some(found)),
                     Err(_) => words.set(Some(Vec::new())),
@@ -328,7 +333,7 @@ pub fn keywords_group(id: AccountId) -> AnyElement {
             });
             let reply = store.add_notification_keyword(id.clone(), word);
             let load = load.clone();
-            spawn(async move {
+            spawn_in(owner, async move {
                 if let Err(error) = reply.await {
                     failed.set(Some(copy::error(&error).into()));
                     load();
@@ -347,7 +352,7 @@ pub fn keywords_group(id: AccountId) -> AnyElement {
             });
             let reply = store.remove_notification_keyword(id.clone(), word);
             let load = load.clone();
-            spawn(async move {
+            spawn_in(owner, async move {
                 if let Err(error) = reply.await {
                     failed.set(Some(copy::error(&error).into()));
                     load();
@@ -380,7 +385,7 @@ pub fn keywords_group(id: AccountId) -> AnyElement {
         })),
         vec![
             rows.into_element(),
-            content_row(text_field("Keyword").placeholder("Add a Keyword").bind(
+            content_row(text_field(cased("Keyword")).placeholder(cased("Add a Keyword")).bind(
                 move || typed.get(),
                 move |t| typed.set(t),
                 add,
@@ -411,7 +416,7 @@ pub fn blocked_row(id: AccountId, nav: SettingsNav) -> AnyElement {
         None,
         None,
         vec![
-            list_row(|| "Blocked People".into())
+            row("Blocked People")
                 .leading(crate::ui::row_icon(Icon::Blocked, Role::Destructive))
                 .trailing(
                     text(move || blocked_value(&shown)).typeset(TextRole::Body).text_color(tone(Role::MutedForeground)),
@@ -552,11 +557,13 @@ pub fn profile_photo(account: Rc<dyn Fn() -> AccountInfo>, size: f32) -> AnyElem
     let id = first.id.clone();
     let working = signal(false);
     let failed: Signal<Option<SharedString>> = signal(None);
+    // The menu is rebuilt when the photo changes, which is what these change.
+    let owner = Owner::current();
     let choose = {
         let id = id.clone();
         move || {
             let id = id.clone();
-            spawn(async move {
+            spawn_in(owner, async move {
                 let mut request = nsh_core::picker::PickRequest::new(false, 1);
                 request.max_dimension = Some(DevicePixels(1024));
                 let Some(picked) = pick_images(request).await.into_iter().next() else { return };
@@ -574,7 +581,7 @@ pub fn profile_photo(account: Rc<dyn Fn() -> AccountInfo>, size: f32) -> AnyElem
         let reply = store.remove_profile_photo(id.clone());
         working.set(true);
         failed.set(None);
-        spawn(async move {
+        spawn_in(owner, async move {
             let answer = reply.await;
             working.set(false);
             if let Err(error) = answer {

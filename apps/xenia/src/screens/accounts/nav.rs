@@ -8,7 +8,7 @@ use nsh_core::element::{NavPage, NavStack};
 use nsh_core::prelude::*;
 
 use crate::theme::{Platform, Role, platform, tone};
-use crate::ui::{Icon, icon_button, page_header_on};
+use crate::ui::{Icon, RowTitle, icon_button, page_header_on};
 
 /// The routes of one stack, bottom first.
 pub struct Stack<R: 'static> {
@@ -81,7 +81,7 @@ impl<R: Clone + PartialEq + 'static> Stack<R> {
 /// A page titled `title` with its header: the back button when `back` is given, `trailing`
 /// actions at the end. `large` shows the iOS large title.
 pub fn page(
-    title: impl Into<SharedString>,
+    title: impl Into<RowTitle>,
     back: Option<Rc<dyn Fn()>>,
     trailing: Vec<AnyElement>,
     large: bool,
@@ -92,7 +92,7 @@ pub fn page(
 
 /// [`page`] for grouped pages (settings): the bar sits on the grouped background.
 pub fn grouped_page(
-    title: impl Into<SharedString>,
+    title: impl Into<RowTitle>,
     back: Option<Rc<dyn Fn()>>,
     trailing: Vec<AnyElement>,
     large: bool,
@@ -103,13 +103,13 @@ pub fn grouped_page(
 
 fn page_on(
     surface: Role,
-    title: impl Into<SharedString>,
+    title: impl Into<RowTitle>,
     back: Option<Rc<dyn Fn()>>,
     trailing: Vec<AnyElement>,
     large: bool,
     body: impl IntoElement,
 ) -> NavPage {
-    let title: SharedString = title.into();
+    let title: SharedString = title.into().shown();
     let shown = title.clone();
     let p = untracked(platform);
     let leading: Vec<AnyElement> = back

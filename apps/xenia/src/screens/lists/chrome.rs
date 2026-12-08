@@ -9,10 +9,10 @@ use xenia_core::{ConnectionState, ListFilter, Scope};
 use super::{copy, is_plain_filter, signed_out};
 use crate::engine::{AppStore, ListSource, app_store};
 use crate::shell::{Page, nav};
-use crate::theme::{Role, metrics, platform};
+use crate::theme::{Platform, Role, cased, metrics, platform};
 use crate::ui::{
-    ButtonVariant, Icon, ItemTint, MenuEntry, SearchKeys, Size, button, category_button, empty_state, filter_chip,
-    icon_button, menu, notice_banner, search_field_with,
+    ButtonVariant, Icon, ItemTint, MenuEntry, Size, button, category_button, empty_state, filter_chip, icon_button,
+    menu, notice_banner,
 };
 
 /// The title a page goes by.
@@ -24,7 +24,7 @@ pub fn list_title(store: AppStore, page: &Page, archive: bool) -> String {
         return copy::kind_name(kind).into();
     }
     match &page.source {
-        ListSource::Together => if store.has_several_accounts() { "All Messages" } else { "Messages" }.into(),
+        ListSource::Together => cased(if store.has_several_accounts() { "All Messages" } else { "Messages" }),
         ListSource::Category(id) => {
             store.organize().categories.into_iter().find(|c| c.id == *id).map_or_else(|| "Category".into(), |c| c.name)
         }
@@ -36,9 +36,16 @@ pub fn list_title(store: AppStore, page: &Page, archive: bool) -> String {
 pub(super) fn notices(source: impl Fn() -> ListSource + Clone + 'static) -> impl IntoElement {
     let store = app_store();
     let nav = nav();
+    // The Mac's wide window says it in the toolbar's subtitle instead.
+    let in_toolbar = untracked(platform) == Platform::MacOs && !crate::shell::is_compact();
     let connection = {
         let source = source.clone();
-        computed(move || store.connection_notice(&source()).map(|(state, account)| (state, account.map(|a| a.title))))
+        computed(move || {
+            if in_toolbar {
+                return None;
+            }
+            store.connection_notice(&source()).map(|(state, account)| (state, account.map(|a| a.title)))
+        })
     };
     let accounts = computed(move || signed_out(store, &source()));
     view()
@@ -78,6 +85,22 @@ pub(super) fn notices(source: impl Fn() -> ListSource + Clone + 'static) -> impl
                 .collect::<Vec<_>>()
         }))
         .child(crate::screens::security::verify_device_notice(store))
+}
+
+/// The connection's state for the Mac's toolbar subtitle, while there is one to tell, with the
+/// account when only one of several has it.
+pub fn connection_subtitle(store: AppStore, source: &ListSource) -> Option<SharedString> {
+    let (state, account) = store.connection_notice(source)?;
+    let title = match state {
+        ConnectionState::Connected => return None,
+        ConnectionState::Connecting => "Connecting\u{2026}",
+        ConnectionState::Offline => "Offline",
+        ConnectionState::Error => "Can\u{2019}t reach server",
+    };
+    Some(match account {
+        Some(a) => format!("{title}, {}", a.title).into(),
+        None => title.into(),
+    })
 }
 
 /// Mail's category buttons over the merged list: All, then each category. Only in Together mode
@@ -184,7 +207,7 @@ pub fn filter_menu(page: impl Fn() -> Page + Clone + 'static) -> impl IntoElemen
     let store = app_store();
     let kind_page = untracked(&page).kind.is_some();
     let check = |label: &'static str, is: Rc<dyn Fn() -> bool>, set: Rc<dyn Fn()>| MenuEntry::Check {
-        label: label.into(),
+        label: cased(label).into(),
         checked: is,
         toggle: set,
     };
@@ -228,22 +251,6 @@ pub fn filter_menu(page: impl Fn() -> Page + Clone + 'static) -> impl IntoElemen
     )
 }
 
-/// Find in the list: the core narrows every list as you type.
-/// Find in List (Opt Cmd F) gives it the keyboard.
-pub fn find_field() -> impl IntoElement {
-    let store = app_store();
-    let nav = nav();
-    let field = element_ref();
-    let asked = nav.find.get_untracked();
-    effect(move || {
-        if nav.find.get() != asked {
-            field.focus();
-        }
-    });
-    let keys = SearchKeys { field: Some(field), ..SearchKeys::default() };
-    search_field_with("Search", move || store.query().text, move |text| store.set_list_text(text), keys)
-}
-
 /// New Message.
 pub fn compose_button() -> impl IntoElement {
     let nav = nav();
@@ -270,7 +277,7 @@ pub(super) fn placeholder(page: impl Fn() -> Page + 'static, archive: bool) -> i
         let (filtered, unread, signed_out) = state.get();
         untracked(move || {
             if archive {
-                return empty_state(Icon::Archive, "No Archived Conversations", None, None).into_element();
+                return empty_state(Icon::Archive, cased("No Archived Conversations"), None, None).into_element();
             }
             if signed_out {
                 return view().into_element();
@@ -286,11 +293,11 @@ pub(super) fn placeholder(page: impl Fn() -> Page + 'static, archive: bool) -> i
                 } else {
                     (Icon::Filter, "No Matches")
                 };
-                return empty_state(glyph, title, None, Some(clear.into_element())).into_element();
+                return empty_state(glyph, cased(title), None, Some(clear.into_element())).into_element();
             }
             let start =
                 button().label("Start a Chat").variant(ButtonVariant::Primary).on_press(move || nav.new_message());
-            empty_state(Icon::Chats, "No Conversations Yet", None, Some(start.into_element())).into_element()
+            empty_state(Icon::Chats, cased("No Conversations Yet"), None, Some(start.into_element())).into_element()
         })
     })
 }

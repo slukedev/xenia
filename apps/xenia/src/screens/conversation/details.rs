@@ -10,17 +10,17 @@ use std::time::Duration;
 use nsh_core::prelude::*;
 use xenia_core::{
     AccountCapabilities, AccountId, ConversationRef, ConversationSummary, EncryptionState, Member, NotificationMode,
-    PersonTrust,
+    PersonTrust, RoomPowers,
 };
 
 use super::{Ctx, panels};
-use crate::engine::{AppStore, AvatarSource, Latest, app_store};
+use crate::engine::{AppStore, AvatarSource, Latest, app_store, spawn_in};
 use crate::screens::accounts::copy as account_copy;
 use crate::screens::compose::model::{self as compose, Recipient};
 use crate::screens::security::{self, Ask, ask_dialog};
 use crate::theme::{
-    Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, corner, enter_motion, metrics, motion_tokens,
-    person_index, platform, tone,
+    Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, cased, cased_with, corner, enter_motion, metrics,
+    motion_tokens, person_index, platform, tone,
 };
 use crate::ui::{
     AvatarKind, AvatarSize, ButtonVariant, Footer, Icon, IconSize, ListRow, MenuEntry, Size, avatar, bare_input,
@@ -162,8 +162,9 @@ pub fn first_name(name: &str) -> &str {
     name.split_whitespace().next().unwrap_or(name)
 }
 
-/// What I may change here: the network's capabilities, then my power in the room once the
-/// members are known (until then the server has the last word).
+/// What I may change here: the network's capabilities, then my power in the room once it is
+/// known (until then the server has the last word). The room's own rules decide renaming and
+/// the topic where the network has them; elsewhere being an admin does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Allowed {
     pub rename: bool,
@@ -193,12 +194,18 @@ impl RoomFacts {
 }
 
 impl Allowed {
-    pub fn new(caps: &AccountCapabilities, room: RoomFacts, me_admin: Option<bool>) -> Self {
+    pub fn new(
+        caps: &AccountCapabilities,
+        room: RoomFacts,
+        me_admin: Option<bool>,
+        powers: Option<RoomPowers>,
+    ) -> Self {
         let settings = caps.group_settings && !room.is_invite;
         let can_moderate = me_admin != Some(false);
+        let may = |power: fn(&RoomPowers) -> bool| powers.as_ref().map_or(can_moderate, power);
         Self {
-            rename: settings && (room.renames_only_for_me || (!room.is_dm && can_moderate)),
-            topic: settings && !room.is_dm && can_moderate,
+            rename: settings && (room.renames_only_for_me || (!room.is_dm && may(|p| p.rename))),
+            topic: settings && !room.is_dm && may(|p| p.topic),
             invite: caps.invites && !room.is_dm && !room.is_invite,
             block: caps.blocking && room.is_dm && room.has_dm_user,
         }
@@ -271,15 +278,24 @@ fn main_page(
         move || summary.with(|s| s.as_ref().map(|s| s.name.clone())).or_else(|| preview.clone()).unwrap_or_default()
     };
 
+    // Work a dialog or row starts runs under the page, so dismissing it can't leave it waiting.
+    let owner = Owner::current();
     // People here, mine first among them for my power.
     let members = signal(None::<Result<Vec<Member>, ()>>);
+    let powers = signal(None::<RoomPowers>);
     let latest = Latest::new();
     let load_members = Rc::new({
         let c = conversation.clone();
         move || {
             let c = c.clone();
-            latest.apply(store.call(move |m| async move { m.members(c).await }), move |answer| {
-                members.set(Some(answer.map_err(|_| ())));
+            let answer = store.call(move |m| async move {
+                let mine = m.my_powers(c.clone()).await;
+                Ok((m.members(c).await, mine))
+            });
+            latest.apply(answer, move |answer| {
+                let (list, mine) = answer.map_or((None, None), |(list, mine)| (Some(list), mine));
+                members.set(Some(list.and_then(Result::ok).ok_or(())));
+                powers.set(mine);
             });
         }
     });
@@ -290,7 +306,7 @@ fn main_page(
         })
     });
     let allowed = computed(move || match (caps.get(), summary.get()) {
-        (Some(caps), Some(s)) => Allowed::new(&caps, RoomFacts::of(&s), me_admin.get()),
+        (Some(caps), Some(s)) => Allowed::new(&caps, RoomFacts::of(&s), me_admin.get(), powers.get()),
         _ => Allowed::default(),
     });
 
@@ -316,7 +332,7 @@ fn main_page(
     let topic = dynamic(move || {
         let topic = summary.with(|s| s.as_ref().filter(|s| !s.is_dm).and_then(|s| s.topic.clone()));
         untracked(|| {
-            topic.filter(|t| !t.trim().is_empty()).map(|t| group(Some("Topic".into()), None, vec![topic_row(t)]))
+            topic.filter(|t| !t.trim().is_empty()).map(|t| group(Some(cased("Topic").into()), None, vec![topic_row(t)]))
         })
     });
 
@@ -345,7 +361,7 @@ fn main_page(
             } else {
                 store.rename_conversation(conversation.clone(), typed)
             };
-            spawn(async move {
+            spawn_in(owner, async move {
                 let answer = reply.await;
                 working.set(false);
                 match answer {
@@ -481,8 +497,8 @@ fn mode_picker(
         return menu(trigger, entries).into_element();
     }
     select(
-        "Notifications",
-        modes.iter().map(|(m, w)| (mode_value(*m), SharedString::from(*w))).collect(),
+        cased("Notifications"),
+        modes.iter().map(|(m, w)| (mode_value(*m), SharedString::from(cased(w)))).collect(),
         move || shown().map(mode_value),
         move |value| {
             let mode = match value.as_deref() {
@@ -614,7 +630,7 @@ fn quick_action(
         .gap_1()
         .rounded(corner(RadiusRole::Card))
         .bg(tone(Role::Card))
-        .text_color(tone(Role::Primary))
+        .text_color(tone(Role::AccentText))
         .moves_colors(MotionDuration::Instant, Ease::Move)
         .when(!mobile, |b| b.hover(|s| s.bg(tone(Role::Hover))))
         .active(move |s| s.bg(tone(Role::Pressed)).scale(m.press_scale(false)))
@@ -751,7 +767,7 @@ fn people(
                     rows.extend(list.iter().take(shown).map(|m| member_row(&account, m)));
                     if list.len() > shown {
                         rows.push(
-                            row(format!("Show All {} Members", list.len()))
+                            row(cased(&format!("Show All {} Members", list.len())))
                                 .leading(slot(Icon::People))
                                 .on_press(move || all.set(true)),
                         );
@@ -1092,6 +1108,7 @@ fn security_section(
 ) -> impl IntoElement {
     let account = conversation.account_id.clone();
     let verifying = signal(false);
+    let owner = Owner::current();
     let rows = dynamic({
         let account = account.clone();
         move || {
@@ -1110,7 +1127,7 @@ fn security_section(
                     EncryptionState::Unknown => String::new(),
                 };
                 rows.push(
-                    list_row(move || if encrypted { "End-to-End Encrypted".into() } else { "Not Encrypted".into() })
+                    list_row(move || cased(if encrypted { "End-to-End Encrypted" } else { "Not Encrypted" }).into())
                         .leading(
                             view()
                                 .w(px(SLOT))
@@ -1136,12 +1153,12 @@ fn security_section(
                             (format!("You\u{2019}ve verified {first}"), Icon::Verified, Role::Success, false)
                         }
                         PersonTrust::ChangedSinceVerified => (
-                            format!("{first}\u{2019}s keys changed. Verify Again\u{2026}"),
+                            cased_with("{}\u{2019}s keys changed. Verify Again\u{2026}", &first),
                             Icon::ShieldWarning,
                             Role::Warning,
                             true,
                         ),
-                        _ => (format!("Verify {first}\u{2026}"), Icon::Shield, Role::Primary, true),
+                        _ => (cased_with("Verify {}\u{2026}", &first), Icon::Shield, Role::AccentText, true),
                     };
                     let mut r = row(title)
                         .leading(
@@ -1197,7 +1214,7 @@ fn security_section(
             Rc::new(move || {
                 open.set(false);
                 let reply = store.person_trust(account_of(&s), user.clone());
-                spawn(async move {
+                spawn_in(owner, async move {
                     if let Ok(now) = reply.await {
                         trust.set(Some(now));
                     }
@@ -1222,6 +1239,8 @@ fn leave_section(
     blocked: Signal<Option<bool>>,
 ) -> impl IntoElement {
     let reference = conversation.clone();
+    // Rows come and go with every change to the conversation; what they start must not.
+    let owner = Owner::current();
     dynamic(move || {
         let s = summary.get()?;
         let can_block = allowed.get().block;
@@ -1234,22 +1253,22 @@ fn leave_section(
                 let account = s.account_id.clone();
                 if is_blocked {
                     rows.push(
-                        row(format!("Unblock {first}"))
+                        row(cased_with("Unblock {}", &first))
                             .leading(slot(Icon::Blocked))
-                            .on_press(move || set_blocked(store, account.clone(), user.clone(), false, blocked)),
+                            .on_press(move || set_blocked(store, account.clone(), user.clone(), false, blocked, owner)),
                     );
                 } else {
                     let full = s.name.clone();
                     rows.push(
-                        row(format!("Block {first}\u{2026}"))
+                        row(cased_with("Block {}\u{2026}", &first))
                             .leading(slot(Icon::Blocked))
                             .destructive()
                             .on_press(move || {
                                 let (account, user, full) = (account.clone(), user.clone(), full.clone());
-                                spawn(async move {
+                                spawn_in(owner, async move {
                                     let message = "They won\u{2019}t be able to message you or invite you, and they aren\u{2019}t told. You can unblock them in Settings.";
                                     if confirm(format!("Block {full}?"), message, "Block").await {
-                                        set_blocked(store, account, user, true, blocked);
+                                        set_blocked(store, account, user, true, blocked, owner);
                                     }
                                 });
                             }),
@@ -1265,7 +1284,7 @@ fn leave_section(
                     .destructive()
                     .on_press(move || {
                         let (reference, name) = (leaving.clone(), name.clone());
-                        spawn(async move {
+                        spawn_in(owner, async move {
                             let (title, message, action) = if dm {
                                 (
                                     format!("Delete Chat with {name}?"),
@@ -1290,11 +1309,18 @@ fn leave_section(
     })
 }
 
-fn set_blocked(store: AppStore, account: AccountId, user: String, block: bool, blocked: Signal<Option<bool>>) {
+fn set_blocked(
+    store: AppStore,
+    account: AccountId,
+    user: String,
+    block: bool,
+    blocked: Signal<Option<bool>>,
+    owner: Owner,
+) {
     let before = untracked(|| blocked.get());
     blocked.set(Some(block));
     let reply = store.set_blocked(account, user, block);
-    spawn(async move {
+    spawn_in(owner, async move {
         if let Err(e) = reply.await {
             blocked.set(before);
             show_toast(account_copy::error(&e), Some(Icon::WarningCircle), None);
@@ -1317,23 +1343,32 @@ mod tests {
 
     #[test]
     fn power_in_the_room_decides_renaming() {
-        assert!(Allowed::new(&caps(), room(false), None).rename);
-        assert!(Allowed::new(&caps(), room(false), Some(true)).topic);
-        let me = Allowed::new(&caps(), room(false), Some(false));
+        assert!(Allowed::new(&caps(), room(false), None, None).rename);
+        assert!(Allowed::new(&caps(), room(false), Some(true), None).topic);
+        let me = Allowed::new(&caps(), room(false), Some(false), None);
         assert!(!me.rename && !me.topic);
         assert!(me.invite, "inviting needs no power by default");
         assert!(!me.block);
         let invited = RoomFacts { is_invite: true, ..room(false) };
-        assert_eq!(Allowed::new(&caps(), invited, Some(true)), Allowed::default());
+        assert_eq!(Allowed::new(&caps(), invited, Some(true), None), Allowed::default());
+    }
+
+    #[test]
+    fn the_rooms_rules_outrank_being_an_admin() {
+        let topic_only = Some(RoomPowers { rename: false, topic: true });
+        let a = Allowed::new(&caps(), room(false), Some(false), topic_only);
+        assert!(!a.rename && a.topic);
+        let none = Allowed::new(&caps(), room(false), Some(true), Some(RoomPowers::default()));
+        assert!(!none.rename && !none.topic);
     }
 
     #[test]
     fn a_dm_blocks_and_renames_only_for_me() {
-        let a = Allowed::new(&caps(), room(true), Some(false));
+        let a = Allowed::new(&caps(), room(true), Some(false), None);
         assert!(a.block && !a.invite && !a.rename && !a.topic);
         let only_me = RoomFacts { renames_only_for_me: true, ..room(true) };
-        assert!(Allowed::new(&caps(), only_me, Some(false)).rename);
-        assert!(!Allowed::new(&AccountCapabilities::default(), room(true), None).block);
+        assert!(Allowed::new(&caps(), only_me, Some(false), None).rename);
+        assert!(!Allowed::new(&AccountCapabilities::default(), room(true), None, None).block);
     }
 
     #[test]

@@ -22,7 +22,8 @@ use matrix_sdk::{
             room::{Visibility, create_room::v3::Request as CreateRoomRequest, create_room::v3::RoomPreset},
             session::get_login_types::v3::LoginType,
         },
-        events::room::encryption::RoomEncryptionEventContent,
+        events::StateEventType,
+        events::room::{encryption::RoomEncryptionEventContent, power_levels::RoomPowerLevels},
         events::{
             InitialStateEvent,
             tag::{TagInfo, TagName},
@@ -41,7 +42,8 @@ use crate::{
     error::{Result, XeniaError},
     ids::AccountId,
     models::{
-        Account, ConnectionState, ConversationSummary, Member, NotificationMode, Person, SessionState, SignOutReason,
+        Account, ConnectionState, ConversationSummary, Member, NotificationMode, Person, RoomPowers, SessionState,
+        SignOutReason,
     },
     network::AccountEvents,
     notifications::NotificationContext,
@@ -1325,6 +1327,13 @@ impl MatrixAccount {
         .await
     }
 
+    /// What my power level lets me change in the room.
+    pub(crate) async fn my_powers(&self, room_id: String) -> Result<RoomPowers> {
+        let room = self.sdk_room(&room_id).await?;
+        run(async move { Ok(powers(&room.power_levels().await.map_err(matrix_sdk::Error::from)?, room.own_user_id())) })
+            .await
+    }
+
     /// Joined and invited members from the store, without loading them from the server.
     pub(crate) async fn known_members(&self, room_id: String) -> Option<Vec<Member>> {
         let room = self.sdk_room(&room_id).await.ok()?;
@@ -1498,6 +1507,13 @@ impl MatrixAccount {
     }
 }
 
+fn powers(levels: &RoomPowerLevels, me: &UserId) -> RoomPowers {
+    RoomPowers {
+        rename: levels.user_can_send_state(me, StateEventType::RoomName),
+        topic: levels.user_can_send_state(me, StateEventType::RoomTopic),
+    }
+}
+
 fn member(m: &RoomMember, me: &str) -> Member {
     Member {
         user_id: m.user_id().to_string(),
@@ -1553,6 +1569,26 @@ mod tests {
         assert_eq!(connection_of(&SyncState::Running, &RoomListState::Running), ConnectionState::Connected);
         assert_eq!(connection_of(&SyncState::Running, &RoomListState::Recovering), ConnectionState::Connecting);
         assert_eq!(connection_of(&SyncState::Offline, &RoomListState::Running), ConnectionState::Offline);
+    }
+
+    #[test]
+    fn renaming_and_the_topic_follow_the_rooms_power_levels() {
+        use matrix_sdk::ruma::{
+            events::{TimelineEventType, room::power_levels::RoomPowerLevelsEventContent},
+            int,
+            room_version_rules::AuthorizationRules,
+        };
+        let me = OwnedUserId::try_from("@me:example.org").expect("user id");
+        let mut content = RoomPowerLevelsEventContent::new(&AuthorizationRules::V1);
+        content.state_default = int!(50);
+        content.users.insert(me.clone(), int!(10));
+        content.events.insert(TimelineEventType::RoomTopic, int!(0));
+        let levels = RoomPowerLevels::new(content.clone().into(), &AuthorizationRules::V1, []);
+        assert_eq!(powers(&levels, &me), RoomPowers { rename: false, topic: true });
+
+        content.users.insert(me.clone(), int!(50));
+        let levels = RoomPowerLevels::new(content.into(), &AuthorizationRules::V1, []);
+        assert_eq!(powers(&levels, &me), RoomPowers { rename: true, topic: true });
     }
 
     #[test]

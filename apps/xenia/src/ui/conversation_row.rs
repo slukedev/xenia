@@ -76,6 +76,9 @@ pub fn conversation_row(
     let is_selected = selected.clone();
     let swipes = p.is_mobile() && !(swipe_leading.is_empty() && swipe_trailing.is_empty());
     let mark = mark_column(data.unread, data.reserve_mark || unread, apple);
+    // iOS separates rows with a hairline from the text to the trailing edge, as Messages does.
+    let separated = p == Platform::Ios;
+    let text_x = signal(0.0_f32);
 
     let top = view()
         .flex_row()
@@ -94,8 +97,8 @@ pub fn conversation_row(
             data.pinned
                 .then(|| view().text_color(tone(Role::MutedForeground)).child(icon_points(Icon::Pin, 13.0, false))),
         )
-        .child(text(data.time.clone()).typeset(TextRole::Footnote).tabular_nums().number_of_lines(1).text_color(
-            if unread && p == Platform::Android { tone(Role::Primary) } else { tone(Role::MutedForeground) },
+        .child(text(data.time.clone()).typeset(TextRole::ListTime).tabular_nums().number_of_lines(1).text_color(
+            if unread && p == Platform::Android { tone(Role::AccentText) } else { tone(Role::MutedForeground) },
         ))
         .child((p == Platform::Ios).then(|| {
             view().text_color(tone(Role::MutedForeground)).opacity(0.5).child(icon_points(
@@ -106,7 +109,7 @@ pub fn conversation_row(
         }));
 
     let preview = text("")
-        .typeset(TextRole::Subhead)
+        .typeset(TextRole::ListPreview)
         .text_color(if unread && !apple { tone(Role::Foreground) } else { tone(Role::MutedForeground) })
         .when(unread && android, |t| t.font_weight(FontWeight::SEMIBOLD))
         .number_of_lines(lines)
@@ -151,6 +154,7 @@ pub fn conversation_row(
                 .flex_1()
                 .min_w(px(0.0))
                 .gap(px(2.0))
+                .when(separated, |v| v.on_layout(move |b: &Bounds<Points>| text_x.set(b.origin.x.0)))
                 .child(top)
                 .child(second)
                 .child(data.footer.map(|f| view().pt_1().child(f))),
@@ -185,7 +189,18 @@ pub fn conversation_row(
                 .style_when(move || !is_selected(), |s| s.opacity(0.0))
                 .moves_all(MotionDuration::Base, Ease::Move)
         }))
-        .child(content);
+        .child(content)
+        .child(separated.then(|| {
+            view()
+                .absolute()
+                .bottom(px(0.0))
+                .right(px(0.0))
+                .left(move || px(text_x.get()))
+                .h(px(1.0))
+                .bg(tone(Role::Separator))
+                .opacity(0.6)
+                .accessibility_elements_hidden(true)
+        }));
     if swipes { super::list::swipeable(row, swipe_leading, swipe_trailing) } else { row.into_element() }
 }
 

@@ -12,10 +12,13 @@ use xenia_core::{
 
 use crate::engine::{AppStore, app_store};
 use crate::screens::accounts::copy;
-use crate::theme::{MotionDuration, Role, TextRole, Typeset, enter_motion, metrics, person_color, tone};
+use crate::theme::{
+    MotionDuration, Role, TextRole, Typeset, cased, cased_with, enter_motion, metrics, person_color, tone,
+};
 use crate::ui::{
     BadgeTone, ButtonVariant, Footer, Icon, IconSize, MenuEntry, Size, SkeletonShape, badge, button, confirm,
-    content_row, group, hero, hero_tile, icon, icon_button, list_row, menu, skeleton, spinner, status_line, switch,
+    content_row, group, hero, hero_tile, icon, icon_button, list_row, menu, row, skeleton, spinner, status_line,
+    switch,
 };
 
 // MARK: Words
@@ -158,6 +161,8 @@ pub struct Devices {
     pub identities: Signal<Loaded>,
     working: Signal<Vec<String>>,
     pub error: Signal<Option<SharedString>>,
+    /// Where its loads and changes run: a row's confirmation is gone by the time they answer.
+    owner: Owner,
 }
 
 fn key(identity: &EncryptionIdentity) -> String {
@@ -173,13 +178,14 @@ impl Devices {
             identities: signal(given.map(Ok)),
             working: signal(Vec::new()),
             error: signal(None),
+            owner: Owner::current(),
         }
     }
 
     pub fn load(&self) {
         let identities = self.identities;
         let reply = self.store.encryption_identities(self.conversation.clone());
-        spawn(async move {
+        crate::engine::spawn_in(self.owner, async move {
             identities.set(Some(reply.await.map_err(|e| SharedString::from(copy::error(&e)))));
         });
     }
@@ -211,7 +217,7 @@ impl Devices {
             trust,
         );
         let (identities, working, error) = (self.identities, self.working, self.error);
-        spawn(async move {
+        crate::engine::spawn_in(self.owner, async move {
             let answer = reply.await;
             working.update(|w| w.retain(|x| *x != k));
             match answer {
@@ -293,8 +299,8 @@ pub fn encryption_view(conversation: ConversationRef, done: Option<Rc<dyn Fn()>>
 
 fn devices_title(store: AppStore, conversation: &ConversationRef) -> String {
     match store.conversation(conversation) {
-        Some(s) if s.is_dm => format!("{}\u{2019}s Devices", first_name(&s.name)),
-        _ => "Devices".to_owned(),
+        Some(s) if s.is_dm => cased_with("{}\u{2019}s Devices", first_name(&s.name)),
+        _ => cased("Devices"),
     }
 }
 
@@ -333,7 +339,7 @@ fn summary_page(
             move || if encrypted() { Icon::Lock } else { Icon::LockOpen },
             move || if encrypted() { Role::Success } else { Role::Warning },
         ),
-        move || if encrypted() { "End-to-End Encrypted".into() } else { "Not Encrypted".into() },
+        move || cased(if encrypted() { "End-to-End Encrypted" } else { "Not Encrypted" }).into(),
         Some(subtitle),
     );
     let shows_devices = caps.as_ref().is_some_and(|c| c.device_trust);
@@ -367,13 +373,15 @@ fn summary_page(
     if several && let Some(account) = untracked(|| store.account(&conversation.account_id)) {
         rows.push(sent_from(&account));
     }
+    // Turn On hides itself as switching starts; the answer must still land.
+    let owner = Owner::current();
     let set_on = {
         let c = conversation.clone();
         Rc::new(move |on: bool| {
             switching.set(Some(on));
             failed.set(None);
             let reply = store.set_conversation_encryption(c.clone(), on);
-            spawn(async move {
+            crate::engine::spawn_in(owner, async move {
                 if let Err(e) = reply.await {
                     switching.set(None);
                     failed.set(Some(copy::error(&e).into()));
@@ -387,7 +395,7 @@ fn summary_page(
             move || matches!(state.get(), EncryptionState::Encrypted { .. } | EncryptionState::NotEncrypted),
             move || {
                 let set_on = set_on.clone();
-                let row = list_row(|| "End-to-End Encryption".into())
+                let row = row("End-to-End Encryption")
                     .trailing(switch(encrypted, "End-to-End Encryption", move |on| {
                         let set_on = set_on.clone();
                         if on {
@@ -395,7 +403,7 @@ fn summary_page(
                         } else {
                             spawn(async move {
                                 if confirm(
-                                    "Turn Off Encryption?",
+                                    cased("Turn Off Encryption?"),
                                     "New messages here can be read by the servers they pass through.",
                                     "Turn Off",
                                 )
@@ -426,8 +434,12 @@ fn summary_page(
                         .on_press(move || {
                             let set_on = set_on.clone();
                             spawn(async move {
-                                if confirm("Turn On Encryption?", "It can\u{2019}t be turned off later.", "Turn On")
-                                    .await
+                                if confirm(
+                                    cased("Turn On Encryption?"),
+                                    "It can\u{2019}t be turned off later.",
+                                    "Turn On",
+                                )
+                                .await
                                 {
                                     set_on(true);
                                 }
@@ -460,7 +472,7 @@ fn summary_page(
 pub fn sent_from(account: &xenia_core::AccountInfo) -> AnyElement {
     let tint = account.color as usize;
     let glyph = Icon::from_symbol(&account.symbol);
-    list_row(|| "Sent From".into())
+    row("Sent From")
         .leading(view().w(px(32.0)).items_center().child(icon(Icon::Send, IconSize::Inline)))
         .trailing(
             view()
@@ -554,7 +566,7 @@ pub fn devices_list(store: AppStore, conversation: ConversationRef, devices: Dev
             }
             mine.extend(arranged.my_others.iter().map(|i| identity_row(i.clone(), d.clone(), false)));
             if !mine.is_empty() {
-                groups.push(group(Some("My Devices".into()), None, mine).into_element());
+                groups.push(group(Some(cased("My Devices").into()), None, mine).into_element());
             }
             view().gap_6().children(groups).into_element()
         }),
@@ -583,7 +595,7 @@ pub fn identity_row(identity: EncryptionIdentity, devices: Devices, is_this_devi
             let decide = decide.clone();
             let message = format!("Verify only if this fingerprint matches the one on the device.\n\n{print}");
             spawn(async move {
-                if confirm("Verify This Device?", message, "Verify").await {
+                if confirm(cased("Verify This Device?"), message, "Verify").await {
                     decide(IdentityTrust::Verified);
                 }
             });

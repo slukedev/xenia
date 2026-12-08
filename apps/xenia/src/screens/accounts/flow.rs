@@ -13,7 +13,7 @@ use super::nav::{Stack, page};
 use super::sign_in::{matrix_form, network_tile, sign_in_again_form, xmpp_form};
 use crate::integrations::Request;
 use crate::theme::{
-    MotionDuration, Platform, Role, TextRole, Typeset, enter_motion, metrics, motion_tokens, platform, tone,
+    MotionDuration, Platform, Role, TextRole, Typeset, cased, enter_motion, metrics, motion_tokens, platform, tone,
 };
 use crate::ui::{ButtonVariant, Icon, Size, button, group, list_row, settings_page};
 
@@ -324,11 +324,8 @@ fn choose(push: Rc<dyn Fn(AccountRoute)>) -> impl IntoElement {
             None,
             vec![
                 list_row(move || {
-                    if untracked(platform) == Platform::Ios {
-                        "Use Invitation".into()
-                    } else {
-                        "Use Invitation…".into()
-                    }
+                    cased(if untracked(platform) == Platform::Ios { "Use Invitation" } else { "Use Invitation…" })
+                        .into()
                 })
                 .leading(crate::ui::row_icon(Icon::QrCode, Role::Primary))
                 .on_press(move || invitation(AccountRoute::Invitation))

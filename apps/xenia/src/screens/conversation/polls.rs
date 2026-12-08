@@ -9,7 +9,7 @@ use super::Ctx;
 use super::prep::MessageItem;
 use crate::engine::AvatarSource;
 use crate::theme::{
-    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, corner, platform, tone,
+    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, cased, corner, platform, tone,
 };
 use crate::ui::{
     AvatarSize, ButtonVariant, Icon, avatar, button, control_row, dialog_action, dialog_card, group, icon_button,
@@ -75,8 +75,8 @@ pub fn card(ctx: &Ctx, item: &MessageItem) -> AnyElement {
     let rows = answers.iter().map(|answer| {
         let share = if *voter_count == 0 { 0.0 } else { (answer.votes as f32 / *voter_count as f32).min(1.0) };
         let press = can_vote.then(|| {
-            let (backend, row_id, all, max) =
-                (ctx.backend.clone(), item.message.id.clone(), answers.clone(), *max_selections);
+            let (backend, row_id, all, max, host) =
+                (ctx.backend.clone(), item.message.id.clone(), answers.clone(), *max_selections, ctx.clone());
             let id = answer.id.clone();
             move || {
                 if let Some(ids) = selection(&id, &all, max) {
@@ -84,7 +84,7 @@ pub fn card(ctx: &Ctx, item: &MessageItem) -> AnyElement {
                         haptic(Haptic::Selection);
                     }
                     let reply = backend.vote(row_id.clone(), ids);
-                    spawn(async move {
+                    host.spawn(async move {
                         if reply.await.is_err() {
                             crate::ui::show_toast("Couldn\u{2019}t vote.", Some(Icon::WarningCircle), None);
                         }
@@ -230,19 +230,21 @@ fn choice_row(
 pub fn end_dialog(ctx: &Ctx) -> impl IntoElement {
     let ending = ctx.ending_poll;
     let backend = ctx.backend.clone();
+    let host = ctx.clone();
     when(
         move || ending.with(Option::is_some),
         move || {
             let backend = backend.clone();
+            let host = host.clone();
             dialog_card(
-                "End This Poll?",
+                cased("End This Poll?"),
                 text("Everyone will see the results, and no one can vote after that.").typeset(TextRole::Body),
                 vec![
                     dialog_action("Cancel", ButtonVariant::Secondary, move || ending.set(None)),
                     dialog_action("End Poll", ButtonVariant::Destructive, move || {
                         if let Some(id) = ending.get() {
                             let reply = backend.end_poll(id);
-                            spawn(async move {
+                            host.spawn(async move {
                                 if reply.await.is_err() {
                                     crate::ui::show_toast(
                                         "Couldn\u{2019}t end the poll.",
@@ -321,8 +323,10 @@ pub fn new_poll_sheet(ctx: &Ctx) -> impl IntoElement {
         }
     });
     let backend = ctx.backend.clone();
+    let host = ctx.clone();
     sheet(open, "New Poll", move || {
         let backend = backend.clone();
+        let host = host.clone();
         let send = move || {
             let d = untracked(|| draft.get());
             if !d.can_send() || untracked(|| sending.get()) {
@@ -333,7 +337,7 @@ pub fn new_poll_sheet(ctx: &Ctx) -> impl IntoElement {
             let answers = d.filled();
             let max = if d.multiple { answers.len() as u32 } else { 1 };
             let reply = backend.create_poll(d.question.trim().to_owned(), answers, max, d.shows_results);
-            spawn(async move {
+            host.spawn(async move {
                 match reply.await {
                     Ok(()) => open.set(false),
                     Err(e) => {
@@ -343,7 +347,7 @@ pub fn new_poll_sheet(ctx: &Ctx) -> impl IntoElement {
                 }
             });
         };
-        let question = text_field("Question").placeholder("Ask a Question").bind(
+        let question = text_field(cased("Question")).placeholder(cased("Ask a Question")).bind(
             move || draft.with(|d| d.question.clone()),
             move |q| draft.update(|d| d.question = q),
             |_| {},
@@ -354,7 +358,7 @@ pub fn new_poll_sheet(ctx: &Ctx) -> impl IntoElement {
             let keys = keyed.get();
             let removable = keys.len() > 2;
             let rows = keys.into_iter().map(move |key| {
-                let field = text_field("Answer").bind(
+                let field = text_field(cased("Answer")).bind(
                     move || {
                         draft.with(|d| {
                             d.answers.iter().find(|(k, _)| *k == key).map(|a| a.1.clone()).unwrap_or_default()
@@ -411,7 +415,7 @@ pub fn new_poll_sheet(ctx: &Ctx) -> impl IntoElement {
             Some(footer),
             vec![
                 control_row(
-                    "Allow Multiple Answers",
+                    cased("Allow Multiple Answers"),
                     switch(
                         move || draft.with(|d| d.multiple),
                         "Allow Multiple Answers",
@@ -419,7 +423,7 @@ pub fn new_poll_sheet(ctx: &Ctx) -> impl IntoElement {
                     ),
                 ),
                 control_row(
-                    "Show Results While Voting",
+                    cased("Show Results While Voting"),
                     switch(
                         move || draft.with(|d| d.shows_results),
                         "Show Results While Voting",

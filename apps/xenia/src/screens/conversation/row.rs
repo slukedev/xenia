@@ -13,8 +13,10 @@ use super::prep::{MessageItem, RowItem, RowKind};
 use super::rich::{OnLink, rich_text};
 use super::{Ctx, REVEAL_WIDTH};
 use crate::engine::AvatarSource;
+use crate::engine::conversation_prefs::conversation_prefs;
 use crate::theme::{
-    Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, color, corner, person_index, platform, tone,
+    Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, cased, color, corner, person_index, platform,
+    tone,
 };
 use crate::ui::{AvatarSize, Delivery, Icon, IconSize, RunPosition, avatar, icon, icon_points, message_bubble_with};
 
@@ -77,7 +79,9 @@ fn read_marker() -> AnyElement {
         .py_2()
         .child(view().flex_1().h(px(1.0)).bg(tone(Role::Unread)).opacity(0.5))
         .child(
-            text("New Messages").typeset_weight(TextRole::Caption, FontWeight::SEMIBOLD).text_color(tone(Role::Unread)),
+            text(cased("New Messages"))
+                .typeset_weight(TextRole::Caption, FontWeight::SEMIBOLD)
+                .text_color(tone(Role::Unread)),
         )
         .child(view().flex_1().h(px(1.0)).bg(tone(Role::Unread)).opacity(0.5))
         .into_element()
@@ -291,12 +295,24 @@ fn message_row(ctx: &Ctx, row_item: &Arc<RowItem>, item: &MessageItem) -> AnyEle
         .arriving(row_item.arriving && ctx.arrived.borrow_mut().insert(row_item.id.clone()))
         .avatar(avatar_el, ctx.is_group && !mine)
         .on_retry(move || drop(backend.retry(id.clone())));
+    if mine {
+        let (store, account) = (ctx.store, account.clone());
+        bubble = bubble.tint_with(move || {
+            let prefs = conversation_prefs();
+            if prefs.bubbles_match_account {
+                store.account(&account).map(|a| a.color as usize)
+            } else {
+                Some(prefs.bubble_color)
+            }
+        });
+    }
     if let Some(d) = delivery(m) {
         bubble = bubble.delivery(d);
     }
     let repeats = ctx.timeline.prepared.with_untracked(|p| p.0.continues_sender(&row_item.id));
     if m.show_sender && ctx.is_group && !mine && !repeats {
-        bubble = bubble.sender(m.sender_name.clone(), name_color);
+        bubble = bubble
+            .sender_with(m.sender_name.clone(), move || conversation_prefs().color_code_people.then_some(name_color));
     }
     let shield = trust_mark(m.sender_trust);
     let row = view()

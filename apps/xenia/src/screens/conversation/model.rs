@@ -12,8 +12,9 @@ use xenia_core::{
     TimelineController, TimelineFocus, TimelineListener, TimelineUpdate,
 };
 
-use super::prep::{self, Clock, Prepared, Previous};
+use super::prep::{self, Prepared, Previous};
 use crate::engine::{ActionError, AppStore, Reply, Shared, StartError};
+use crate::theme::DateStyle;
 
 /// What the timeline's listener hands the screen.
 pub enum Feed {
@@ -128,10 +129,12 @@ impl CoreBackend {
                 None => Err(ActionError::Unavailable(StartError::Stopped)),
             }
         });
-        spawn(async move {
+        // Only hands the answer on, so it ends by itself; tied to no owner, an action taken
+        // from a menu or sheet that closes at once still hears back.
+        drop(crate::engine::spawn_in(Owner::detached(), async move {
             let answer = reply.await.and_then(|r| r);
             let _ = tx.send(answer);
-        });
+        }));
         Reply(rx)
     }
 
@@ -257,36 +260,46 @@ impl Timeline {
 
     /// Follows `feed` until the owner goes: each update is prepared on a worker thread, and only
     /// the newest one waiting is (updates that came in meanwhile are skipped, never applied
-    /// late or out of order).
+    /// late or out of order). At midnight the last one is prepared again, so "Today" becomes
+    /// "Yesterday" with nothing new arriving.
     pub fn follow(self, mut feed: mpsc::UnboundedReceiver<Feed>) {
-        let clock = Clock { twelve_hour: twelve_hour() };
+        let style = DateStyle::current();
         spawn(async move {
             let mut previous = Some(Previous::default());
-            while let Some(first) = feed.recv().await {
+            let mut last: Option<TimelineUpdate> = None;
+            loop {
                 let mut latest = None;
-                let mut handle = |item: Feed| match item {
-                    Feed::Update(update) => latest = Some(update),
-                    Feed::Typing(people) => self.typing.set(people),
-                };
-                handle(first);
-                while let Ok(more) = feed.try_recv() {
-                    handle(more);
+                match next(&mut feed).await {
+                    Next::Closed => break,
+                    Next::Midnight => latest = last.take(),
+                    Next::Feed(first) => {
+                        let mut handle = |item: Feed| match item {
+                            Feed::Update(update) => latest = Some(update),
+                            Feed::Typing(people) => self.typing.set(people),
+                        };
+                        handle(first);
+                        while let Ok(more) = feed.try_recv() {
+                            handle(more);
+                        }
+                    }
                 }
                 let Some(update) = latest else { continue };
                 let Some(mut prev) = previous.take() else { break };
                 let today = prep::today();
                 let done = background(async move {
-                    let prepared = prep::prepare(update, &mut prev, clock, today);
-                    (prepared, prev)
+                    let kept = update.clone();
+                    let prepared = prep::prepare(update, &mut prev, style, today);
+                    (prepared, prev, kept)
                 })
                 .await;
-                let Ok((prepared, prev)) = done else {
+                let Ok((prepared, prev, kept)) = done else {
                     // Preparing failed (a panic on the worker): say so rather than stop silently.
                     log::error!("the timeline couldn't be prepared");
                     self.failed.set(Some(ActionError::Core(xenia_core::XeniaError::Unsupported)));
                     break;
                 };
                 previous = Some(prev);
+                last = Some(kept);
                 // Anything newer that came in while this one was prepared wins next round.
                 self.prepared.set(Shared::new(prepared));
                 self.applied.update(|n| *n += 1);
@@ -295,13 +308,37 @@ impl Timeline {
     }
 }
 
+enum Next {
+    Feed(Feed),
+    Midnight,
+    Closed,
+}
+
+/// The feed's next item, or the start of a new day, whichever comes first.
+async fn next(feed: &mut mpsc::UnboundedReceiver<Feed>) -> Next {
+    let mut midnight = std::pin::pin!(timer(until_midnight()));
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(item) = feed.poll_recv(cx) {
+            return std::task::Poll::Ready(item.map_or(Next::Closed, Next::Feed));
+        }
+        midnight.as_mut().poll(cx).map(|()| Next::Midnight)
+    })
+    .await
+}
+
+/// How long until the device's next midnight, a second past it.
+fn until_midnight() -> std::time::Duration {
+    let now = chrono::Local::now();
+    let next = now
+        .date_naive()
+        .succ_opt()
+        .and_then(|d| d.and_hms_opt(0, 0, 1))
+        .and_then(|t| t.and_local_timezone(chrono::Local).earliest());
+    next.and_then(|n| (n - now).to_std().ok()).unwrap_or(std::time::Duration::from_secs(3600))
+}
+
 impl Default for Timeline {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn twelve_hour() -> bool {
-    use nsh_core::platform::HourCycle;
-    matches!(locale_settings().hour_cycle, HourCycle::H11 | HourCycle::H12)
 }

@@ -13,7 +13,9 @@ use std::rc::Rc;
 use nsh_core::prelude::*;
 use xenia_core::{AccountId, AccountState, ConversationRef, ConversationSummary, ListFilter, SendState, UnreadKind};
 
-pub use chrome::{category_bar, compose_button, filter_chips, filter_menu, find_field, list_title, mark_all_read};
+pub use chrome::{
+    category_bar, compose_button, connection_subtitle, filter_chips, filter_menu, list_title, mark_all_read,
+};
 
 use crate::engine::{AppStore, AvatarSource, ListSource, ShownConversation, app_store};
 use crate::shell::{Nav, Page, nav};
@@ -161,6 +163,18 @@ pub fn conversation_list(
     compact: bool,
     header: Option<AnyElement>,
 ) -> impl IntoElement {
+    conversation_list_with(page, archive, compact, header, None)
+}
+
+/// [`conversation_list`] with `footer` under the rows (GNOME's message results while it
+/// searches).
+pub fn conversation_list_with(
+    page: impl Fn() -> Page + 'static,
+    archive: bool,
+    compact: bool,
+    header: Option<AnyElement>,
+    footer: Option<AnyElement>,
+) -> impl IntoElement {
     let store = app_store();
     let nav = nav();
     let page = Rc::new(page);
@@ -218,6 +232,7 @@ pub fn conversation_list(
             },
         ))
     })
+    .footer(view().child(footer))
     .content_padding_bottom(Points(96.0))
     .flex_1()
     .test_id(if archive { "archive-list" } else { "conversation-list" })
@@ -243,7 +258,7 @@ fn row_element(store: AppStore, nav: Nav, row: RowEntry, compact: bool) -> AnyEl
         _ => UnreadMark::None,
     };
     let room = (!summary.is_dm && !summary.is_direct).then_some(summary.is_public);
-    let time = copy::list_time(summary.timestamp_ms, untracked(locale_settings).hour_cycle.twelve_hour());
+    let time = crate::theme::dates::list_time(summary.timestamp_ms, untracked(crate::theme::DateStyle::current));
     let label = accessibility_label(&t, row.account_title.as_deref(), room, &preview, &time);
     let mut face = avatar(summary.name.clone())
         .kind(if room.is_some() { AvatarKind::Room } else { AvatarKind::Person })

@@ -10,7 +10,7 @@ use xenia_core::{AccountId, XeniaError};
 use super::recovery_key_group;
 use crate::engine::{ActionError, AppStore};
 use crate::screens::accounts::copy;
-use crate::theme::{Role, TextRole, Typeset, metrics, platform, tone};
+use crate::theme::{Role, TextRole, Typeset, cased, metrics, platform, tone};
 use crate::ui::{
     ButtonVariant, FieldContent, Footer, Icon, IconSize, Size, button, confirm, content_row, dialog_action,
     dialog_card, group, hero, hero_tile, icon, settings_page, status_line, text_field,
@@ -36,9 +36,9 @@ impl Ask {
         action: impl Into<SharedString>,
     ) -> Self {
         Self {
-            title: title.into(),
+            title: cased(&title.into()).into(),
             message: None,
-            field: field.into(),
+            field: cased(&field.into()).into(),
             initial: String::new(),
             masked: false,
             code: false,
@@ -147,6 +147,8 @@ pub struct SignOut {
     pub working: Signal<bool>,
     pub error: Signal<Option<SharedString>>,
     pub pending: Stored<Vec<String>>,
+    /// The page's owner: a confirmation or sheet that starts the sign-out closes first.
+    pub owner: Owner,
     pub done: Rc<dyn Fn()>,
 }
 
@@ -166,7 +168,7 @@ impl SignOut {
         self.error.set(None);
         let reply = self.store.sign_out_sessions(self.account.clone(), devices.clone(), password.clone());
         let this = self.clone();
-        spawn(async move {
+        crate::engine::spawn_in(self.owner, async move {
             let answer = reply.await;
             this.working.set(false);
             match answer {
@@ -236,7 +238,7 @@ pub fn reset_encryption_view(store: AppStore, account: AccountId, close: Rc<dyn 
         }
         let account = account.clone();
         spawn(async move {
-            if !confirm("Reset Encryption?", "This can\u{2019}t be undone.", "Reset Encryption").await {
+            if !confirm(cased("Reset Encryption?"), "This can\u{2019}t be undone.", "Reset Encryption").await {
                 return;
             }
             working.set(true);
@@ -308,7 +310,7 @@ pub fn reset_encryption_view(store: AppStore, account: AccountId, close: Rc<dyn 
                     None,
                     None,
                     vec![content_row(
-                        text_field("Account Password").masked(true).disabled(move || working.get()).bind(
+                        text_field(cased("Account Password")).masked(true).disabled(move || working.get()).bind(
                             move || password.get(),
                             move |t| password.set(t),
                             move |_| submit(),
@@ -347,7 +349,7 @@ pub fn reset_encryption_view(store: AppStore, account: AccountId, close: Rc<dyn 
                 move || if new_key.with(Option::is_some) { Icon::Verified } else { Icon::Retry },
                 move || if new_key.with(Option::is_some) { Role::Success } else { Role::Warning },
             ),
-            move || if new_key.with(Option::is_some) { "Encryption Reset".into() } else { "Reset Encryption".into() },
+            move || cased(if new_key.with(Option::is_some) { "Encryption Reset" } else { "Reset Encryption" }).into(),
             Some(subtitle),
         ),
         body.into_element(),

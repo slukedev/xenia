@@ -10,9 +10,9 @@ use super::pages::account_avatar;
 use super::{SettingsNav, SettingsRoute};
 use crate::engine::{AppStore, app_store};
 use crate::screens::accounts::{AccountRoute, copy, display_server};
-use crate::theme::{Role, TextRole, Typeset, tone};
+use crate::theme::{Role, TextRole, Typeset, cased, tone};
 use crate::ui::{
-    AvatarSize, Footer, Icon, confirm, content_row, control_row, group, hero, list_row, row_icon, select,
+    AvatarSize, Footer, Icon, confirm, content_row, control_row, group, hero, list_row, row, row_icon, select,
     settings_page, status_line, swatch_picker, symbol_picker, text_field, value_row,
 };
 
@@ -126,7 +126,7 @@ pub fn account_page(id: AccountId, nav: SettingsNav) -> impl IntoElement {
                         None,
                         None,
                         vec![
-                            list_row(|| "Sign In Again".into())
+                            row("Sign In Again")
                                 .leading(row_icon(Icon::Key, Role::Warning))
                                 .chevron()
                                 .on_press(move || nav.push(SettingsRoute::Flow(AccountRoute::SignInAgain(id.clone()))))
@@ -156,7 +156,7 @@ pub fn account_page(id: AccountId, nav: SettingsNav) -> impl IntoElement {
                 None,
                 None,
                 vec![
-                    list_row(|| "Share Contact".into())
+                    row("Share Contact")
                         .leading(row_icon(Icon::QrCode, Role::Primary))
                         .chevron()
                         .on_press(move || nav.push(SettingsRoute::Flow(AccountRoute::ContactCode(id.clone()))))
@@ -174,7 +174,7 @@ pub fn account_page(id: AccountId, nav: SettingsNav) -> impl IntoElement {
         let open = id.clone();
         let status = id.clone();
         security.push(
-            list_row(|| "Devices".into())
+            row("Devices")
                 .leading(row_icon(Icon::Shield, Role::Primary))
                 .trailing(
                     text(move || {
@@ -198,7 +198,7 @@ pub fn account_page(id: AccountId, nav: SettingsNav) -> impl IntoElement {
         let open = id.clone();
         let status = id.clone();
         security.push(
-            list_row(|| "Chat Backup".into())
+            row("Chat Backup")
                 .leading(row_icon(Icon::Key, Role::Success))
                 .trailing(
                     text(move || copy::backup_value(store.encryption(&status).map(|e| e.backup)).to_owned())
@@ -212,7 +212,7 @@ pub fn account_page(id: AccountId, nav: SettingsNav) -> impl IntoElement {
         );
     }
     if !security.is_empty() {
-        groups.push(group(Some("Security".into()), None, security).into_element());
+        groups.push(group(Some(cased("Security").into()), None, security).into_element());
     }
 
     // Keywords and blocked people: what the server keeps, so only while signed in.
@@ -236,14 +236,14 @@ pub fn account_page(id: AccountId, nav: SettingsNav) -> impl IntoElement {
     }
 
     // About.
-    let mut about = vec![value_row("Network", move || copy::network_name(network).into())];
+    let mut about = vec![value_row(cased("Network"), move || copy::network_name(network).into())];
     if let Some(server) = first.server.clone() {
-        about.push(value_row("Server", move || display_server(&server).into()));
+        about.push(value_row(cased("Server"), move || display_server(&server).into()));
     }
     if let Some(device) = first.device_id.clone() {
-        about.push(value_row("Device ID", move || device.clone().into()));
+        about.push(value_row(cased("Device ID"), move || device.clone().into()));
     }
-    groups.push(group(Some("About".into()), None, about).into_element());
+    groups.push(group(Some(cased("About").into()), None, about).into_element());
 
     // Remove.
     groups.push(remove_group(store, id, account, nav).into_element());
@@ -274,11 +274,11 @@ fn profile_group(store: AppStore, id: AccountId, current: String) -> impl IntoEl
         Some("Profile".into()),
         None,
         vec![content_row(
-            text_field("Name").placeholder("Name").disabled(move || saving.get()).error(move || failed.get()).bind(
-                move || name.get(),
-                move |typed| name.set(typed),
-                save,
-            ),
+            text_field(cased("Name"))
+                .placeholder(cased("Name"))
+                .disabled(move || saving.get())
+                .error(move || failed.get())
+                .bind(move || name.get(), move |typed| name.set(typed), save),
         )],
     )
 }
@@ -287,6 +287,8 @@ fn look_group(store: AppStore, id: AccountId, account: Rc<dyn Fn() -> AccountInf
     let first = untracked(|| account());
     let name = signal(first.name.clone());
     let pending: Stored<Option<Spawned<()>>> = stored(None);
+    // The name typed but not yet saved: leaving the page saves it at once.
+    let unsaved: Stored<Option<String>> = stored(None);
     let apply = {
         let id = id.clone();
         let account = account.clone();
@@ -306,12 +308,22 @@ fn look_group(store: AppStore, id: AccountId, account: Rc<dyn Fn() -> AccountInf
                 task.cancel();
             }
             let apply = apply.clone();
+            unsaved.replace(Some(typed.clone()));
             pending.replace(Some(spawn(async move {
                 timer(SAVE_AFTER).await;
+                unsaved.replace(None);
                 apply(&|a: &mut AccountAppearance| a.name = typed.trim().to_owned());
             })));
         }
     };
+    {
+        let apply = apply.clone();
+        cleanup(move || {
+            if let Some(typed) = unsaved.try_with(Option::take).flatten() {
+                apply(&|a: &mut AccountAppearance| a.name = typed.trim().to_owned());
+            }
+        });
+    }
     let color = {
         let account = account.clone();
         move || account().color as usize
@@ -338,7 +350,7 @@ fn look_group(store: AppStore, id: AccountId, account: Rc<dyn Fn() -> AccountInf
     let placeholder = first.display_name.clone().or(first.address.clone()).unwrap_or_default();
     let footer: Footer = Rc::new(|| "Only you see these.".into());
     let mut rows = vec![
-        content_row(text_field("Description").placeholder(placeholder).bind(
+        content_row(text_field(cased("Description")).placeholder(placeholder).bind(
             move || name.get(),
             rename.clone(),
             rename,
@@ -362,9 +374,9 @@ fn look_group(store: AppStore, id: AccountId, account: Rc<dyn Fn() -> AccountInf
         items.extend(categories.iter().map(|c| (SharedString::from(c.id.clone()), SharedString::from(c.name.clone()))));
         let current = account.clone();
         rows.push(control_row(
-            "Category",
+            cased("Category"),
             select(
-                "Category",
+                cased("Category"),
                 items,
                 move || Some(current().category_id.unwrap_or_default().into()),
                 move |value| {
@@ -374,7 +386,7 @@ fn look_group(store: AppStore, id: AccountId, account: Rc<dyn Fn() -> AccountInf
             ),
         ));
     }
-    group(Some("In Xenia".into()), Some(footer), rows)
+    group(Some(cased("In Xenia").into()), Some(footer), rows)
 }
 
 fn remove_group(
@@ -418,7 +430,7 @@ fn remove_group(
             None,
             None,
             vec![
-                list_row(move || if working.get() { "Removing…".into() } else { "Remove Account…".into() })
+                list_row(move || cased(if working.get() { "Removing…" } else { "Remove Account…" }).into())
                     .destructive()
                     .on_press(remove)
                     .surface(Role::Card)

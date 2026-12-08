@@ -52,16 +52,12 @@ pub fn content(store: AppStore) -> impl IntoElement {
     }))
 }
 
-/// Below this width a desktop window is one stack: the list and a conversation of at least
-/// [`MIN_CONVERSATION`] don't fit side by side.
-const STACK_BELOW: f32 = 720.0;
 /// The narrowest a conversation column gets beside the list.
 pub const MIN_CONVERSATION: f32 = 360.0;
 
-/// Whether the window shows one stack (phones, narrow windows) rather than columns.
-pub fn is_compact() -> bool {
-    horizontal_size_class() == SizeClass::Compact || (is_desktop() && window().width.0 < STACK_BELOW)
-}
+/// Whether the window shows one stack (phones, narrow windows) rather than columns: the one
+/// decision, [`crate::ui::is_compact`].
+pub use crate::ui::is_compact;
 
 /// The shell with its lists, columns or stack, menus and surfaces.
 fn shell(store: AppStore) -> impl IntoElement {
@@ -90,7 +86,7 @@ fn shell(store: AppStore) -> impl IntoElement {
                 }
             })
         }))
-        .child(overlays::surfaces(store, nav, compact))
+        .child(overlays::surfaces(store, nav))
 }
 
 /// Why the app can't start, and the one thing to do.

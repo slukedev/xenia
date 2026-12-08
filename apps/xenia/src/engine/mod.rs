@@ -28,7 +28,7 @@ pub use lists::{
 };
 pub use media::{AvatarSource, decode_avatar};
 pub(crate) use media::{ByteLru, DecodeSlot};
-pub use request::{Latest, Reply, Ticket};
+pub use request::{Latest, Reply, Ticket, spawn_in};
 pub use store::{AppStore, Numbered, Phase, ShownConversation, VerificationRequest, app_store};
 
 use crate::platform::{StoragePaths, secrets};

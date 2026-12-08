@@ -12,7 +12,7 @@ use xenia_core::{
     AccountId, ConversationSummary, MessageHit, MessageSearch, Person, SearchFilters, SearchScope, normalize_for_search,
 };
 
-use crate::engine::{AppStore, Latest};
+use crate::engine::{AppStore, Latest, spawn_in};
 
 /// A pause in typing this long starts the slower searches.
 const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -61,6 +61,9 @@ pub struct SearchModel {
     open: Stored<Option<Arc<MessageSearch>>>,
     /// Stops the running job when the words change, while it is still gathering.
     job: Stored<Arc<Stopper>>,
+    /// What shows the search: its waits belong to it, not to the effect run or handler that
+    /// changed the words.
+    owner: Owner,
 }
 
 impl SearchModel {
@@ -68,6 +71,7 @@ impl SearchModel {
     pub fn new(store: AppStore) -> Self {
         // Its signals live in a root of their own, which the cleanup below lets go after it has
         // read them: an owner's cleanups run after what it owns is gone.
+        let owner = Owner::current();
         let (signals, model) = nsh_core::element::create_root(|| SearchModel {
             store,
             query: signal(String::new()),
@@ -86,6 +90,7 @@ impl SearchModel {
             waits: stored(Vec::new()),
             open: stored(None),
             job: stored(Arc::new(Stopper::default())),
+            owner,
         });
         // Closed: the core stops reading history for it.
         cleanup(move || {
@@ -144,11 +149,11 @@ impl SearchModel {
         self.messages_failed.set(false);
         self.searching_people.set(true);
         self.searching_messages.set(true);
-        let wait = spawn(async move {
+        let wait = spawn_in(self.owner, async move {
             timer(DEBOUNCE).await;
             model.run_slow(term);
         });
-        let progress = spawn(async move {
+        let progress = spawn_in(self.owner, async move {
             timer(PROGRESS_AFTER).await;
             if model.searching_messages.get_untracked() {
                 model.shows_progress.set(true);

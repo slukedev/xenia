@@ -8,7 +8,7 @@ use xenia_core::{AccountCredentials, AccountId, AccountInfo, Network, ServerInfo
 
 use super::copy;
 use crate::engine::{ActionError, AppStore, XmppCheck, app_store};
-use crate::theme::{Role, TextRole, Typeset, metrics, platform, tone};
+use crate::theme::{Role, TextRole, Typeset, cased, metrics, platform, tone};
 use crate::ui::{ButtonVariant, FieldContent, Icon, IconSize, Size, button, icon, spinner, status_line, text_field};
 
 const MATRIX_DEBOUNCE: Duration = Duration::from_millis(450);
@@ -200,7 +200,7 @@ fn server_line(line: Signal<ServerLine>) -> impl IntoElement {
             .gap_2()
             .text_color(tone(Role::MutedForeground))
             .child(spinner(IconSize::Inline))
-            .child(text("Checking…").typeset(TextRole::Footnote))
+            .child(text(cased("Checking…")).typeset(TextRole::Footnote))
             .into_element(),
         ServerLine::Ready(host) => view()
             .flex_row()
@@ -356,8 +356,8 @@ pub fn matrix_form(on_done: Rc<dyn Fn(AccountInfo)>) -> impl IntoElement {
     let on_submit_2 = submit.clone();
     form_column(vec![
         form_title(Network::Matrix, "Matrix"),
-        text_field("Username")
-            .placeholder("Username")
+        text_field(cased("Username"))
+            .placeholder(cased("Username"))
             .content(FieldContent::Username)
             .disabled(move || working.get())
             .bind(
@@ -375,8 +375,8 @@ pub fn matrix_form(on_done: Rc<dyn Fn(AccountInfo)>) -> impl IntoElement {
                 move |_| on_submit(),
             )
             .into_element(),
-        text_field("Password")
-            .placeholder("Password")
+        text_field(cased("Password"))
+            .placeholder(cased("Password"))
             .masked(true)
             .content(FieldContent::Password)
             .disabled(move || working.get())
@@ -389,7 +389,7 @@ pub fn matrix_form(on_done: Rc<dyn Fn(AccountInfo)>) -> impl IntoElement {
                 move |_| on_submit_2(),
             )
             .into_element(),
-        text_field("Server")
+        text_field(cased("Server"))
             .placeholder("matrix.org")
             .content(FieldContent::Url)
             .disabled(move || working.get())
@@ -476,7 +476,7 @@ pub fn xmpp_form(
     let p = untracked(platform);
     form_column(vec![
         form_title(Network::Xmpp, "XMPP"),
-        text_field("Address")
+        text_field(cased("Address"))
             .placeholder("name@example.org")
             .content(FieldContent::Username)
             .disabled(move || working.get())
@@ -490,8 +490,8 @@ pub fn xmpp_form(
                 move |_| on_submit(),
             )
             .into_element(),
-        text_field("Password")
-            .placeholder("Password")
+        text_field(cased("Password"))
+            .placeholder(cased("Password"))
             .masked(true)
             .content(FieldContent::Password)
             .disabled(move || working.get())
@@ -606,8 +606,8 @@ pub fn sign_in_again_form(account: AccountId, on_done: Rc<dyn Fn()>) -> impl Int
                 text(display_server(&server)).typeset(TextRole::Footnote).text_color(tone(Role::MutedForeground))
             }))
             .into_element(),
-        text_field("Password")
-            .placeholder("Password")
+        text_field(cased("Password"))
+            .placeholder(cased("Password"))
             .masked(true)
             .content(FieldContent::Password)
             .disabled(move || working.get())

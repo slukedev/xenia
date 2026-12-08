@@ -10,7 +10,7 @@ use xenia_core::{Attachment, ConversationRef, ShareOutcome, ShareTarget, SharedI
 
 use crate::engine::share::{Share, filter_targets};
 use crate::engine::{AppStore, AvatarSource};
-use crate::theme::{Platform, Role, TextRole, Typeset, metrics, platform, tone};
+use crate::theme::{Platform, Role, TextRole, Typeset, cased, metrics, platform, tone};
 use crate::ui::{
     AvatarKind, AvatarSize, ButtonVariant, Icon, IconSize, avatar, button, divider, empty_state, icon, list_row,
     modal_page, page_header_titled, search_field, show_toast, spinner, status_line, text_field,
@@ -229,7 +229,7 @@ fn send_to(files: Vec<PathBuf>, close: Rc<dyn Fn()>) -> impl IntoElement {
             .on_press(cancel)
     };
     let header = page_header_titled(
-        text("Send To").typeset(TextRole::Headline).role(AccessibilityRole::Header),
+        text(cased("Send To")).typeset(TextRole::Headline).role(AccessibilityRole::Header),
         vec![cancel_button.into_element()],
         vec![send_button.into_element()],
     );
@@ -259,7 +259,7 @@ fn send_to(files: Vec<PathBuf>, close: Rc<dyn Fn()>) -> impl IntoElement {
             .flex_1(),
         );
     let message = view().px(px(margin)).pb_2().child(
-        text_field("Message").placeholder("Add a message").disabled(move || sending.get()).bind(
+        text_field(cased("Message")).placeholder(cased("Add a message")).disabled(move || sending.get()).bind(
             move || comment.get(),
             move |typed| comment.set(typed),
             |_| {},
@@ -275,7 +275,7 @@ fn send_to(files: Vec<PathBuf>, close: Rc<dyn Fn()>) -> impl IntoElement {
         },
     );
     let search = view().px(px(margin)).pb_2().child(search_field(
-        "Search Conversations",
+        cased("Search Conversations"),
         move || query.get(),
         move |typed| query.set(typed),
     ));
@@ -283,13 +283,16 @@ fn send_to(files: Vec<PathBuf>, close: Rc<dyn Fn()>) -> impl IntoElement {
     let several = move || store.accounts().len() > 1;
     let body = dynamic(move || match opened.get() {
         Opened::Opening => view().flex_1().items_center().justify_center().child(spinner(IconSize::Bar)).into_element(),
-        Opened::SignedOut => {
-            empty_state(Icon::PersonCircle, "Sign In to Xenia", Some("Add an account, then share again.".into()), None)
-                .into_element()
-        }
+        Opened::SignedOut => empty_state(
+            Icon::PersonCircle,
+            cased("Sign In to Xenia"),
+            Some("Add an account, then share again.".into()),
+            None,
+        )
+        .into_element(),
         Opened::Failed => empty_state(
             Icon::WarningCircle,
-            "Can’t Share Right Now",
+            cased("Can’t Share Right Now"),
             Some("Xenia couldn’t open your conversations. Try again in a moment.".into()),
             None,
         )
@@ -306,7 +309,7 @@ fn send_to(files: Vec<PathBuf>, close: Rc<dyn Fn()>) -> impl IntoElement {
         )
         .keys(move || shown.with(|s| s.iter().map(|t| format!("{}|{}", t.account_id, t.id)).collect::<Vec<_>>()))
         .estimated_item_size(Points(untracked(metrics).row + 8.0))
-        .empty(empty_state(Icon::Chats, "No Conversations", None, None))
+        .empty(empty_state(Icon::Chats, cased("No Conversations"), None, None))
         .flex_1()
         .test_id("share-targets")
         .into_element(),
@@ -349,7 +352,7 @@ fn target_row(
     let mine = conversation.clone();
     let chosen = move || selected.with(|s| s.as_ref() == Some(&mine));
     let check = chosen.clone();
-    row.trailing(when(check, || icon(Icon::Check, IconSize::Inline).text_color(tone(Role::Primary))))
+    row.trailing(when(check, || icon(Icon::Check, IconSize::Inline).text_color(tone(Role::AccentText))))
         .selected(chosen)
         .on_press(move || {
             haptic(Haptic::Selection);

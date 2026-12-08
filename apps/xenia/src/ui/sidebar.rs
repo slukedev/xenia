@@ -154,7 +154,7 @@ pub fn filter_chip(glyph: Icon, label: impl Into<SharedString>, on_remove: impl 
         .px_3()
         .rounded_full()
         .bg(tone(Role::Accent))
-        .text_color(tone(Role::Primary))
+        .text_color(tone(Role::AccentText))
         .moves_all(MotionDuration::Fast, Ease::Move)
         .active(|s| s.opacity(0.7))
         .focus_visible(focus_ring)
@@ -336,7 +336,7 @@ pub fn tab_item_counted(
         .justify_center()
         .gap(px(2.0))
         .moves_colors(MotionDuration::Base, Ease::Move)
-        .text_color(move || if ink() { color(Role::Primary) } else { color(Role::MutedForeground) })
+        .text_color(move || if ink() { color(Role::AccentText) } else { color(Role::MutedForeground) })
         .focus_visible(focus_ring)
         .accessibility_label(move || {
             Some(match counted() {

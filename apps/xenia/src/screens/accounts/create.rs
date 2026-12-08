@@ -9,7 +9,7 @@ use xenia_core::{AccountCredentials, AccountInfo, Network, XeniaError};
 use super::copy;
 use super::sign_in::{form_column, network_tile, valid_server, xmpp_domain};
 use crate::engine::{ActionError, app_store};
-use crate::theme::{Role, TextRole, Typeset, tone};
+use crate::theme::{Role, TextRole, Typeset, cased, tone};
 use crate::ui::{ButtonVariant, FieldContent, Icon, IconSize, Size, button, icon, status_line, text_field};
 
 /// The longest invitation link read.
@@ -152,7 +152,7 @@ pub fn create_form(server: String, invitation: Option<String>, on_done: Rc<dyn F
             .gap_3()
             .pb_2()
             .child(network_tile(Network::Xmpp, 56.0))
-            .child(text("Create Account").typeset(TextRole::Title).role(AccessibilityRole::Header))
+            .child(text(cased("Create Account")).typeset(TextRole::Title).role(AccessibilityRole::Header))
             .into_element(),
     ];
     if let Some(host) = fixed_host {
@@ -164,7 +164,7 @@ pub fn create_form(server: String, invitation: Option<String>, on_done: Rc<dyn F
                 .p_3()
                 .rounded(crate::theme::corner(crate::theme::RadiusRole::Field))
                 .bg(tone(Role::Secondary))
-                .child(view().text_color(tone(Role::Primary)).child(icon(Icon::Envelope, IconSize::Inline)))
+                .child(view().text_color(tone(Role::AccentText)).child(icon(Icon::Envelope, IconSize::Inline)))
                 .child(text("Invitation").typeset(TextRole::Body).flex_1())
                 .child(text(host).typeset(TextRole::Body).text_color(tone(Role::MutedForeground)))
                 .into_element(),
@@ -182,7 +182,7 @@ pub fn create_form(server: String, invitation: Option<String>, on_done: Rc<dyn F
         );
     } else {
         children.push(
-            text_field("Server")
+            text_field(cased("Server"))
                 .placeholder("example.org")
                 .content(FieldContent::Url)
                 .disabled(move || working.get() || fixed)
@@ -205,7 +205,7 @@ pub fn create_form(server: String, invitation: Option<String>, on_done: Rc<dyn F
             .gap_2()
             .child(
                 view().flex_1().child(
-                    text_field("Username")
+                    text_field(cased("Username"))
                         .placeholder("name")
                         .content(FieldContent::Username)
                         .disabled(move || working.get())
@@ -233,8 +233,8 @@ pub fn create_form(server: String, invitation: Option<String>, on_done: Rc<dyn F
                 .pb_3(),
             )
             .into_element(),
-        text_field("Password")
-            .placeholder("Password")
+        text_field(cased("Password"))
+            .placeholder(cased("Password"))
             .masked(true)
             .content(FieldContent::NewPassword)
             .disabled(move || working.get())

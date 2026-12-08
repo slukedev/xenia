@@ -63,7 +63,7 @@ pub fn select(
                 .child(
                     view()
                         .app_class(Some(SharedString::from("opacity-0 group-selected:opacity-100")))
-                        .text_color(tone(Role::Primary))
+                        .text_color(tone(Role::AccentText))
                         .child(icon(Icon::Check, IconSize::Inline)),
                 )
         })

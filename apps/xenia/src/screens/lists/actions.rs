@@ -6,7 +6,7 @@ use xenia_core::{AccountCapabilities, ConversationRef, ConversationSummary, Noti
 
 use crate::engine::{AppStore, ShownConversation};
 use crate::shell::Nav;
-use crate::theme::Role;
+use crate::theme::{Role, cased};
 use crate::ui::{Icon, MenuEntry, SwipeAction, confirm, show_toast};
 
 /// The account abilities the actions depend on.
@@ -174,7 +174,7 @@ pub fn menu(store: AppStore, nav: Nav, t: &Target) -> Vec<MenuEntry> {
                 let target = t.reference();
                 let summary = t.summary.clone();
                 MenuEntry::Check {
-                    label: label.into(),
+                    label: cased(label).into(),
                     checked: std::rc::Rc::new(move || store.notification_mode(&summary) == mode),
                     toggle: std::rc::Rc::new(move || store.set_notification_mode(target.clone(), mode)),
                 }

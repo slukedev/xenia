@@ -51,6 +51,12 @@ pub fn cased(title: &str) -> String {
     cased_for(platform(), title)
 }
 
+/// `template` cased for the drawn platform, its `{}` then filled with `value` as written (a name
+/// keeps its capitals).
+pub fn cased_with(template: &str, value: &str) -> String {
+    cased(template).replacen("{}", value, 1)
+}
+
 /// `title` as `platform` sets it.
 pub fn cased_for(platform: Platform, title: &str) -> String {
     let title = if platform == Platform::Android {
@@ -116,6 +122,16 @@ mod tests {
             assert_eq!(cased_for(p, "Create"), "Create");
             assert_eq!(cased_for(p, ""), "");
         }
+    }
+
+    #[test]
+    fn a_name_put_in_keeps_its_capitals() {
+        let filled = |p: Platform| cased_for(p, "Block {}\u{2026}").replacen("{}", "Maya Chen", 1);
+        assert_eq!(filled(Platform::Android), "Block Maya Chen");
+        assert_eq!(filled(Platform::Windows), "Block Maya Chen\u{2026}");
+        assert_eq!(filled(Platform::Ios), "Block Maya Chen\u{2026}");
+        let keys = cased_for(Platform::Windows, "{}\u{2019}s Keys Changed. Verify Again\u{2026}");
+        assert_eq!(keys.replacen("{}", "Maya", 1), "Maya\u{2019}s keys changed. Verify again\u{2026}");
     }
 
     #[test]

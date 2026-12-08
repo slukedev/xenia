@@ -10,10 +10,10 @@ use super::pages::account_avatar;
 use super::{SettingsNav, SettingsRoute};
 use crate::engine::app_store;
 use crate::screens::accounts::copy;
-use crate::theme::{Role, TextRole, Typeset, person_color, tone};
+use crate::theme::{Role, TextRole, Typeset, cased, person_color, tone};
 use crate::ui::{
     AvatarSize, ButtonVariant, Footer, Icon, MenuEntry, SegmentStyle, button, confirm, content_row, group, icon_points,
-    list_row, menu, segmented, select, settings_page, swatch_picker, symbol_picker, text_field,
+    list_row, menu, row, segmented, select, settings_page, swatch_picker, symbol_picker, text_field,
 };
 
 /// The symbols a category can wear, as the core names them.
@@ -89,7 +89,7 @@ pub fn organize_groups(nav: SettingsNav) -> Vec<AnyElement> {
             vec![content_row(segmented(
                 SegmentStyle::Segmented,
                 "Organize",
-                vec![("together".into(), "Together".into()), ("by-account".into(), "By Account".into())],
+                vec![("together".into(), "Together".into()), ("by-account".into(), cased("By Account").into())],
                 move || {
                     if store.organize().mode == OrganizeMode::Together {
                         "together".into()
@@ -126,7 +126,7 @@ pub fn organize_groups(nav: SettingsNav) -> Vec<AnyElement> {
             let add_new = move || nav.push(SettingsRoute::Category(None));
             if offered.is_empty() || !categories.is_empty() {
                 rows.push(
-                    list_row(|| "Add Category…".into())
+                    row("Add Category…")
                         .leading(crate::ui::row_icon(Icon::Plus, Role::Primary))
                         .on_press(add_new)
                         .surface(Role::Card)
@@ -153,7 +153,7 @@ pub fn organize_groups(nav: SettingsNav) -> Vec<AnyElement> {
                     entries,
                 )));
             }
-            group(Some("Categories".into()), None, rows)
+            group(Some(cased("Categories").into()), None, rows)
         })
         .into_element(),
         dynamic(move || {
@@ -190,7 +190,7 @@ pub fn organize_groups(nav: SettingsNav) -> Vec<AnyElement> {
                         .into_element()
                 })
                 .collect();
-            group(Some("Accounts".into()), None, rows).into_element()
+            group(Some(cased("Accounts").into()), None, rows).into_element()
         })
         .into_element(),
     ]
@@ -252,7 +252,7 @@ pub fn category_editor(id: Option<String>, nav: SettingsNav) -> impl IntoElement
             None,
             None,
             vec![
-                content_row(text_field("Category Name").placeholder("Category Name").bind(
+                content_row(text_field(cased("Category Name")).placeholder(cased("Category Name")).bind(
                     move || name.get(),
                     move |typed| name.set(typed),
                     move |_| submit(),
@@ -297,7 +297,7 @@ pub fn category_editor(id: Option<String>, nav: SettingsNav) -> impl IntoElement
                 None,
                 None,
                 vec![
-                    list_row(|| "Delete Category…".into())
+                    row("Delete Category…")
                         .destructive()
                         .on_press(move || {
                             let title = title.clone();

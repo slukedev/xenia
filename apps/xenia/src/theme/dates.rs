@@ -84,12 +84,19 @@ where
     Tz::Offset: std::fmt::Display,
 {
     let Some(then) = at(ms, &now) else { return String::new() };
+    day_of(&then, now.date_naive(), style)
+}
+
+fn day_of<Tz: TimeZone>(then: &DateTime<Tz>, today: NaiveDate, style: DateStyle) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     let date = then.date_naive();
-    match (now.date_naive() - date).num_days() {
+    match (today - date).num_days() {
         0 => "Today".into(),
         1 => "Yesterday".into(),
         2..=6 => then.format("%A").to_string(),
-        _ if date.year() == now.year() => {
+        _ if date.year() == today.year() => {
             if style.month_first {
                 date.format("%a, %b %-d").to_string()
             } else {
@@ -112,6 +119,13 @@ where
 {
     let Some(then) = at(ms, &now) else { return String::new() };
     format!("{} {}", day_at(ms, now, style), clock_of(&then, style))
+}
+
+/// [`day_and_time`] in the device's zone as of `today`: labels made ahead of time, and made
+/// again when the day they were made on is over.
+pub fn day_and_time_on(ms: i64, today: NaiveDate, style: DateStyle) -> String {
+    let Some(then) = local(ms) else { return String::new() };
+    format!("{} {}", day_of(&then, today, style), clock_of(&then, style))
 }
 
 /// A date with its year: "Nov 27, 2026" or "27 Nov 2026".

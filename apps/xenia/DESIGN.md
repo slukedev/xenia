@@ -28,11 +28,13 @@ choose compact or regular structure inside each dialect.
 ### iOS 27 (Liquid Glass)
 
 - **Navigation.** One `NavStack`. The list has a large title that folds inline on scroll, a search field under it,
-  the account switcher (avatar) leading and compose trailing on glass. By Account mode adds a floating glass tab bar,
+  the account switcher (avatar) leading and filter and compose in one glass capsule trailing. A conversation's bar:
+  a glass circle back, a larger face over a "Name ›" glass capsule that opens Details (no separate info button),
+  search on glass. Content passing under a bar or above the composer fades at the scroll edge. By Account mode adds a floating glass tab bar,
   one tab per account (its symbol, its color when selected). Conversation pushes; edge swipe back always works.
   Sheets with detents for new message, settings, room details. iPad regular width: split view, list and conversation.
 - **Lists.** Plain list for conversations (full bleed, separators inset to the text). Settings use inset grouped
-  sections on `grouped-background`, 26pt radius cards.
+  sections on `grouped-background`, 26pt radius cards, their hairlines inset to each row's text (past its icon).
 - **Controls.** Capsule buttons, glass for floating chrome, system switch (51x31), segmented control with one sliding
   thumb. Swipe actions on rows (pin, mute, archive leading; delete trailing), long press for the context menu.
 - **Haptics.** Selection on segment, tab and switch changes; light impact on send and swipe commit; success
@@ -41,8 +43,9 @@ choose compact or regular structure inside each dialect.
 ### macOS 27
 
 - **Navigation.** Three columns: sidebar (accounts, folders), conversation list, conversation; an inspector for
-  details. Unified toolbar on glass with filter, compose, search; the window draws its own title row
-  (`title_bar_insets` for the traffic lights). Full application menu with shortcuts.
+  details. Unified toolbar on glass: the list's title with the connection's state as its subtitle (never a card in
+  the list), filter, compose, and the search field at the trailing end with its suggestions popover; the window
+  draws its own title row (`title_bar_insets` for the traffic lights). Full application menu with shortcuts.
 - **Density.** Body 13, rows 28 (sidebar) and 56 (conversations), controls 22 / 28, popovers and menus anchored to
   their trigger, hover on everything pressable, focus ring in the accent color.
 - **Selection.** Sidebar and list selection is one rounded fill (8pt) inset from the edges, accent when the list
@@ -52,7 +55,9 @@ choose compact or regular structure inside each dialect.
 
 - **Navigation.** Top app bar (search bar on the list, title and actions in a conversation) and a FAB (extended
   "Start chat" that shrinks to an icon on scroll). Window size classes: compact uses a navigation bar for accounts
-  in By Account mode, medium a navigation rail, expanded a rail plus list-detail. Predictive back: the page shrinks
+  in By Account mode, medium and expanded a 96dp navigation rail plus list-detail: the FAB at its top, each
+  destination (All, categories, accounts by photo or initials, Settings) in the 56x32 active-indicator pill with
+  its label under it. Bottom sheets are at most 640dp wide, centered. Predictive back: the page shrinks
   and follows the finger, then returns or leaves.
 - **Surfaces.** Tonal elevation (`surface-container` levels), no hairlines between conversation rows. Settings are
   Material lists in rounded groups (segmented list, 28 outer, 4 inner).
@@ -63,8 +68,8 @@ choose compact or regular structure inside each dialect.
 ### Windows 11 (Fluent 2)
 
 - **Navigation.** `NavigationView` pane on the left (accounts, folders) that collapses to icons, a list column and
-  the conversation; the title bar is the app's (Mica under it, caption buttons from `title_bar_insets`). Back button
-  in the title row when a page is pushed.
+  the conversation; the title bar is the app's (Mica under it, caption buttons from `title_bar_insets`), with the
+  search box centered in it. Back button in the title row when a page is pushed. The inspector is titled Details.
 - **Surfaces.** Mica window backdrop (`layer` tokens over it), cards with 1pt stroke and 8pt radius for groups and
   settings, 4pt controls, accent fill for primary, subtle (transparent) buttons in toolbars.
 - **Selection.** List rows get a subtle fill and a 3x16 accent pill inside the row's rounded fill, the NavigationView
@@ -75,7 +80,8 @@ choose compact or regular structure inside each dialect.
 
 - **Navigation.** `AdwNavigationSplitView`: sidebar list and content, each under its own header bar (flat, window
   controls at the end, title centered). Narrow windows collapse to a navigation stack with back arrows; the header
-  bar owns search and the primary menu.
+  bar owns search (a toggle at its start) and the primary menu (at its end; Preferences live there, no gear). A
+  conversation's title centers its face with its name.
 - **Surfaces.** Boxed lists (12pt radius, 1pt `card-shade` border, rows separated by hairlines) for settings,
   `.navigation-sidebar` style list (6pt rounded selection) for conversations, pill buttons for suggested actions.
 - **Controls.** 34pt buttons with 6pt radius, flat in header bars, `suggested-action` blue, `destructive-action` red.
@@ -248,7 +254,13 @@ the selection and the routes live in `shell::Nav`, outside the layout that shows
 | Windows | NavigationView pane (collapses to icons below 1000pt), list, conversation; title row is the app's | stack with a back button in the title row |
 | GNOME | split view: sidebar under its header bar, content under its own | stack with back arrows in the header bar |
 
-Search: a command palette over the window on the desktops (`mod+k`), a pushed search page on phones. New Message
+Search sits where each platform keeps it, with the same results (conversations, people, public rooms, messages):
+the Mac's toolbar field at the trailing end of the window's toolbar with a suggestions popover, as Mail's; Windows'
+AutoSuggestBox centered in the title bar with its flyout (the highlighted row carries the 3x16 accent pill); GNOME's
+search bar sliding in under the list's header bar (the search button, or `ctrl+f` with no conversation open) that
+filters the list in place, with message results in a section under the rows; a field over the list with suggestions
+on iPad and Android tablets; a pushed page whose field has the keyboard on phones and narrow windows. Every field's
+placeholder is "Search". The command palette (`mod+k`) is only commands. New Message
 opens search too: its People results start a direct chat. Settings open in a window of their own on the desktops
 (`mod+,`) and as a page over the app on phones (iOS page sheet, full screen elsewhere).
 
@@ -261,8 +273,8 @@ Right); Android, Windows and GNOME keep them as the first rows. By Account pages
 replacing the sidebar as on the Mac, under a tab bar whose tabs carry unread counts (and Search, on phones).
 
 Keys: the menu bar carries them on macOS and Windows; on Linux they are bound directly. `mod` is Command on Apple
-keyboards and Control elsewhere: `mod+n` New Message, `mod+k` Search Everything, `mod+f` Search in Conversation,
-`alt+mod+f` Find in List, `alt+mod+down` Jump to Latest, `mod+t` Tapback, `shift+mod+t` Show All Threads,
+keyboards and Control elsewhere: `mod+n` New Message, `mod+k` the command palette, `mod+f` Search in Conversation
+(Search with none open), `alt+mod+f` Search (the toolbar or title bar field, GNOME's search bar), `alt+mod+down` Jump to Latest, `mod+t` Tapback, `shift+mod+t` Show All Threads,
 `shift+mod+m` Show Mentions, `shift+mod+b` Browse Rooms, `mod+0` the main window (Mac), the arrow keys and Return in
 the focused list, `mod+,` Settings, `mod+1` to `mod+9`
 the sidebar's sources, `shift+mod+u` read or unread, `shift+mod+k` mark all read, `mod+i` details, `ctrl+tab` and
@@ -283,6 +295,7 @@ the sidebar's sources, `shift+mod+u` read or unread, `shift+mod+k` mark all read
 | Tab bar (By Account) selection | selected tab's fill and label color move | `base` | swap |
 | Account pages swipe | paged scroll follows the finger, snaps with velocity | native paging | native |
 | Tab unread count changes | count badge pops (scale 0.6 to 1) and its number rolls | `fast`, enter easing | swap |
+| Android rail destination chosen | the 56x32 pill fades in and widens from 0.6; the label's ink moves | `base`, move easing | swap |
 | Sidebar steps aside on a narrowing window | column widths animate with `animate_layout` | `base`, ease in-out | jump |
 | Browse Rooms | desktop: a window of its own; phones: page rises 24pt and fades in | `slow` | fade |
 | Jump to a message (search hit, link) | timeline remounts around it and fades in | `base` fade | fade |
@@ -312,9 +325,11 @@ the sidebar's sources, `shift+mod+u` read or unread, `shift+mod+k` mark all read
 |---|---|---|---|
 | Results arrive | sections fade in; rows keep their cells by key so typing never flashes | `base` fade | instant |
 | Searching | spinner in the field after 400ms only (a fast search never flashes it) | spinner | spinner |
-| Highlight moves (palette) | row focus fill | `instant` | swap |
+| Highlight moves (palette, suggestions) | row fill (Windows: the accent pill fades and grows in) | `instant` fill, `base` pill | swap |
+| Suggestions open (Mac popover, Windows flyout, tablets) | grows from 0.96 and drops 4pt from the field | `base`, enter easing | fade |
+| GNOME search bar opens / closes | bar drops 8pt and fades in; the list's room animates with `animate_layout` | `base` | jump |
 | Clear | field empties, results return to suggestions | `base` fade | instant |
-| Palette open / close | as dialogs | `slow` in, `base` out | fade |
+| Command palette open / close | as dialogs | `slow` in, `base` out | fade |
 | Search in Conversation opens | wide: the panel fades in beside the timeline; narrow: rises 16pt over it | `slow`, enter easing | fade |
 | Filter chip on / off | chip fill and ink move to the accent | `base`, move easing; selection haptic on phones | swap |
 | Result selected (arrows, press) | selection fill moves; the timeline jumps to the message | `instant` | swap |

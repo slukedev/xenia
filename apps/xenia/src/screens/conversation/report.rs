@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 
 use super::Ctx;
 use super::prep::{RowItem, RowKind};
-use crate::theme::{Role, TextRole, Typeset, tone};
+use crate::theme::{Role, TextRole, Typeset, cased, tone};
 use crate::ui::{ButtonVariant, Footer, Icon, button, control_row, group, sheet, show_toast, switch, text_field};
 
 /// What the administrators will see, as the Apple app says it.
@@ -106,7 +106,7 @@ fn form(ctx: &Ctx, row: &RowItem, open: Signal<bool>) -> AnyElement {
             });
         }
     };
-    let why = text_field("Reason (Optional)").bind(move || reason.get(), move |r| reason.set(r), |_| {});
+    let why = text_field(cased("Reason (Optional)")).bind(move || reason.get(), move |r| reason.set(r), |_| {});
     let explained: Footer = {
         let line = explanation(&server, &sender, encrypted);
         Rc::new(move || line.clone().into())

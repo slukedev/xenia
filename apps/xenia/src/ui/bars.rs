@@ -7,6 +7,22 @@ use nsh_core::prelude::*;
 
 use crate::theme::{Platform, RadiusRole, Role, TextRole, Typeset, corner, platform, tone};
 
+/// Below this width a desktop window is one stack: the list and a conversation beside it don't
+/// fit.
+pub const STACK_BELOW: f32 = 720.0;
+
+/// Whether the window shows one stack (phones, narrow windows) rather than columns. The shell
+/// decides its layout by this, so everything else asks it rather than the size class: between
+/// 600 and 720pt a desktop window has the regular size class and still shows one stack.
+pub fn is_compact() -> bool {
+    compact_for(horizontal_size_class(), is_desktop(), window().width.0)
+}
+
+/// [`is_compact`] for a size class, an idiom and a width.
+pub fn compact_for(size_class: SizeClass, desktop: bool, width: f32) -> bool {
+    size_class == SizeClass::Compact || (desktop && width < STACK_BELOW)
+}
+
 /// The app's part of a desktop window's title row: it moves the window and keeps clear of the
 /// system's controls where it meets them. `title` is centered on GNOME and leading elsewhere.
 pub fn window_title_bar(
@@ -29,8 +45,47 @@ pub fn window_title_bar_on(
     leading: Vec<AnyElement>,
     trailing: Vec<AnyElement>,
 ) -> impl IntoElement {
+    window_title_bar_with(surface, title, || None, leading, None, trailing)
+}
+
+/// The title row with a `subtitle` under the title while it has one (the Mac's toolbar subtitle:
+/// the connection's state) and an element `center`d in the row between equal sides (Windows'
+/// search box).
+pub fn window_title_bar_with(
+    surface: Role,
+    title: impl Fn() -> SharedString + 'static,
+    subtitle: impl Fn() -> Option<SharedString> + 'static,
+    leading: Vec<AnyElement>,
+    center: Option<AnyElement>,
+    trailing: Vec<AnyElement>,
+) -> impl IntoElement {
     let p = untracked(platform);
     let centered = p == Platform::Gnome;
+    let subtitle = std::rc::Rc::new(subtitle);
+    let has_subtitle = subtitle.clone();
+    let heading = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .role(AccessibilityRole::Header)
+        .child(
+            text(title)
+                .typeset(if p == Platform::MacOs { TextRole::Headline } else { TextRole::Body })
+                .font_weight(FontWeight::SEMIBOLD)
+                .number_of_lines(1)
+                .when(centered, |t| t.text_center()),
+        )
+        .child(when(
+            move || has_subtitle().is_some(),
+            move || {
+                let subtitle = subtitle.clone();
+                text(move || subtitle().unwrap_or_default())
+                    .typeset(TextRole::Footnote)
+                    .text_color(tone(Role::MutedForeground))
+                    .number_of_lines(1)
+                    .when(centered, |t| t.text_center())
+            },
+        ));
+    let sides = center.is_some();
     // The bar's own padding keeps its content clear of the window controls; the gutter goes on
     // a row inside it, so it adds to that padding rather than replacing it.
     title_bar()
@@ -48,17 +103,26 @@ pub fn window_title_bar_on(
                 .items_center()
                 .gap_2()
                 .px_2()
-                .child(view().flex_row().items_center().gap_1().children(leading))
                 .child(
-                    text(title)
-                        .typeset(if p == Platform::MacOs { TextRole::Headline } else { TextRole::Body })
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .number_of_lines(1)
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
                         .flex_1()
-                        .when(centered, |t| t.text_center())
-                        .role(AccessibilityRole::Header),
+                        .min_w(px(0.0))
+                        .child(view().flex_row().items_center().gap_1().children(leading))
+                        .child(heading),
                 )
-                .child(view().flex_row().items_center().gap_1().children(trailing)),
+                .child(center.map(|c| view().flex_row().justify_center().flex_shrink(1.0).min_w(px(0.0)).child(c)))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap_1()
+                        .when(sides, |v| v.flex_1())
+                        .children(trailing),
+                ),
         )
 }
 
@@ -84,7 +148,15 @@ pub fn toolbar_cluster(items: Vec<AnyElement>) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(px(if glass { 0.0 } else { 4.0 }))
-        .when(glass, |g| g.px_1().rounded_full().glass_effect(GlassEffect::Regular).bg(tone(Role::GlassTint)))
+        .when(glass, |g| {
+            g.px_1()
+                .rounded_full()
+                .glass_effect(GlassEffect::Regular)
+                .bg(tone(Role::GlassTint))
+                .border_1()
+                .border_color(tone(Role::Separator))
+                .shadow_md()
+        })
         .children(items)
 }
 
@@ -213,4 +285,17 @@ pub fn tab_bar(items: Vec<AnyElement>) -> impl IntoElement {
         })
         .when(!glass, |v| v.h(px(80.0)).bg(tone(Role::Layer)).rounded(corner(RadiusRole::Row)))
         .children(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_desktop_windows_stack_and_regular_tablets_do_not() {
+        assert!(compact_for(SizeClass::Compact, false, 1024.0));
+        assert!(compact_for(SizeClass::Regular, true, 680.0));
+        assert!(!compact_for(SizeClass::Regular, true, 1280.0));
+        assert!(!compact_for(SizeClass::Regular, false, 680.0));
+    }
 }

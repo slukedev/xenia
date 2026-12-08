@@ -13,7 +13,7 @@ use crate::{
     lists::pin_places,
     media::LinkPreview,
     mentions::MentionHit,
-    models::{Member, NotificationMode, Person, Scope},
+    models::{Member, NotificationMode, Person, RoomPowers, Scope},
     network::{EncryptionIdentity, IdentityTrust, NetworkAccount, PushTarget, SearchArea},
     push::PushRegistration,
     rooms::rules,
@@ -164,6 +164,15 @@ impl Messenger {
     /// Joined and invited members, sorted by name.
     pub async fn members(&self, conversation: ConversationRef) -> Result<Vec<Member>> {
         self.on_account(&conversation.account_id, |e| async move { e.members(conversation.id).await }).await
+    }
+
+    /// What I may change in the conversation; `None` where the network has no such rules or
+    /// they couldn't be read.
+    pub async fn my_powers(&self, conversation: ConversationRef) -> Option<RoomPowers> {
+        self.on_account(&conversation.account_id, |e| async move { Ok(e.my_powers(conversation.id).await) })
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Unsent text for a conversation or one of its threads.

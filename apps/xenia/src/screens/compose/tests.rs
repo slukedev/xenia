@@ -84,8 +84,12 @@ impl ComposeServices for Fake {
     }
 
     fn profile(&self, _: AccountId, address: String) -> Pending<Person> {
-        let name = if address.starts_with("@zoe") { Some("Zoe Park".to_owned()) } else { None };
-        later(10, Person { user_id: address, display_name: name, avatar_url: None })
+        let (delay, name) = match address.as_str() {
+            a if a.starts_with("@zoe") => (10, Some("Zoe Park".to_owned())),
+            a if a.starts_with("@yuki") => (300, Some("Yuki Tan".to_owned())),
+            _ => (10, None),
+        };
+        later(delay, Person { user_id: address, display_name: name, avatar_url: None })
     }
 
     fn start(
@@ -185,6 +189,21 @@ fn a_full_address_becomes_a_token_and_is_named() -> Result<(), String> {
     app.wait_for("label:Zoe Park")?;
     assert_eq!(app.screen().input_text(TO)?.unwrap_or_default(), "");
     assert!(!app.screen().shows("Open"), "no Open button: the Send arrow starts the chat");
+    Ok(())
+}
+
+#[test]
+fn a_name_still_coming_arrives_after_the_next_address() -> Result<(), String> {
+    let mut app = start(Platform::Ios)?;
+    app.type_text(TO, "yuki:example.org")?;
+    app.submit(TO)?;
+    app.run_for(Duration::from_millis(50))?;
+    // A second address reruns the naming effect while Yuki's profile is still on its way.
+    app.type_text(TO, "zoe:example.org")?;
+    app.submit(TO)?;
+    app.run_for(Duration::from_millis(500))?;
+    app.wait_for("label:Zoe Park")?;
+    app.wait_for("label:Yuki Tan")?;
     Ok(())
 }
 

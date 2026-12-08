@@ -60,7 +60,7 @@ pub fn segmented(
             .child(text(title).typeset_weight(TextRole::Subhead, weight).number_of_lines(1).text_color(move || {
                 if is_selected() {
                     match (tabs, platform()) {
-                        (true, _) => color(Role::Primary),
+                        (true, _) => color(Role::AccentText),
                         (false, Platform::Android) => color(Role::SecondaryForeground),
                         _ => color(Role::Foreground),
                     }

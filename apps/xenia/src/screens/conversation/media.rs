@@ -15,8 +15,8 @@ use super::files::{display_name, open_received, save_received};
 use super::prep::{MessageItem, Prepared, RowKind};
 use crate::engine::{ActionError, ByteLru, DecodeSlot, Shared};
 use crate::theme::{
-    Ease, MotionDuration, RadiusRole, Role, TextRole, Typeset, color, corner, enter_motion, motion_tokens, platform,
-    tone,
+    Ease, MotionDuration, RadiusRole, Role, TextRole, Typeset, cased, color, corner, enter_motion, motion_tokens,
+    platform, tone,
 };
 use crate::ui::{Backdrop, ButtonVariant, Icon, IconSize, button, icon, icon_button, icon_points, lifted, spinner};
 
@@ -286,7 +286,7 @@ pub fn visual(
                 .p_3()
                 .text_color(tone(Role::MutedForeground))
                 .child(icon(Icon::Photo, IconSize::Bar))
-                .child(text("Tap to load this photo.").typeset(TextRole::Footnote).text_center())
+                .child(text(cased("Tap to load this photo.")).typeset(TextRole::Footnote).text_center())
                 .into_element(),
             Picture::Failed => {
                 icon(Icon::WarningCircle, IconSize::Bar).text_color(tone(Role::MutedForeground)).into_element()
@@ -371,7 +371,7 @@ pub fn file_card(glyph: Icon, title: String, detail: String, mine: bool, on_open
                 .items_center()
                 .justify_center()
                 .bg(tone(Role::Layer))
-                .text_color(tone(Role::Primary))
+                .text_color(tone(Role::AccentText))
                 .child(icon(glyph, IconSize::Bar)),
         )
         .child(

@@ -8,7 +8,7 @@ mod metrics;
 mod motion;
 mod typography;
 
-pub use casing::{Casing, cased, cased_for};
+pub use casing::{Casing, cased, cased_for, cased_with};
 pub use dates::DateStyle;
 pub use metrics::{Metrics, for_platform as metrics_for, metrics};
 pub use motion::{Ease, MotionDuration, MotionTokens, Moves, enter_motion, motion_tokens, transition_ms};

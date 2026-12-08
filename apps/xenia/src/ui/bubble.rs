@@ -60,13 +60,16 @@ impl Delivery {
     }
 }
 
+/// A person color index read when the bubble draws, so it follows the settings.
+type ColorIndex = Rc<dyn Fn() -> Option<usize>>;
+
 /// A message bubble builder.
 pub struct MessageBubble {
     text: SharedString,
     mine: bool,
     position: RunPosition,
-    tint: Option<usize>,
-    sender: Option<(SharedString, usize)>,
+    tint: ColorIndex,
+    sender: Option<(SharedString, ColorIndex)>,
     time: Option<SharedString>,
     delivery: Option<Delivery>,
     avatar: Option<AnyElement>,
@@ -90,7 +93,7 @@ pub fn message_bubble(text: impl Into<SharedString>, mine: bool) -> MessageBubbl
         text: text.into(),
         mine,
         position: RunPosition::Single,
-        tint: None,
+        tint: Rc::new(|| None),
         sender: None,
         time: None,
         delivery: None,
@@ -125,14 +128,24 @@ impl MessageBubble {
     }
 
     /// My bubbles in an account or chosen color (`theme::person_color`) instead of the accent.
-    pub fn tint(mut self, index: Option<usize>) -> Self {
-        self.tint = index;
+    pub fn tint(self, index: Option<usize>) -> Self {
+        self.tint_with(move || index)
+    }
+
+    /// [`Self::tint`] that follows a setting.
+    pub fn tint_with(mut self, index: impl Fn() -> Option<usize> + 'static) -> Self {
+        self.tint = Rc::new(index);
         self
     }
 
-    /// The sender's name and color, shown above the first bubble of a run in groups.
-    pub fn sender(mut self, name: impl Into<SharedString>, color: usize) -> Self {
-        self.sender = Some((name.into(), color));
+    /// The sender's name in their color, shown above the first bubble of a run in groups.
+    pub fn sender(self, name: impl Into<SharedString>, color: usize) -> Self {
+        self.sender_with(name, move || Some(color))
+    }
+
+    /// [`Self::sender`] whose color follows a setting; `None` mutes the name.
+    pub fn sender_with(mut self, name: impl Into<SharedString>, color: impl Fn() -> Option<usize> + 'static) -> Self {
+        self.sender = Some((name.into(), Rc::new(color)));
         self
     }
 
@@ -265,7 +278,7 @@ impl IntoElement for MessageBubble {
         let position = self.position;
         let [ts, te, be, bs] = corners(p, mine, position);
         let fill = move || {
-            if mine { mine_fill(tint) } else { color(Role::BubbleIn) }
+            if mine { mine_fill(tint()) } else { color(Role::BubbleIn) }
         };
         let ink = move || {
             if mine { readable_ink() } else { color(Role::BubbleInForeground) }
@@ -303,10 +316,7 @@ impl IntoElement for MessageBubble {
         let sender = (!mine && position.starts()).then_some(self.sender.clone()).flatten().map(|(name, index)| {
             text(name)
                 .typeset_weight(TextRole::Footnote, FontWeight::SEMIBOLD)
-                .text_color(move || match platform() {
-                    Platform::Android | Platform::Gnome => person_color(index),
-                    _ => color(Role::MutedForeground),
-                })
+                .text_color(move || index().map_or_else(|| color(Role::MutedForeground), person_color))
                 .px_3()
                 .pb(px(2.0))
         });
@@ -329,7 +339,7 @@ impl IntoElement for MessageBubble {
             .rounded_se(px(te))
             .rounded_ee(px(be))
             .rounded_es(px(bs))
-            .when(!bare, |v| v.bg(fill))
+            .when(!bare, |v| v.bg(fill.clone()))
             .text_color(ink)
             .when(p == Platform::Windows && !mine && !bare, |v| v.border_1().border_color(tone(Role::Border)))
             .child((apple_tail && !bare).then(|| {

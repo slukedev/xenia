@@ -75,7 +75,9 @@ pub fn pane_switcher(
             }))
             .child(
                 view()
-                    .text_color(move || if stacked && tint() { color(Role::Primary) } else { color(Role::Foreground) })
+                    .text_color(
+                        move || if stacked && tint() { color(Role::AccentText) } else { color(Role::Foreground) },
+                    )
                     .child(icon_when(pane.icon, if stacked { IconSize::Bar } else { IconSize::Inline }, {
                         let selected = is_selected.clone();
                         move || stacked && selected()

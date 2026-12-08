@@ -7,8 +7,8 @@ use nsh_core::prelude::*;
 
 use super::{Icon, IconSize, disclosure, focus_ring, icon};
 use crate::theme::{
-    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, color, corner, metrics, motion_tokens,
-    platform, tone,
+    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, cased, color, corner, metrics,
+    motion_tokens, platform, tone,
 };
 
 /// An action a row reveals when swiped (phones), also offered in its context menu.
@@ -67,10 +67,46 @@ pub fn list_row(title: impl Fn() -> SharedString + 'static) -> ListRow {
     }
 }
 
-/// A row with a fixed title.
-pub fn row(title: impl Into<SharedString>) -> ListRow {
-    let title: SharedString = title.into();
-    list_row(move || title.clone())
+/// A row's fixed title: copy, written in title case and set as the platform cases it, or data (a
+/// name, an address) shown as written.
+pub enum RowTitle {
+    Copy(&'static str),
+    Written(SharedString),
+}
+
+impl From<&'static str> for RowTitle {
+    fn from(copy: &'static str) -> Self {
+        RowTitle::Copy(copy)
+    }
+}
+
+impl From<String> for RowTitle {
+    fn from(written: String) -> Self {
+        RowTitle::Written(written.into())
+    }
+}
+
+impl From<SharedString> for RowTitle {
+    fn from(written: SharedString) -> Self {
+        RowTitle::Written(written)
+    }
+}
+
+impl RowTitle {
+    /// The words as the drawn platform sets them. Read in a binding, it follows the platform.
+    pub fn shown(&self) -> SharedString {
+        match self {
+            RowTitle::Copy(copy) => cased(copy).into(),
+            RowTitle::Written(title) => title.clone(),
+        }
+    }
+}
+
+/// A row with a fixed title: copy (a `&'static str`) is cased for the platform, a `String` is
+/// shown as written.
+pub fn row(title: impl Into<RowTitle>) -> ListRow {
+    let title = title.into();
+    list_row(move || title.shown())
 }
 
 impl ListRow {
@@ -157,7 +193,11 @@ impl IntoElement for ListRow {
         let surface = self.surface;
         let selected = self.selected.clone();
         let is_selected = move || selected.as_ref().is_some_and(|s| s());
-        let content = row_content(&mut self, p, Rc::new(is_selected.clone()));
+        // iOS insets the hairline above a row in a group to its text: a row with a leading icon
+        // or photo covers the part of the group's hairline that runs under it.
+        let covers = p == Platform::Ios && surface == Role::Card && self.leading.is_some();
+        let text_x = signal(0.0_f32);
+        let content = row_content(&mut self, p, Rc::new(is_selected.clone()), covers.then_some(text_x));
         let windows_pill = p == Platform::Windows && self.selected.is_some();
         let title = self.title.clone();
         let base = nsh_base::button()
@@ -197,6 +237,16 @@ impl IntoElement for ListRow {
                     .style_when(move || !is_selected(), |s| s.opacity(0.0))
                     .moves_all(MotionDuration::Base, Ease::Move)
             }))
+            .child(covers.then(|| {
+                view()
+                    .absolute()
+                    .top(px(-1.0))
+                    .left(px(0.0))
+                    .h(px(1.0))
+                    .w(move || px(text_x.get()))
+                    .bg(tone(surface))
+                    .accessibility_elements_hidden(true)
+            }))
             .child(content);
         if !swipes {
             return base.into_element();
@@ -205,7 +255,12 @@ impl IntoElement for ListRow {
     }
 }
 
-fn row_content(row: &mut ListRow, p: Platform, selected: Rc<dyn Fn() -> bool>) -> impl IntoElement + use<> {
+fn row_content(
+    row: &mut ListRow,
+    p: Platform,
+    selected: Rc<dyn Fn() -> bool>,
+    text_x: Option<Signal<f32>>,
+) -> impl IntoElement + use<> {
     let title = row.title.clone();
     // The Mac's selection is a solid accent: what's quiet beside the title goes light on it too.
     let secondary = move || {
@@ -232,12 +287,13 @@ fn row_content(row: &mut ListRow, p: Platform, selected: Rc<dyn Fn() -> bool>) -
                 .flex_1()
                 .min_w(px(0.0))
                 .gap(px(2.0))
+                .when_some(text_x, |v, x| v.on_layout(move |b: &Bounds<Points>| x.set(b.origin.x.0)))
                 .child(
                     text(move || title())
                         .typeset(TextRole::Body)
                         .number_of_lines(1)
                         .when(destructive, |t| t.text_color(tone(Role::Destructive)))
-                        .when(action && !destructive, |t| t.text_color(tone(Role::Primary))),
+                        .when(action && !destructive, |t| t.text_color(tone(Role::AccentText))),
                 )
                 .child(row.subtitle.clone().map(|subtitle| {
                     let secondary = secondary.clone();
@@ -275,7 +331,7 @@ pub(super) fn swipeable(row: impl IntoElement, leading: Vec<SwipeAction>, traili
     let action = move |a: SwipeAction| {
         let run = a.run.clone();
         nsh_base::button()
-            .accessibility_label(a.label.clone())
+            .accessibility_label(cased(&a.label))
             .on_press(move || {
                 settle(0.0, 0.0);
                 run();
@@ -289,7 +345,7 @@ pub(super) fn swipeable(row: impl IntoElement, leading: Vec<SwipeAction>, traili
             .text_color(tone(Role::PrimaryForeground))
             .active(|s| s.opacity(0.8))
             .child(icon(a.icon, IconSize::Bar))
-            .child(text(a.label).typeset(TextRole::Caption))
+            .child(text(move || SharedString::from(cased(&a.label))).typeset(TextRole::Caption))
     };
     view()
         .relative()
@@ -382,7 +438,7 @@ pub fn section(header: Option<SharedString>, footer: Option<SharedString>, rows:
                     if p == Platform::Ios { FontWeight::NORMAL } else { FontWeight::SEMIBOLD },
                 )
                 .text_color(move || {
-                    if platform() == Platform::Android { color(Role::Primary) } else { color(Role::MutedForeground) }
+                    if platform() == Platform::Android { color(Role::AccentText) } else { color(Role::MutedForeground) }
                 })
                 .px(px(if p == Platform::Ios { margin } else { 4.0 }))
                 .role(AccessibilityRole::Header)
@@ -412,4 +468,73 @@ pub fn section(header: Option<SharedString>, footer: Option<SharedString>, rows:
 /// The background grouped sections sit on.
 pub fn grouped_background() -> impl Fn() -> AdaptiveColor + Clone + 'static {
     tone(Role::GroupedBackground)
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_engine::{EngineConfig, Points, Root, Size};
+    use nsh_testing::Headless;
+
+    use super::*;
+    use crate::theme::{self, Platform};
+    use crate::ui::button;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct HarnessProps {
+        look: Prop<String>,
+    }
+
+    /// Copy written in title case beside a name, in `look`.
+    #[component]
+    fn CasingHarness(props: HarnessProps) -> impl IntoElement {
+        let look = props.look.get_untracked();
+        theme::install();
+        theme::set_platform(Platform::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(&look)));
+        nsh_core::element::desktop::window().id("main").content(move || {
+            view()
+                .flex_1()
+                .child(button().label("Add Account"))
+                .child(row("Remove Account…"))
+                .child(row("Use a Matrix Account"))
+                .child(row(String::from("Maya Chen")))
+        })
+    }
+
+    fn start(look: Platform) -> Result<Headless, String> {
+        let name = look.name().to_owned();
+        let root = Root::new::<CasingHarness>(move || HarnessProps { look: Prop::from(name.clone()) });
+        let mut config = EngineConfig::new(root);
+        config.viewport = Size::new(Points(390.0), Points(844.0));
+        let mut app = Headless::start(config).map_err(|e| e.to_string())?;
+        app.wait_for("text:Maya Chen")?;
+        Ok(app)
+    }
+
+    #[test]
+    fn android_sets_buttons_and_rows_in_sentence_case_and_drops_the_ellipsis() -> Result<(), String> {
+        let app = start(Platform::Android)?;
+        let screen = app.screen();
+        assert!(screen.shows("Add account") && screen.matches("label:Add account")?, "{:?}", screen.texts());
+        assert!(screen.shows("Remove account") && !screen.shows("Remove account…"), "{:?}", screen.texts());
+        assert!(screen.shows("Use a Matrix account"), "a proper noun keeps its capital: {:?}", screen.texts());
+        assert!(screen.shows("Maya Chen"), "a name is shown as written");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_sets_sentence_case_and_keeps_the_ellipsis() -> Result<(), String> {
+        let app = start(Platform::Windows)?;
+        let screen = app.screen();
+        assert!(screen.shows("Add account") && screen.shows("Remove account…"), "{:?}", screen.texts());
+        assert!(screen.shows("Use a Matrix account") && screen.shows("Maya Chen"), "{:?}", screen.texts());
+        Ok(())
+    }
+
+    #[test]
+    fn ios_keeps_title_case() -> Result<(), String> {
+        let app = start(Platform::Ios)?;
+        let screen = app.screen();
+        assert!(screen.shows("Add Account") && screen.shows("Remove Account…"), "{:?}", screen.texts());
+        Ok(())
+    }
 }

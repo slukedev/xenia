@@ -10,7 +10,7 @@ use xenia_core::{MessageContent, SendState};
 use super::Ctx;
 use super::prep::{MessageItem, RowItem, RowKind};
 use crate::theme::{
-    Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, corner, motion_tokens, platform, tone,
+    Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, cased, corner, motion_tokens, platform, tone,
 };
 use crate::ui::{
     Backdrop, ButtonVariant, Icon, IconSize, MenuEntry, context_menu, dialog_action, dialog_card, icon, icon_button,
@@ -65,10 +65,10 @@ pub fn entries(ctx: &Ctx, item: &MessageItem) -> Vec<MenuEntry> {
         out.push(MenuEntry::item(Some(Icon::Forward), "Forward\u{2026}", move || forwarding.set(Some(id.clone()))));
     }
     if is_sent(item) && ctx.can(|c| c.permalinks) {
-        let (backend, id) = (ctx.backend.clone(), m.id.clone());
+        let (backend, id, host) = (ctx.backend.clone(), m.id.clone(), ctx.clone());
         out.push(MenuEntry::item(Some(Icon::Link), "Copy Link", move || {
             let reply = backend.permalink(id.clone());
-            spawn(async move {
+            host.spawn(async move {
                 if let Ok(link) = reply.await {
                     copy(link);
                 }
@@ -129,7 +129,7 @@ fn tidy(entries: Vec<MenuEntry>) -> Vec<MenuEntry> {
 }
 
 fn copy(text: String) {
-    spawn(async move {
+    crate::integrations::run_task(async move {
         let _ = set_clipboard(text).await;
         show_toast("Copied", Some(Icon::Copy), None);
     });
@@ -511,7 +511,7 @@ pub fn delete_dialog(ctx: &Ctx) -> impl IntoElement {
         move || {
             let backend = backend.clone();
             dialog_card(
-                "Delete This Message?",
+                cased("Delete This Message?"),
                 text("It\u{2019}s removed for everyone in the conversation.").typeset(TextRole::Body),
                 vec![
                     dialog_action("Cancel", ButtonVariant::Secondary, move || deleting.set(None)),
@@ -554,8 +554,9 @@ pub fn receipts_sheet(ctx: &Ctx) -> impl IntoElement {
         let id = receipts.get();
         open.set(id.is_some());
         loaded.set(None);
-        if let Some(id) = id {
-            latest.apply(backend.read_receipts(id), move |answer| loaded.set(Some(answer.map_err(|_| ()))));
+        match id {
+            Some(id) => latest.apply(backend.read_receipts(id), move |answer| loaded.set(Some(answer.map_err(|_| ())))),
+            None => latest.cancel(),
         }
     });
     effect(move || {
@@ -571,7 +572,7 @@ pub fn receipts_sheet(ctx: &Ctx) -> impl IntoElement {
             .children(r.read.into_iter().map(|e| {
                 let at = e
                     .timestamp_ms
-                    .map(|t| super::prep::time_label(t, super::prep::Clock::default()))
+                    .map(|t| super::prep::receipt_time(t, untracked(crate::theme::DateStyle::current)))
                     .unwrap_or_default();
                 view()
                     .flex_row()
@@ -591,6 +592,7 @@ pub fn receipts_sheet(ctx: &Ctx) -> impl IntoElement {
 /// The conversations of the same account to forward to.
 pub fn forward_sheet(ctx: &Ctx) -> impl IntoElement {
     let forwarding = ctx.forwarding;
+    let host = ctx.clone();
     let backend = ctx.backend.clone();
     let store = ctx.store;
     let account = ctx.conversation.account_id.clone();
@@ -622,6 +624,7 @@ pub fn forward_sheet(ctx: &Ctx) -> impl IntoElement {
             .max_h(px(tall))
             .child(view().gap_1().children(targets.into_iter().map(|c| {
                 let backend = backend.clone();
+                let host = host.clone();
                 let to = xenia_core::ConversationRef { account_id: c.account_id.clone(), id: c.id.clone() };
                 let name = c.name.clone();
                 view()
@@ -638,7 +641,7 @@ pub fn forward_sheet(ctx: &Ctx) -> impl IntoElement {
                     .on_press(move || {
                         if let Some(id) = forwarding.get() {
                             let reply = backend.forward(id, to.clone());
-                            spawn(async move {
+                            host.spawn(async move {
                                 match reply.await {
                                     Ok(()) => show_toast("Forwarded", Some(Icon::Forward), None),
                                     Err(_) => show_toast(

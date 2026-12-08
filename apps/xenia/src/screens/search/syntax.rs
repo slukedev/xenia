@@ -5,6 +5,7 @@
 use chrono::{DateTime, Days, Local, Months, NaiveDate, TimeZone};
 use xenia_core::{Member, MessageKind, SearchFilters, normalize_for_search};
 
+use crate::theme::{DateStyle, dates};
 use crate::ui::Icon;
 
 /// When to search: a span back from today, or days typed as filters.
@@ -39,8 +40,8 @@ impl SearchDate {
         }
     }
 
-    pub fn title(self) -> String {
-        let day = |d: NaiveDate| d.format("%-d %b %Y").to_string();
+    pub fn title(self, style: DateStyle) -> String {
+        let day = |d: NaiveDate| dates::full_date(d, style);
         match self {
             SearchDate::AnyTime => "Any Time".into(),
             SearchDate::Today => "Today".into(),
@@ -361,7 +362,10 @@ mod tests {
             SearchDate::Range { after: NaiveDate::from_ymd_opt(2026, 4, 2), before: None }
         );
         let on = absorb_all("on:yesterday ", false).unwrap_or_else(|| panic!("absorbed"));
-        assert_eq!(on.refinements.date.title(), "6 Dec 2026");
+        let day_first = DateStyle { twelve_hour: false, month_first: false };
+        let month_first = DateStyle { twelve_hour: true, month_first: true };
+        assert_eq!(on.refinements.date.title(day_first), "6 Dec 2026");
+        assert_eq!(on.refinements.date.title(month_first), "Dec 6, 2026");
     }
 
     #[test]

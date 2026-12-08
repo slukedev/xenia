@@ -55,8 +55,10 @@ pub struct Nav {
     pub selected: Signal<Option<ConversationRef>>,
     /// Pages over the list in the compact stack, bottom to top.
     pub routes: Signal<Vec<Route>>,
-    /// The search palette (desktops).
+    /// The command palette (desktops, `mod+k`).
     pub palette: Signal<bool>,
+    /// GNOME's search bar under the header bar.
+    pub searching: Signal<bool>,
     /// Settings: their own window on the desktops, a page over the app on phones and tablets.
     pub settings: Signal<bool>,
     /// The archive shown in the regular layout's list column.
@@ -74,7 +76,7 @@ pub struct Nav {
     pub account_route: Signal<AccountRoute>,
     /// Asks before leaving this conversation.
     pub leaving: Signal<Option<ConversationSummary>>,
-    /// Find in the list takes the keyboard (Cmd F).
+    /// The search field in the window's chrome takes the keyboard (Search).
     pub find: Signal<u64>,
     /// The Windows pane shows icons only.
     pub pane_collapsed: Signal<bool>,
@@ -97,6 +99,7 @@ impl Nav {
             selected: signal(None),
             routes: signal(Vec::new()),
             palette: signal(false),
+            searching: signal(false),
             settings: signal(false),
             archive: signal(false),
             details: signal(false),
@@ -122,6 +125,29 @@ impl Nav {
             self.request.set(Some(Request::Show { conversation: conversation.clone(), event_id }));
         }
         self.open(conversation, compact);
+    }
+
+    /// Search, where the platform keeps it: the page pushed over the list (compact), GNOME's
+    /// search bar, or the field in the window's chrome (the Mac's toolbar, Windows' title bar).
+    pub fn search(&self, compact: bool) {
+        let gnome = untracked(crate::theme::platform) == crate::theme::Platform::Gnome;
+        if gnome {
+            if !self.searching.get_untracked() {
+                resize_columns();
+            }
+            self.searching.set(true);
+        } else if compact {
+            self.push(Route::Search);
+            return;
+        }
+        self.find.update(|n| *n += 1);
+    }
+
+    /// Closes GNOME's search bar, and the filter it set with it.
+    pub fn end_search(&self) {
+        resize_columns();
+        self.searching.set(false);
+        self.store.set_list_text("");
     }
 
     /// Asks the open conversation for `request` (Search in Conversation, Jump to Latest).
@@ -282,7 +308,8 @@ impl Nav {
     }
 }
 
-/// The next commit's column widths animate (instant with reduced motion).
+/// The next commit's layout animates: column widths, the search bar's room (instant with
+/// reduced motion).
 fn resize_columns() {
     if untracked(reduce_motion) {
         return;

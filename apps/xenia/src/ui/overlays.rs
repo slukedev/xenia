@@ -8,7 +8,7 @@ use nsh_core::prelude::*;
 
 use super::{ButtonVariant, Icon, IconSize, StyleIf, button, disclosure, icon};
 use crate::theme::{
-    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, color, corner, enter_motion,
+    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, cased, color, corner, enter_motion,
     motion_tokens, platform, tone, transition_ms,
 };
 
@@ -37,7 +37,9 @@ impl MenuEntry {
     }
 }
 
-fn entry_row(glyph: Option<Icon>, label: SharedString, destructive: bool) -> impl IntoElement {
+/// `cases`: a command's words, set as the platform cases them; a choice (a person, a mode) is
+/// shown as written.
+fn entry_row(glyph: Option<Icon>, label: SharedString, destructive: bool, cases: bool) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
@@ -45,7 +47,12 @@ fn entry_row(glyph: Option<Icon>, label: SharedString, destructive: bool) -> imp
         .flex_1()
         .text_color(move || if destructive { color(Role::Destructive) } else { color(Role::PopoverForeground) })
         .child(glyph.map(|g| icon(g, IconSize::Inline)))
-        .child(text(label).typeset(TextRole::Body).flex_1().number_of_lines(1))
+        .child(
+            text(move || if cases { SharedString::from(cased(&label)) } else { label.clone() })
+                .typeset(TextRole::Body)
+                .flex_1()
+                .number_of_lines(1),
+        )
 }
 
 // Menu items are component elements and submenu triggers are views; both take the same look.
@@ -93,7 +100,7 @@ fn entries(list: Vec<MenuEntry>) -> Vec<AnyElement> {
         .map(|entry| match entry {
             MenuEntry::Item { icon: glyph, label, destructive, disabled, run } => {
                 item_shell(menu_item().destructive(destructive).disabled(disabled).on_select(move || run()))
-                    .child(entry_row(glyph, label, destructive))
+                    .child(entry_row(glyph, label, destructive, true))
                     .into_element()
             }
             MenuEntry::Check { label, checked, toggle } => item_shell(
@@ -101,21 +108,21 @@ fn entries(list: Vec<MenuEntry>) -> Vec<AnyElement> {
                     .checked(move || checked())
                     .close_on_select(false)
                     .on_select(move || toggle())
-                    .indicator(view().text_color(tone(Role::Primary)).child(icon(Icon::Check, IconSize::Inline)))
+                    .indicator(view().text_color(tone(Role::AccentText)).child(icon(Icon::Check, IconSize::Inline)))
                     .indicator_style(|s| s.opacity(0.0).checked(|s| s.opacity(1.0))),
             )
-            .child(entry_row(None, label, false))
+            .child(entry_row(None, label, false, false))
             .into_element(),
             MenuEntry::Separator => menu_separator().h(px(1.0)).my_1().mx_2().bg(tone(Role::Separator)).into_element(),
             MenuEntry::Submenu { icon: glyph, label, entries: inner } => {
                 submenu()
-                    .trigger(view_shell(view()).child(entry_row(glyph, label.clone(), false)).child(
+                    .trigger(view_shell(view()).child(entry_row(glyph, label.clone(), false, true)).child(
                         view().text_color(tone(Role::MutedForeground)).child(icon(disclosure(), IconSize::Inline)),
                     ))
                     .back(
                         view_shell(view())
                             .child(icon(Icon::ChevronLeft, IconSize::Inline))
-                            .child(text(label).typeset(TextRole::Headline)),
+                            .child(text(SharedString::from(cased(&label))).typeset(TextRole::Headline)),
                     )
                     .children(entries(inner))
                     .into_element()
@@ -183,14 +190,15 @@ pub fn popover(trigger: impl IntoElement, content: impl IntoElement) -> impl Int
 }
 
 /// A bottom sheet titled `title`, open while `open` holds. On phones it has detents and a
-/// grabber; on the desktops it is a panel from the bottom of the window.
+/// grabber; on the desktops it is a panel from the bottom of the window. Android's is at most
+/// 640dp wide, centered.
 pub fn sheet(
     open: Signal<bool>,
     title: impl Into<SharedString>,
     content: impl Fn() -> AnyElement + 'static,
 ) -> impl IntoElement {
     let p = untracked(platform);
-    let title: SharedString = title.into();
+    let title: SharedString = cased(&title.into()).into();
     nsh_base::sheet()
         .open(move || Some(open.get()))
         .on_open_change(move |e: &SheetEvent| {
@@ -204,6 +212,8 @@ pub fn sheet(
             s.w(px(36.0)).h(px(5.0)).mt_2().self_center().rounded_full().bg(tone(Role::MutedForeground)).opacity(0.5)
         })
         .popup_style(move |s| {
+            // Material caps a bottom sheet at 640dp, centered on wide windows.
+            let s = if p == Platform::Android { s.max_w(px(640.0)).mx(auto()) } else { s };
             s.rounded_t(corner(RadiusRole::Sheet))
                 .bg(tone(if p == Platform::Ios { Role::GroupedBackground } else { Role::Popover }))
                 .text_color(tone(Role::PopoverForeground))
@@ -280,8 +290,8 @@ pub async fn confirm(
     let answer = alert_dialog()
         .title(title.into())
         .description(message.into())
-        .cancel("cancel", "Cancel")
-        .destructive("confirm", action.into())
+        .cancel("cancel", cased("Cancel"))
+        .destructive("confirm", cased(&action.into()))
         .show()
         .await;
     matches!(answer, Ok(r) if r.action.as_deref() == Some("confirm"))

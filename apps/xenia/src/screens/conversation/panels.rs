@@ -22,7 +22,8 @@ use crate::screens::accounts::copy as account_copy;
 use crate::screens::lists::copy;
 use crate::screens::security;
 use crate::theme::{
-    MotionDuration, Platform, Role, TextRole, Typeset, enter_motion, motion_tokens, person_index, platform, tone,
+    DateStyle, MotionDuration, Platform, Role, TextRole, Typeset, cased, dates, enter_motion, motion_tokens,
+    person_index, platform, tone,
 };
 use crate::ui::{
     AvatarSize, ButtonVariant, Icon, IconSize, avatar, button, empty_state, icon, icon_button, press_row, sheet,
@@ -177,11 +178,8 @@ fn take_held(id: u64) -> Option<HeldSend> {
 /// Room for a column beside the timeline: a wide desktop window, or a regular-width iPad or
 /// expanded Android window, where Details and the panels become a column instead of a sheet.
 pub fn roomy() -> bool {
-    if untracked(platform).is_mobile() {
-        horizontal_size_class() == SizeClass::Regular && window().width.0 >= 700.0
-    } else {
-        window().width.0 >= 900.0
-    }
+    let wide_enough = if untracked(platform).is_mobile() { 700.0 } else { 900.0 };
+    !crate::ui::is_compact() && window().width.0 >= wide_enough
 }
 
 /// The header's lock: on the desktops it opens the summary in a popover below it; on phones,
@@ -324,9 +322,10 @@ fn panel_body(ctx: &Ctx, which: Panel, panel: Signal<Option<Panel>>) -> AnyEleme
                 close();
                 go_to_mention(&target, &hit);
             });
+            // Under the panel's owner: the press comes from a branch that loading replaces.
             let reload = {
-                let (store, conversation) = (ctx.store, ctx.conversation.clone());
-                Rc::new(move || load_mentions(store, conversation.clone(), state))
+                let (store, conversation, owner) = (ctx.store, ctx.conversation.clone(), Owner::current());
+                Rc::new(move || owner.run(|| load_mentions(store, conversation.clone(), state)))
             };
             mentions_list(ctx.conversation.account_id.clone(), state, open, reload).into_element()
         }
@@ -388,7 +387,7 @@ fn replies(count: u32) -> String {
 }
 
 fn time(ms: i64) -> String {
-    copy::list_time(ms, untracked(locale_settings).hour_cycle.twelve_hour())
+    dates::list_time(ms, untracked(DateStyle::current))
 }
 
 /// The threads in `state`, most recently active first; `open` gets a thread's root.
@@ -435,7 +434,7 @@ pub fn threads_list(
                 .bind_motion(&fade)
                 .child(empty_state(
                     Icon::WarningCircle,
-                    "Couldn\u{2019}t Load Threads",
+                    cased("Couldn\u{2019}t Load Threads"),
                     Some(why.into()),
                     Some(
                         button()
@@ -452,7 +451,7 @@ pub fn threads_list(
             None => view()
                 .flex_1()
                 .bind_motion(&fade)
-                .child(empty_state(Icon::Thread, "No Threads", None, None))
+                .child(empty_state(Icon::Thread, cased("No Threads"), None, None))
                 .into_element(),
         })
     }))
@@ -516,7 +515,7 @@ fn thread_row(account: &xenia_core::AccountId, entry: ThreadEntry, open: Rc<dyn 
                         .child(
                             text(replies(entry.reply_count))
                                 .typeset_weight(TextRole::Footnote, FontWeight::SEMIBOLD)
-                                .text_color(tone(Role::Primary)),
+                                .text_color(tone(Role::AccentText)),
                         )
                         .child(latest.map(|l| {
                             text(format!("\u{b7} {l}"))
@@ -586,7 +585,7 @@ pub fn mentions_list(
                 .bind_motion(&fade)
                 .child(empty_state(
                     Icon::WarningCircle,
-                    "Couldn\u{2019}t Load Mentions",
+                    cased("Couldn\u{2019}t Load Mentions"),
                     Some(why.into()),
                     Some(
                         button()
@@ -600,7 +599,7 @@ pub fn mentions_list(
             MentionsState::Loaded(hits) if hits.is_empty() => view()
                 .flex_1()
                 .bind_motion(&fade)
-                .child(empty_state(Icon::At, "No Mentions", None, None))
+                .child(empty_state(Icon::At, cased("No Mentions"), None, None))
                 .into_element(),
             MentionsState::Loaded(hits) => {
                 scroll()
@@ -628,7 +627,10 @@ fn mention_row(account: &xenia_core::AccountId, hit: MentionHit, open: Rc<dyn Fn
         }
         for mark in &hit.preview {
             runs.push(if mark.is_match {
-                text(mark.text.clone()).font_weight(FontWeight::SEMIBOLD).text_color(tone(Role::Primary)).into_element()
+                text(mark.text.clone())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tone(Role::AccentText))
+                    .into_element()
             } else {
                 text(mark.text.clone()).into_element()
             });
@@ -683,7 +685,7 @@ fn mention_row(account: &xenia_core::AccountId, hit: MentionHit, open: Rc<dyn Fn
                         .gap_1()
                         .text_color(tone(Role::MutedForeground))
                         .child(icon(Icon::Thread, IconSize::Inline))
-                        .child(text("In a Thread").typeset(TextRole::Footnote))
+                        .child(text(cased("In a Thread")).typeset(TextRole::Footnote))
                 })),
         ),
     )
@@ -728,7 +730,7 @@ fn new_devices_sheet(ctx: &Ctx, hooks: Hooks) -> impl IntoElement {
             return;
         }
         let ctx = store_ctx.clone();
-        spawn(async move {
+        store_ctx.spawn(async move {
             match (held.send)().await {
                 Ok(()) => {}
                 Err(ActionError::Core(XeniaError::UndecidedDevices { identities })) => {

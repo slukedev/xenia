@@ -1,4 +1,4 @@
-//! What opens over the window: the search palette (wide windows), Settings where each dialect
+//! What opens over the window: the command palette, Settings where each dialect
 //! puts them (their own window on the desktops, a page over the app on phones and tablets), and
 //! the verification someone asked for.
 
@@ -9,10 +9,10 @@ use nsh_core::prelude::*;
 use super::{Nav, mounts};
 use crate::engine::AppStore;
 use crate::screens::{rooms, search};
-use crate::theme::platform;
+use crate::theme::{cased, platform};
 use crate::ui::{modal_page, palette_card};
 
-pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElement {
+pub fn surfaces(store: AppStore, nav: Nav) -> impl IntoElement {
     let mobile = untracked(platform).is_mobile();
     let mac = untracked(platform) == crate::theme::Platform::MacOs;
     let settings = if is_desktop() && !mobile {
@@ -22,7 +22,7 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
             .id("settings")
             .kind(WindowKind::Dialog)
             .parent("main")
-            .title("Settings")
+            .title(cased("Settings"))
             .default_size(size(px(if mac { 650.0 } else { 720.0 }), px(560.0)))
             .attributes(settings_window_attributes(mac))
             .restore_bounds(true)
@@ -33,7 +33,7 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
     } else {
         when(
             move || nav.settings.get(),
-            move || modal_page("Settings", mounts::settings(), move || nav.settings.set(false)),
+            move || modal_page(cased("Settings"), mounts::settings(), move || nav.settings.set(false)),
         )
         .into_element()
     };
@@ -44,7 +44,7 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
             .id("sign-in-again")
             .kind(WindowKind::Dialog)
             .parent("main")
-            .title("Sign In Again")
+            .title(cased("Sign In Again"))
             .default_size(size(px(460.0), px(520.0)))
             .open(move || nav.signing_in.with(Option::is_some))
             .on_open_change(move |e: &OpenChange| {
@@ -62,7 +62,7 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
             nav.signing_in.get().map(|id| {
                 untracked(move || {
                     let close = move || nav.signing_in.set(None);
-                    modal_page("Sign In Again", mounts::sign_in_again(id, close), close)
+                    modal_page(cased("Sign In Again"), mounts::sign_in_again(id, close), close)
                 })
             })
         })
@@ -73,7 +73,7 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
             .id("add-account")
             .kind(WindowKind::Dialog)
             .parent("main")
-            .title("Add Account")
+            .title(cased("Add Account"))
             .default_size(size(px(460.0), px(560.0)))
             .open(move || nav.adding_account.get())
             .on_open_change(move |e: &OpenChange| nav.adding_account.set(e.open))
@@ -86,7 +86,7 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
             move || nav.adding_account.get(),
             move || {
                 let close = move || nav.adding_account.set(false);
-                modal_page("Add Account", mounts::add_account(nav.account_route.get_untracked(), close), close)
+                modal_page(cased("Add Account"), mounts::add_account(nav.account_route.get_untracked(), close), close)
             },
         )
         .into_element()
@@ -98,7 +98,7 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
             .id("browse-rooms")
             .kind(WindowKind::Dialog)
             .parent("main")
-            .title("Browse Rooms")
+            .title(cased("Browse Rooms"))
             .default_size(size(px(520.0), px(600.0)))
             .restore_bounds(true)
             .open(move || nav.browsing.with(Option::is_some))
@@ -117,7 +117,7 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
             nav.browsing.get().map(|from| {
                 untracked(move || {
                     let close = move || nav.browsing.set(None);
-                    modal_page("Browse Rooms", rooms::browse_rooms(from, close), close)
+                    modal_page(cased("Browse Rooms"), rooms::browse_rooms(from, close), close)
                 })
             })
         })
@@ -135,9 +135,10 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
         .child(browse)
         .child(compose)
         .child(when(
-            move || nav.palette.get() && !compact.get(),
+            move || nav.palette.get(),
             move || {
-                palette_card("Search", search::palette(move || nav.palette.set(false)), move || nav.palette.set(false))
+                let close = move || nav.palette.set(false);
+                palette_card("Commands", search::command_palette_panel(close), close)
             },
         ))
         .child(settings)

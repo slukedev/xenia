@@ -9,7 +9,7 @@ use xenia_core::{AccountId, ConversationRef, DirectoryRoom, XeniaError};
 
 use crate::engine::{AppStore, AvatarSource, Latest, Reply, app_store};
 use crate::shell::nav;
-use crate::theme::{Role, TextRole, Typeset, metrics, person_index, platform, tone};
+use crate::theme::{Role, TextRole, Typeset, cased, metrics, person_index, platform, tone};
 use crate::ui::{
     AvatarKind, AvatarSize, ButtonVariant, Icon, IconSize, Size, avatar, button, empty_state, icon, press_row,
     search_field, select, spinner,
@@ -70,6 +70,8 @@ struct Browse {
     joining: Signal<Vec<String>>,
     latest: Latest,
     wait: Stored<Option<Spawned<()>>>,
+    /// The screen's: Try Again sits in a branch that loading replaces.
+    owner: Owner,
 }
 
 impl Browse {
@@ -82,7 +84,7 @@ impl Browse {
         self.loading.set(true);
         self.failed.set(false);
         let this = *self;
-        let wait = spawn(async move {
+        let wait = crate::engine::spawn_in(self.owner, async move {
             if debounce {
                 timer(DEBOUNCE).await;
             }
@@ -149,6 +151,7 @@ pub fn browse_rooms(from: Option<AccountId>, on_close: impl Fn() + Clone + 'stat
         joining: signal(Vec::new()),
         latest: Latest::new(),
         wait: stored(None),
+        owner: Owner::current(),
     };
     browse.load(false);
     let margin = untracked(metrics).margin;
@@ -161,7 +164,7 @@ pub fn browse_rooms(from: Option<AccountId>, on_close: impl Fn() + Clone + 'stat
             .collect();
         let ids = accounts.clone();
         select(
-            "Account",
+            cased("Account"),
             items,
             move || browse.account.get().map(|a| SharedString::from(a.to_string())),
             move |value: Option<SharedString>| {
@@ -180,7 +183,7 @@ pub fn browse_rooms(from: Option<AccountId>, on_close: impl Fn() + Clone + 'stat
         .test_id("browse-rooms")
         .child(view().px(px(margin)).py_2().gap_2().child(picker).child((!none).then(|| {
             search_field(
-                "Search Rooms",
+                cased("Search Rooms"),
                 move || browse.query.get(),
                 move |q| {
                     browse.query.set(q);
@@ -189,7 +192,7 @@ pub fn browse_rooms(from: Option<AccountId>, on_close: impl Fn() + Clone + 'stat
             )
         })))
         .child(if none {
-            empty_state(Icon::Globe, "No Public Rooms", None, None).into_element()
+            empty_state(Icon::Globe, cased("No Public Rooms"), None, None).into_element()
         } else {
             results(browse, on_close).into_element()
         })
@@ -315,7 +318,7 @@ fn room_row(browse: Browse, room: DirectoryRoom, on_close: impl Fn() + Clone + '
         })
         .into_element()
     } else {
-        text("Invite Only").typeset(TextRole::Footnote).text_color(tone(Role::MutedForeground)).into_element()
+        text(cased("Invite Only")).typeset(TextRole::Footnote).text_color(tone(Role::MutedForeground)).into_element()
     };
     let chosen = room.clone();
     let press_target = address.clone();
@@ -375,11 +378,11 @@ fn placeholder(browse: Browse) -> impl IntoElement {
                     .variant(ButtonVariant::Secondary)
                     .on_press(move || browse.load(false))
                     .into_element();
-                empty_state(Icon::Warning, "Can\u{2019}t Load Rooms", None, Some(retry)).into_element()
+                empty_state(Icon::Warning, cased("Can\u{2019}t Load Rooms"), None, Some(retry)).into_element()
             } else if loading {
                 view().flex_1().items_center().justify_center().child(spinner(IconSize::Bar)).into_element()
             } else if empty {
-                empty_state(Icon::Globe, "No Public Rooms", None, None).into_element()
+                empty_state(Icon::Globe, cased("No Public Rooms"), None, None).into_element()
             } else {
                 return None;
             };

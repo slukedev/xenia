@@ -10,7 +10,7 @@ use super::copy;
 use super::create::valid_link;
 use super::sign_in::{form_column, network_tile};
 use crate::engine::app_store;
-use crate::theme::{Role, TextRole, Typeset, tone};
+use crate::theme::{Role, TextRole, Typeset, cased, tone};
 use crate::ui::{
     ButtonVariant, FieldContent, Icon, Size, SkeletonShape, button, qr_code, skeleton, status_line, text_field,
 };
@@ -46,9 +46,9 @@ pub fn invitation_form(open: Rc<dyn Fn(String)>) -> impl IntoElement {
             .gap_3()
             .pb_2()
             .child(network_tile(xenia_core::Network::Xmpp, 56.0))
-            .child(text("Use Invitation").typeset(TextRole::Title).role(AccessibilityRole::Header))
+            .child(text(cased("Use Invitation")).typeset(TextRole::Title).role(AccessibilityRole::Header))
             .into_element(),
-        text_field("Invitation Link")
+        text_field(cased("Invitation Link"))
             .placeholder("xmpp:name@example.org")
             .content(FieldContent::Code)
             .error(move || problem.get())
@@ -103,12 +103,14 @@ pub fn contact_code(account: AccountId) -> impl IntoElement {
     let link: Signal<Option<Result<String, SharedString>>> = signal(None);
     let copied = signal(false);
     let reset: Stored<Option<Spawned<()>>> = stored(None);
+    // Try Again sits in the branch that clearing the link replaces.
+    let owner = Owner::current();
     let load = {
         let account = account.clone();
         move || {
             link.set(None);
             let reply = store.contact_link(account.clone());
-            spawn(async move {
+            crate::engine::spawn_in(owner, async move {
                 link.set(Some(reply.await.map_err(|e| SharedString::from(copy::error(&e)))));
             });
         }
@@ -135,7 +137,7 @@ pub fn contact_code(account: AccountId) -> impl IntoElement {
                 Some(Err(message)) => view()
                     .gap_3()
                     .items_center()
-                    .child(text("Couldn’t Make Your Code").typeset(TextRole::Headline))
+                    .child(text(cased("Couldn’t Make Your Code")).typeset(TextRole::Headline))
                     .child(status_line(Icon::WarningCircle, Role::Destructive, move || message.clone()))
                     .child(button().label(SharedString::from("Try Again")).variant(ButtonVariant::Secondary).on_press(
                         {

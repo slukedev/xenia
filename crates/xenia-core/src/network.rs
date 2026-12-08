@@ -20,7 +20,10 @@ use crate::{
     ids::{AccountId, Network},
     media::LinkPreview,
     mentions::MentionHit,
-    models::{Account, ConnectionState, ConversationSummary, Member, NotificationMode, Person, Scope, SessionState},
+    models::{
+        Account, ConnectionState, ConversationSummary, Member, NotificationMode, Person, RoomPowers, Scope,
+        SessionState,
+    },
     notifications::IncomingMessage,
     search::{MessageHit, SearchCoverage, SearchFilters},
     text::{ComposedMessage, EditableText},
@@ -226,6 +229,10 @@ pub(crate) trait NetworkAccount: Send + Sync {
     /// Joined and invited members as this device already knows them, without asking the
     /// server; `None` when it doesn't know them yet.
     async fn known_members(&self, _id: String) -> Option<Vec<Member>> {
+        None
+    }
+    /// What I may change in the room; `None` where the network has no such rules.
+    async fn my_powers(&self, _id: String) -> Option<RoomPowers> {
         None
     }
     async fn load_draft(&self, id: String, thread_root: Option<String>) -> Option<String>;

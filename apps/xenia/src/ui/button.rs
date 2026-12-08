@@ -5,8 +5,8 @@ use nsh_core::prelude::*;
 
 use super::{Icon, IconSize, Size, focus_ring, icon, spinner, target_slop};
 use crate::theme::{
-    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, color, corner, metrics, motion_tokens,
-    platform,
+    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, cased, color, corner, metrics,
+    motion_tokens, platform,
 };
 
 /// What a button does in its place.
@@ -43,7 +43,7 @@ impl ButtonVariant {
             ButtonVariant::Secondary | ButtonVariant::Glass => color(Role::SecondaryForeground),
             ButtonVariant::Destructive => color(Role::DestructiveForeground),
             ButtonVariant::Plain => match platform() {
-                Platform::Ios | Platform::Android => color(Role::Primary),
+                Platform::Ios | Platform::Android => color(Role::AccentText),
                 _ => color(Role::Foreground),
             },
         }
@@ -122,7 +122,7 @@ pub fn Button(props: ButtonProps, cx: Scope<ButtonEvent>) -> impl IntoElement {
     nsh_base::button()
         .disabled(move || props.disabled.get() || props.loading.get())
         .busy(props.loading)
-        .accessibility_label(move || props.accessibility_label.get().or(props.label.get()))
+        .accessibility_label(move || props.accessibility_label.get().or(shown_label(&props.label)))
         .hit_slop(move || target_slop(height()))
         .on_press(move || cx.emit(ButtonEvent::Press))
         .flex_row()
@@ -169,8 +169,17 @@ pub fn Button(props: ButtonProps, cx: Scope<ButtonEvent>) -> impl IntoElement {
         .child(leading())
         .child(when(
             move || props.label.get().is_some(),
-            move || text(move || props.label.get().unwrap_or_default()).typeset_weight(role, weight).number_of_lines(1),
+            move || {
+                text(move || shown_label(&props.label).unwrap_or_default())
+                    .typeset_weight(role, weight)
+                    .number_of_lines(1)
+            },
         ))
+}
+
+/// The label as the platform cases a button's words.
+fn shown_label(label: &Prop<Option<SharedString>>) -> Option<SharedString> {
+    label.get().map(|l| cased(&l).into())
 }
 
 /// An icon-only button: plain, with the dialect's minimum target, named for screen readers.
