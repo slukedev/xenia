@@ -52,6 +52,17 @@ pub fn content(store: AppStore) -> impl IntoElement {
     }))
 }
 
+/// Below this width a desktop window is one stack: the list and a conversation of at least
+/// [`MIN_CONVERSATION`] don't fit side by side.
+const STACK_BELOW: f32 = 720.0;
+/// The narrowest a conversation column gets beside the list.
+pub const MIN_CONVERSATION: f32 = 360.0;
+
+/// Whether the window shows one stack (phones, narrow windows) rather than columns.
+pub fn is_compact() -> bool {
+    horizontal_size_class() == SizeClass::Compact || (is_desktop() && window().width.0 < STACK_BELOW)
+}
+
 /// The shell with its lists, columns or stack, menus and surfaces.
 fn shell(store: AppStore) -> impl IntoElement {
     let nav = Nav::new(store);
@@ -59,9 +70,9 @@ fn shell(store: AppStore) -> impl IntoElement {
     commands::install(store, nav);
     #[cfg(debug_assertions)]
     open_requested(store, nav);
-    let compact = computed(|| horizontal_size_class() == SizeClass::Compact);
+    let compact = computed(is_compact);
     crate::integrations::on_request(move |request| match request {
-        Request::Open { conversation, .. } => nav.open(conversation, compact.get_untracked()),
+        Request::Open { conversation, event_id } => nav.open_message(conversation, event_id, compact.get_untracked()),
         Request::NewMessage => nav.new_message(),
         Request::AddAccount => nav.add_account(AccountRoute::Choose),
         Request::CreateAccount { server, invitation } => nav.add_account(AccountRoute::Create { server, invitation }),
@@ -138,7 +149,7 @@ fn open_requested(store: AppStore, nav: Nav) {
             && !done.replace(true)
         {
             untracked(|| {
-                let compact = horizontal_size_class() == SizeClass::Compact;
+                let compact = is_compact();
                 nav.open(conversation.clone(), compact);
                 if details {
                     if compact {

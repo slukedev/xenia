@@ -233,8 +233,11 @@ Write one per screen before its code; verify each line in the running app.
 
 ## Shell, lists and search
 
-Structure per size class (`horizontal_size_class()`): compact is one stack on every platform (the list, then the
-conversation pushed over it); regular shows the dialect's columns. A window resized across 600pt keeps what is open:
+Structure per size class (`shell::is_compact()`: the compact size class, or a desktop window under 720pt): compact
+is one stack on every platform (the list, then the conversation pushed over it); regular shows the dialect's
+columns. A conversation keeps at least 360pt beside the list; the Mac, GNOME and iPad sidebar steps aside below
+1000pt (Show Sidebar brings it back), and the Windows pane folds to icons below 1000pt and while the inspector is
+open. Headers at the top of a desktop window (the narrow stack's) keep clear of the window controls. A window resized across 600pt keeps what is open:
 the selection and the routes live in `shell::Nav`, outside the layout that shows them.
 
 | Dialect | Regular | Compact |
@@ -249,8 +252,19 @@ Search: a command palette over the window on the desktops (`mod+k`), a pushed se
 opens search too: its People results start a direct chat. Settings open in a window of their own on the desktops
 (`mod+,`) and as a page over the app on phones (iOS page sheet, full screen elsewhere).
 
+Search in Conversation (`mod+f`, or the magnifier in the phone header) opens a panel beside the timeline on wide
+windows and over it elsewhere: a field that turns `from:`, `has:`, `@me`, `before:` and `after:` into chips, the
+From, Mentions, Type and Date chips, results walked with the arrow keys, each jumping the timeline to its message
+(loaded around it when it isn't). Browse Rooms (`shift+mod+b`) is a window of its own on the desktops and a page on
+phones. Pins are a grid of large photos above the list on iOS and macOS (dragged or moved with Move Left and Move
+Right); Android, Windows and GNOME keep them as the first rows. By Account pages the list column on wide windows too,
+replacing the sidebar as on the Mac, under a tab bar whose tabs carry unread counts (and Search, on phones).
+
 Keys: the menu bar carries them on macOS and Windows; on Linux they are bound directly. `mod` is Command on Apple
-keyboards and Control elsewhere: `mod+n` New Message, `mod+k` and `mod+f` search, `mod+,` Settings, `mod+1` to `mod+9`
+keyboards and Control elsewhere: `mod+n` New Message, `mod+k` Search Everything, `mod+f` Search in Conversation,
+`alt+mod+f` Find in List, `alt+mod+down` Jump to Latest, `mod+t` Tapback, `shift+mod+t` Show All Threads,
+`shift+mod+m` Show Mentions, `shift+mod+b` Browse Rooms, `mod+0` the main window (Mac), the arrow keys and Return in
+the focused list, `mod+,` Settings, `mod+1` to `mod+9`
 the sidebar's sources, `shift+mod+u` read or unread, `shift+mod+k` mark all read, `mod+i` details, `ctrl+tab` and
 `ctrl+shift+tab` next and previous conversation, and the sidebar on `ctrl+mod+s` (Mac) or `f9` (elsewhere).
 
@@ -268,6 +282,10 @@ the sidebar's sources, `shift+mod+u` read or unread, `shift+mod+k` mark all read
 | Settings | desktop: a window of its own (the system's); phones: page rises 24pt and fades in | `slow` | fade |
 | Tab bar (By Account) selection | selected tab's fill and label color move | `base` | swap |
 | Account pages swipe | paged scroll follows the finger, snaps with velocity | native paging | native |
+| Tab unread count changes | count badge pops (scale 0.6 to 1) and its number rolls | `fast`, enter easing | swap |
+| Sidebar steps aside on a narrowing window | column widths animate with `animate_layout` | `base`, ease in-out | jump |
+| Browse Rooms | desktop: a window of its own; phones: page rises 24pt and fades in | `slow` | fade |
+| Jump to a message (search hit, link) | timeline remounts around it and fades in | `base` fade | fade |
 
 ### Inventory: conversation lists
 
@@ -284,6 +302,9 @@ the sidebar's sources, `shift+mod+u` read or unread, `shift+mod+k` mark all read
 | Category button selected | the chosen capsule widens and shows its name, others shrink to icons | `base`, move easing | jump |
 | Connection notice | banner fades and rises 4pt; leaves faster | `base` in, `fast` out | fade |
 | Archive / leave / mark read from a menu | row leaves at once (pending change), comes back if the server refuses | native list | instant |
+| Pin tile press / selection (iOS, macOS grid) | press dims to 0.7; the selection ring's color moves | `base`, move easing | swap |
+| Pin tile dragged | tile follows the finger at 1.08 scale, others keep their places; on release it eases home and the grid reorders | `base`, move easing; selection haptic | moves without scale |
+| Arrow keys in the list | selection fill moves row to row; detail cross-fades | `instant` fill, `base` fade | swap |
 
 ### Inventory: search
 
@@ -294,6 +315,11 @@ the sidebar's sources, `shift+mod+u` read or unread, `shift+mod+k` mark all read
 | Highlight moves (palette) | row focus fill | `instant` | swap |
 | Clear | field empties, results return to suggestions | `base` fade | instant |
 | Palette open / close | as dialogs | `slow` in, `base` out | fade |
+| Search in Conversation opens | wide: the panel fades in beside the timeline; narrow: rises 16pt over it | `slow`, enter easing | fade |
+| Filter chip on / off | chip fill and ink move to the accent | `base`, move easing; selection haptic on phones | swap |
+| Result selected (arrows, press) | selection fill moves; the timeline jumps to the message | `instant` | swap |
+| Search Older Messages | button swaps for the spinner, results append | `base` fade | instant |
+| Browse Rooms joining | Join swaps for a spinner, then the room opens | `base` | swap |
 
 ## Accounts, settings and security
 
@@ -312,7 +338,8 @@ thread) and says who you are about to send your password to.
 
 | Change | Tool | Tokens | Reduce motion |
 |---|---|---|---|
-| Welcome appears | logo, title and button enter in a capped stagger, rising 8pt | `slower`, enter easing | fade |
+| Welcome appears | app icon, title and button enter in a capped stagger, rising 8pt; phones pin the button to the bottom safe area, desktops shrink the window to 480x360 (fixed) and give it back after | `slower`, enter easing | fade |
+| Use Invitation with a contact code | the flow closes; the link's question opens over the app | platform pop, dialog `slow` | fade |
 | Choose a network | page pushes (stack) or the form replaces the chooser | platform push; `base` cross-fade | fade |
 | Server check runs | spinner fades in after the debounce, in the status glyph's place | `base` | spinner |
 | Server check answers | glyph swaps (spinner to check or warning), message fades and rises 4pt | `base`, glyph swap | swap |
@@ -334,6 +361,15 @@ thread) and says who you are about to send your password to.
 | Reorder accounts | dragged row lifts (shadow, 1.02), others make room with `animate_layout`; on phones Move Up / Down in the row menu | `base`, structure spring | jump |
 | Account removed | confirmation dialog, then the page pops and the row leaves | `slow` dialog, platform pop | fade |
 | Category added / deleted | row enters / leaves with `animate_layout` | `base` | jump |
+| Settings narrower than 640pt | Windows' nav pane narrows to glyphs (260 to 56pt), GNOME's switcher moves to a bottom bar | `base`, move easing | jump |
+| Profile photo chosen / removed | scrim and spinner fade in over the avatar, then the new picture cross-fades in | `base` | fade |
+| Keyword added / removed | row enters / leaves at once (optimistic); comes back with an error line if the server refused | `base` | swap |
+| Unblock | button shows its spinner, then the row leaves; the count on the phones' row updates | `base` | swap |
+| Clear Photos and Files | button spinner, then its label swaps to Cleared with a check; success haptic | `base` glyph swap | swap |
+| Show Link Previews off | the encrypted-previews switch leaves its group | `base` | jump |
+| Match Account Color off | the swatch row enters under the switch | `base` | jump |
+| Send To (sharing in) | page rises over the app; choosing a conversation moves the check, selection haptic; Send shows its spinner, then a toast and the page closes | `slow`, `base` | fade |
+| Link question appears | dialog card rises; its main button is disabled for 0.5s, and links that arrive in the first second are ignored | `slow`; 500ms arm | fade |
 | Copied (recovery key, contact link) | label swaps to Copied with a check, swaps back after 2s | `base` glyph swap | swap |
 
 ### Inventory: security
@@ -380,7 +416,45 @@ are an inspector at 900pt and wider on the desktops, a sheet elsewhere; the shel
 | Media viewer | dark backdrop fades, the image rises from 0.97 | `slow` | fade |
 | Inspector shows / hides | pane slides in from the trailing edge, timeline narrows | `base`, move easing | jump |
 | Delete / leave / encryption confirms | `ui` dialog | `slow` | fade |
+| Swipe to reply (phones) | bubble follows the finger to the right, a reply arrow shows behind it; past 64pt it replies on release with a light impact, then springs back | pan, playful spring | no follow, reply on release |
+| Double click or double tap | the message lifts into the Tapback menu | as Message menu | fade |
+| More Reactions | the emoji picker rises as a sheet on phones, a lifted card on the desktops | `slow`, enter easing | fade |
+| Poll results | each answer's bar grows from the leading edge to its share | `slow`, move easing | jump |
+| Link preview card | the card fades in under the text when the preview arrives; the row does not jump again | `base` | appears |
+| Time on tap (Android) or hover (Windows, GNOME) | the time fades in beside the bubble | `fast` | appears |
+| Media viewer stepping | arrows or side buttons cross-fade to the next item; on phones the image follows a horizontal swipe and settles with a spring | `base`, standard spring | swap |
+| Highlighted message | Selection wash fades in and out on the bubble | `slow` | swap |
+| System event summary | the collapsed line expands to each change on press | layout | same |
 | Reduced motion | every row above falls back to its last column; no scroll animation | | |
+
+### Inventory: details, panels and devices
+
+| Change | Tool | Tokens | Reduce motion |
+|---|---|---|---|
+| Details opens | inspector column slides in (wide desktop, regular iPad, expanded Android); sheet elsewhere; phones push the page | `slow`, enter easing | fade |
+| Encryption page inside Details | slides over the kept main page from 24pt; Back returns at once | `base` | fade |
+| Quick action pressed | Pressed wash and press scale; Mute/Unmute and Pin/Unpin glyph and word swap; selection haptic on phones | `instant`, `fast` | wash only |
+| Notifications picked | iOS menu picker (secondary value, up-down chevron) grows from its trigger; select popup elsewhere; footer text swaps | `slow` in, `base` out | fade |
+| Topic More | the two-line clamp opens to the full topic | none | same |
+| Members Show All | rows append below; list keeps its place | none | same |
+| Rename, Edit Topic, password | dialog card rises 8pt from 0.97; action shows a spinner while it goes; error line fades in | `slow` | fade |
+| Add People | sheet; tokens grow in as in New Message; spinner beside To after the 250ms pause | `fast`, `slow` | fade |
+| Block / Unblock | confirmation dialog; row label swaps at once, restored with a toast if it fails | `base` | swap |
+| Threads / Mentions panel | trailing pane slides in over the inspector's place (wide); 75% sheet elsewhere; spinner after 400ms for mentions | `slow` | fade |
+| Lock pressed | desktop popover grows from the lock; phones open the Encryption sheet | `slow` in, `base` out | fade |
+| New devices held a send | sheet rises; each device's buttons swap for a badge as it is decided; the send goes when all are decided | `slow`, `base` | fade |
+| Device renamed, signed out | dialog with spinner; the row leaves the list as the core updates it | `base` | instant |
+| Reset Encryption | facts page; after the reset the hero glyph swaps to Verified and the key card enters rising 8pt; success haptic | `base`, `slower` | fade |
+| Verify-device notice | banner enters with the list; Not Now removes it at once | `base` | instant |
+
+### Entry points for the shell (details, panels, security)
+
+- `screens::conversation::panels::show_threads(ctx: &Ctx)` and `show_mentions(ctx: &Ctx)`: open the panel over `ctx`'s screen.
+- `screens::conversation::panels::show_threads_for(conversation: &ConversationRef) -> bool`, `show_mentions_for(..) -> bool`, `show_find_for(..) -> bool`, `show_encryption(..) -> bool`: the same for the open screen of a conversation (shell commands Shift Cmd T, Shift Cmd M, the phone header's lock); false when it isn't open.
+- `screens::conversation::panels::hold_send(ctx: &Ctx, held: HeldSend)`: the composer's hook when a send fails with `UndecidedDevices`.
+- `screens::conversation::panels::roomy() -> bool`: whether Details and the panels are a column rather than a sheet.
+- `screens::conversation::conversation_details(conversation)` and `conversation_details_then(conversation, back: Rc<dyn Fn()>)`: the pushed phone page; `back` pops it before a quick action opens over the conversation.
+- `screens::security::verify_device_notice(store: AppStore) -> impl IntoElement`: renders nothing unless this device needs verifying.
 
 ## New Message
 

@@ -7,7 +7,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::StreamExt;
@@ -101,6 +101,39 @@ pub(crate) struct Shared {
     first_outcome: Mutex<Vec<oneshot::Sender<Result<()>>>>,
     bound: Mutex<Option<FullJid>>,
     inbound: mpsc::Sender<Inbound>,
+    stability: Mutex<Stability>,
+}
+
+/// How long a connection must stay up before its drop counts as a fresh start rather than one
+/// more failed attempt (a server that kicks us right after binding, e.g. a resource conflict).
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
+/// Backoff that lasts across connections, so short-lived ones keep backing off.
+#[derive(Debug, Default)]
+struct Stability {
+    attempt: u32,
+    connected_at: Option<Instant>,
+}
+
+impl Stability {
+    /// Called when the stream asks for a new connection: the delay before trying, if the last
+    /// one didn't stay up long enough.
+    fn on_drop(&mut self, now: Instant, max: Duration) -> Option<Duration> {
+        match self.connected_at.take() {
+            Some(at) if now.saturating_duration_since(at) >= STABLE_AFTER => {
+                self.attempt = 0;
+                None
+            }
+            Some(_) => Some(self.next_delay(max)),
+            None => None,
+        }
+    }
+
+    fn next_delay(&mut self, max: Duration) -> Duration {
+        let delay = backoff(self.attempt, max);
+        self.attempt = self.attempt.saturating_add(1);
+        delay
+    }
 }
 
 /// The account's connection. Cheap to clone.
@@ -139,6 +172,7 @@ impl Link {
             first_outcome: Mutex::new(Vec::new()),
             bound: Mutex::new(None),
             inbound,
+            stability: Mutex::new(Stability::default()),
         })))
     }
 
@@ -211,10 +245,13 @@ impl Link {
         }
         self.fail_pending(XmppError::NotConnected);
         *lock(&self.0.bound) = None;
+        *lock(&self.0.stability) = Stability::default();
         self.set_state(ConnectionState::Disconnected);
     }
 
     fn cut_transport(&self) {
+        // We cut it ourselves (pause, network change): reconnecting isn't a sign of a bad server.
+        lock(&self.0.stability).connected_at = None;
         let token = std::mem::take(&mut *lock(&self.0.kill));
         token.cancel();
     }
@@ -469,7 +506,24 @@ async fn wait_for_poke(
 /// Makes one new connection for the stanza stream, retrying until it works, the stream is
 /// gone, or a failure needs the person.
 async fn reconnect(shared: Weak<Shared>, mut slot: oneshot::Sender<tokio_xmpp::stanzastream::Connection>) {
-    let mut attempt = 0u32;
+    if let Some(link) = shared.upgrade().map(Link) {
+        let max = link.0.config.timeouts.max_backoff;
+        let delay = lock(&link.0.stability).on_drop(Instant::now(), max);
+        if let Some(delay) = delay {
+            tracing::info!(?delay, "connection dropped soon after connecting, backing off");
+            let mut control = link.0.control.subscribe();
+            let poke_before = control.borrow().poke;
+            if !control.borrow().paused {
+                let error = XmppError::unreachable("the server ended the session");
+                link.set_state(ConnectionState::WaitingToRetry { retry_in: delay, error });
+            }
+            drop(link);
+            if !wait_for_poke(&mut control, &mut slot, Some(delay), poke_before).await {
+                slot.closed().await;
+                return;
+            }
+        }
+    }
     loop {
         let Some(link) = shared.upgrade().map(Link) else {
             slot.closed().await;
@@ -529,22 +583,20 @@ async fn reconnect(shared: Weak<Shared>, mut slot: oneshot::Sender<tokio_xmpp::s
                     // Paused while connecting: this one is dropped, the stream will ask again.
                     continue;
                 }
-                if slot.send(connection).is_err() {
-                    return;
-                }
+                lock(&link.0.stability).connected_at = Some(Instant::now());
+                let _ = slot.send(connection);
                 return;
             }
             Err(error) => {
-                tracing::info!(%error, attempt, "connection attempt failed");
+                tracing::info!(%error, "connection attempt failed");
                 // The state first: whoever waits for this attempt reads it next.
                 let delay = if error.is_fatal_for_connection() {
                     link.set_state(ConnectionState::Failed(error.clone()));
-                    attempt = 0;
+                    lock(&link.0.stability).attempt = 0;
                     None
                 } else {
-                    let delay = backoff(attempt, link.0.config.timeouts.max_backoff);
+                    let delay = lock(&link.0.stability).next_delay(link.0.config.timeouts.max_backoff);
                     link.set_state(ConnectionState::WaitingToRetry { retry_in: delay, error: error.clone() });
-                    attempt = attempt.saturating_add(1);
                     Some(delay)
                 };
                 link.report_first(Err(error));
@@ -654,5 +706,23 @@ mod tests {
         assert!(backoff(3, max) >= Duration::from_secs(8));
         assert!(backoff(30, max) <= Duration::from_secs(90));
         assert!(backoff(30, max) >= max);
+    }
+
+    #[test]
+    fn short_lived_connections_keep_backing_off() {
+        let max = Duration::from_secs(60);
+        let start = Instant::now();
+        let mut stability = Stability::default();
+        assert_eq!(stability.on_drop(start, max), None, "the first connect waits for nothing");
+        let mut previous = Duration::ZERO;
+        for n in 0..5 {
+            stability.connected_at = Some(start);
+            let delay = stability.on_drop(start + Duration::from_secs(1), max).expect("kicked soon after connecting");
+            assert!(delay >= Duration::from_secs(1 << n) && delay > previous.mul_f64(0.6));
+            previous = delay;
+        }
+        stability.connected_at = Some(start);
+        assert_eq!(stability.on_drop(start + STABLE_AFTER, max), None, "a stable connection starts over");
+        assert_eq!(stability.attempt, 0);
     }
 }

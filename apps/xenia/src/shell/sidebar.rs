@@ -29,13 +29,29 @@ fn item(
     title: String,
     collapsed: bool,
 ) -> AnyElement {
+    counted_item(store, nav, page, glyph, tint, title, collapsed, true)
+}
+
+/// [`item`]; without `counts` the row shows no unread count, as a parent whose Chats and Rooms
+/// under it count them.
+#[allow(clippy::too_many_arguments)]
+fn counted_item(
+    store: AppStore,
+    nav: Nav,
+    page: Page,
+    glyph: Icon,
+    tint: ItemTint,
+    title: String,
+    collapsed: bool,
+    counts: bool,
+) -> AnyElement {
     let counted = page.clone();
     let chosen = page.clone();
     sidebar_item(
         glyph,
         tint,
         title,
-        move || unread(store, &counted),
+        move || if counts { unread(store, &counted) } else { 0 },
         move || nav.page.with(|p| *p == chosen) && !nav.archive.get(),
         collapsed,
         move || nav.show(page.clone()),
@@ -68,7 +84,8 @@ pub fn items(store: AppStore, nav: Nav, collapsed: bool) -> impl IntoElement {
             untracked(move || {
                 let mut out = Vec::new();
                 let several = accounts.len() > 1;
-                out.push(item(
+                let leaves = !several && !collapsed && !accounts.is_empty();
+                out.push(counted_item(
                     store,
                     nav,
                     Page::all(),
@@ -76,6 +93,7 @@ pub fn items(store: AppStore, nav: Nav, collapsed: bool) -> impl IntoElement {
                     ItemTint::Accent,
                     "All Messages".into(),
                     collapsed,
+                    !leaves,
                 ));
                 if !several
                     && !collapsed
@@ -110,13 +128,14 @@ pub fn items(store: AppStore, nav: Nav, collapsed: bool) -> impl IntoElement {
                     }
                     for (id, title, symbol, color) in accounts {
                         let page = Page { source: ListSource::Account(id.clone()), kind: None };
-                        out.push(item(
+                        out.push(counted_item(
                             store,
                             nav,
                             page,
                             Icon::from_symbol(&symbol),
                             ItemTint::Person(color as usize),
                             title,
+                            collapsed,
                             collapsed,
                         ));
                         if !collapsed {

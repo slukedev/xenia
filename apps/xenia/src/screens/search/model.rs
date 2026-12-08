@@ -3,7 +3,9 @@
 //! thread; a pause in typing starts the slower parts, and an answer to an older query is
 //! dropped.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nsh_core::prelude::*;
 use xenia_core::{
@@ -28,6 +30,13 @@ pub struct FoundPerson {
     pub person: Person,
 }
 
+/// A room a server's public directory lists, with the account whose server it is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoundRoom {
+    pub account: AccountId,
+    pub room: xenia_core::DirectoryRoom,
+}
+
 /// What a search has found so far.
 #[derive(Clone, Copy)]
 pub struct SearchModel {
@@ -36,6 +45,7 @@ pub struct SearchModel {
     pub conversations: Signal<Vec<ConversationSummary>>,
     pub people: Signal<Vec<FoundPerson>>,
     pub messages: Signal<Vec<MessageHit>>,
+    pub rooms: Signal<Vec<FoundRoom>>,
     pub searching_people: Signal<bool>,
     pub searching_messages: Signal<bool>,
     /// The message search has run long enough to show that it is.
@@ -43,11 +53,14 @@ pub struct SearchModel {
     pub messages_failed: Signal<bool>,
     names: Latest,
     directory: Latest,
+    public: Latest,
     found: Latest,
     /// The pause before the slower searches, and the delay before the spinner.
     waits: Stored<Vec<Spawned<()>>>,
     /// The open message search, cancelled when the words change.
     open: Stored<Option<Arc<MessageSearch>>>,
+    /// Stops the running job when the words change, while it is still gathering.
+    job: Stored<Arc<Stopper>>,
 }
 
 impl SearchModel {
@@ -61,15 +74,18 @@ impl SearchModel {
             conversations: signal(Vec::new()),
             people: signal(Vec::new()),
             messages: signal(Vec::new()),
+            rooms: signal(Vec::new()),
             searching_people: signal(false),
             searching_messages: signal(false),
             shows_progress: signal(false),
             messages_failed: signal(false),
             names: Latest::new(),
             directory: Latest::new(),
+            public: Latest::new(),
             found: Latest::new(),
             waits: stored(Vec::new()),
             open: stored(None),
+            job: stored(Arc::new(Stopper::default())),
         });
         // Closed: the core stops reading history for it.
         cleanup(move || {
@@ -91,6 +107,7 @@ impl SearchModel {
             && self.conversations.with(Vec::is_empty)
             && self.people.with(Vec::is_empty)
             && self.messages.with(Vec::is_empty)
+            && self.rooms.with(Vec::is_empty)
             && !self.searching_people.get()
             && !self.searching_messages.get()
             && !self.messages_failed.get()
@@ -173,6 +190,24 @@ impl SearchModel {
             model.people.set(answer.unwrap_or_default());
             model.searching_people.set(false);
         });
+        let directories = crate::screens::rooms::directory_accounts(store);
+        let looked_up = term.clone();
+        let rooms = store.request(move |m| async move {
+            let mut found = Vec::new();
+            for account in directories {
+                let Some(matrix) = m.matrix(account.clone()) else { continue };
+                if let Ok(list) = matrix.public_rooms(looked_up.clone()).await {
+                    found.extend(
+                        list.into_iter()
+                            .filter(|r| !r.is_joined)
+                            .take(5)
+                            .map(|room| FoundRoom { account: account.clone(), room }),
+                    );
+                }
+            }
+            found
+        });
+        self.public.apply(rooms, move |answer| model.rooms.set(answer.unwrap_or_default()));
         let searchable: Vec<AccountId> =
             accounts.iter().filter(|a| a.capabilities.message_search).map(|a| a.id.clone()).collect();
         if searchable.is_empty() {
@@ -180,6 +215,8 @@ impl SearchModel {
             self.shows_progress.set(false);
             return;
         }
+        let job = Arc::new(Stopper::default());
+        self.job.replace(Arc::clone(&job));
         let messages = store.call(move |m| async move {
             let search = m
                 .search_messages(
@@ -188,26 +225,8 @@ impl SearchModel {
                     SearchFilters::default(),
                 )
                 .await?;
-            let mut hits: Vec<MessageHit> = Vec::new();
-            let mut empty = 0;
-            while hits.len() < PAGE && empty < EMPTY_BATCHES {
-                match Arc::clone(&search).next_batch().await? {
-                    None => break,
-                    Some(batch) => {
-                        let fresh: Vec<MessageHit> = batch
-                            .into_iter()
-                            .filter(|h| !hits.iter().any(|o| o.account_id == h.account_id && o.event_id == h.event_id))
-                            .collect();
-                        if fresh.is_empty() {
-                            empty += 1;
-                        } else {
-                            empty = 0;
-                            hits.extend(fresh);
-                        }
-                    }
-                }
-            }
-            hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.timestamp_ms.cmp(&a.timestamp_ms)));
+            job.hold(&search);
+            let hits = gather(&search, &job).await?;
             Ok((search, hits))
         });
         self.found.apply(messages, move |answer| {
@@ -225,6 +244,7 @@ impl SearchModel {
 
     fn clear_slow(&self) {
         self.people.set(Vec::new());
+        self.rooms.set(Vec::new());
         self.messages.set(Vec::new());
         self.messages_failed.set(false);
         self.searching_people.set(false);
@@ -234,17 +254,78 @@ impl SearchModel {
 
     /// Drops whatever is in flight: its answers won't be applied, and the core stops reading.
     fn stop(&self) {
+        if let Some(job) = self.job.try_with(|j| Arc::clone(j)) {
+            job.stop();
+        }
         if let Some(waits) = self.waits.try_with(std::mem::take) {
             for wait in waits {
                 wait.cancel();
             }
         }
         self.directory.cancel();
+        self.public.cancel();
         self.found.cancel();
         if let Some(Some(search)) = self.open.try_with(Option::take) {
             drop(self.store.request(move |_| async move { search.cancel() }));
         }
     }
+}
+
+/// Stops a message search job from the UI thread at once: the job checks it between batches, and
+/// the core search it holds is cancelled (its batches in flight end early), whichever of the two
+/// happens first.
+#[derive(Default)]
+pub struct Stopper {
+    stopped: AtomicBool,
+    search: Mutex<Option<Arc<MessageSearch>>>,
+}
+
+impl Stopper {
+    /// The job started `search`; cancelled at once when the job was stopped already.
+    pub fn hold(&self, search: &Arc<MessageSearch>) {
+        if let Ok(mut held) = self.search.lock() {
+            *held = Some(Arc::clone(search));
+        }
+        if self.is_stopped() {
+            search.cancel();
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(search) = self.search.lock().ok().and_then(|mut held| held.take()) {
+            search.cancel();
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+}
+
+/// The first page of `search`'s hits, best first; ends early once `stopped` is set.
+async fn gather(search: &Arc<MessageSearch>, job: &Stopper) -> Result<Vec<MessageHit>, xenia_core::XeniaError> {
+    let mut hits: Vec<MessageHit> = Vec::new();
+    let mut empty = 0;
+    while hits.len() < PAGE && empty < EMPTY_BATCHES && !job.is_stopped() {
+        match Arc::clone(search).next_batch().await? {
+            None => break,
+            Some(batch) => {
+                let fresh: Vec<MessageHit> = batch
+                    .into_iter()
+                    .filter(|h| !hits.iter().any(|o| o.account_id == h.account_id && o.event_id == h.event_id))
+                    .collect();
+                if fresh.is_empty() {
+                    empty += 1;
+                } else {
+                    empty = 0;
+                    hits.extend(fresh);
+                }
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.timestamp_ms.cmp(&a.timestamp_ms)));
+    Ok(hits)
 }
 
 /// Conversations whose name, address or person holds the typed words, best named first.
@@ -289,7 +370,17 @@ fn rank(name: &str, typed: &str) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::rank;
+    use super::{Stopper, rank};
+
+    #[test]
+    fn a_stopped_job_stays_stopped() {
+        let job = Stopper::default();
+        assert!(!job.is_stopped());
+        job.stop();
+        assert!(job.is_stopped());
+        job.stop();
+        assert!(job.is_stopped());
+    }
 
     #[test]
     fn names_rank_by_how_well_they_answer() {

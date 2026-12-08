@@ -8,12 +8,13 @@ use nsh_core::prelude::*;
 
 use super::{Nav, mounts};
 use crate::engine::AppStore;
-use crate::screens::search;
+use crate::screens::{rooms, search};
 use crate::theme::platform;
 use crate::ui::{modal_page, palette_card};
 
 pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElement {
     let mobile = untracked(platform).is_mobile();
+    let mac = untracked(platform) == crate::theme::Platform::MacOs;
     let settings = if is_desktop() && !mobile {
         // A window of its own, as Settings are on the desktops: it keeps its place, and the
         // conversation stays usable beside it.
@@ -22,7 +23,8 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
             .kind(WindowKind::Dialog)
             .parent("main")
             .title("Settings")
-            .default_size(size(px(720.0), px(560.0)))
+            .default_size(size(px(if mac { 650.0 } else { 720.0 }), px(560.0)))
+            .attributes(settings_window_attributes(mac))
             .restore_bounds(true)
             .open(move || nav.settings.get())
             .on_open_change(move |e: &OpenChange| nav.settings.set(e.open))
@@ -89,6 +91,38 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
         )
         .into_element()
     };
+    // Browse Rooms: a window of its own on the desktops, as on the Mac; a page over the app on
+    // phones and tablets.
+    let browse = if is_desktop() && !mobile {
+        app_window()
+            .id("browse-rooms")
+            .kind(WindowKind::Dialog)
+            .parent("main")
+            .title("Browse Rooms")
+            .default_size(size(px(520.0), px(600.0)))
+            .restore_bounds(true)
+            .open(move || nav.browsing.with(Option::is_some))
+            .on_open_change(move |e: &OpenChange| {
+                if !e.open {
+                    nav.browsing.set(None);
+                }
+            })
+            .content(move || {
+                let from = untracked(|| nav.browsing.get()).flatten();
+                rooms::browse_rooms(from, move || nav.browsing.set(None))
+            })
+            .into_element()
+    } else {
+        dynamic(move || {
+            nav.browsing.get().map(|from| {
+                untracked(move || {
+                    let close = move || nav.browsing.set(None);
+                    modal_page("Browse Rooms", rooms::browse_rooms(from, close), close)
+                })
+            })
+        })
+        .into_element()
+    };
     // New Message presents itself as each dialect does (a sheet, a dialog).
     let compose = dynamic(move || {
         nav.composing
@@ -98,6 +132,7 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
     view()
         .child(sign_in_again)
         .child(add_account)
+        .child(browse)
         .child(compose)
         .child(when(
             move || nav.palette.get() && !compact.get(),
@@ -110,4 +145,14 @@ pub fn surfaces(store: AppStore, nav: Nav, compact: Memo<bool>) -> impl IntoElem
             // A new request replaces the sheet; the sheet takes the request when it closes.
             store.verification().map(|request| untracked(move || mounts::verification(request)))
         }))
+}
+
+/// The Mac's Settings window keeps one width, as its own apps' do; only its height changes.
+fn settings_window_attributes(mac: bool) -> nsh_core::desktop::WindowAttributes {
+    let mut attributes = nsh_core::desktop::WindowAttributes::default();
+    if mac {
+        attributes.min_size = Some(Some(size(px(650.0), px(360.0))));
+        attributes.max_size = Some(Some(size(px(650.0), px(10_000.0))));
+    }
+    attributes
 }

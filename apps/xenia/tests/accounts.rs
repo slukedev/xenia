@@ -112,6 +112,11 @@ fn a_server_that_isnt_an_address_is_caught_before_the_core() -> Result<(), Strin
     app.wait_for("text:Enter a server like matrix.org.")?;
     assert!(app.press("role:button[Sign In]").is_err(), "Sign In waits for a valid server");
     assert!(app.screen().shows("flow:open"));
+    // An edit puts the server back to Checking at once: Sign In waits for the check.
+    app.clear("label:Server")?;
+    app.type_text("label:Server", "matrix.example.org")?;
+    app.wait_for("text:Checking…")?;
+    assert!(app.press("role:button[Sign In]").is_err(), "Sign In waits for the new server's check");
     // A plain-http server that isn't this machine is refused too.
     app.clear("label:Server")?;
     app.type_text("label:Server", "http://matrix.example.org")?;
@@ -125,8 +130,8 @@ fn a_server_that_doesnt_answer_says_so() -> Result<(), String> {
     let mut app = start(engine::ephemeral_options(dir.path()), "add", None);
     // Nothing listens on port 9 here: the same failure as being offline.
     fill_matrix(&mut app, "http://127.0.0.1:9", "luke", "secret")?;
-    app.press("text:Sign In")?;
     app.wait_for_within("text:Xenia can’t reach the server, so check the address and your connection.", SLOW)?;
+    app.press("text:Sign In")?;
     assert!(app.screen().shows("flow:open"));
     Ok(())
 }
@@ -144,6 +149,8 @@ fn a_keyring_that_doesnt_answer_is_named() -> Result<(), String> {
     app.wait_for("label:Address")?;
     app.type_text("label:Address", "luke@localhost")?;
     app.type_text("label:Password", "secret")?;
+    // Sign In waits for the server's check.
+    app.wait_for_gone("text:Checking…", SLOW)?;
     app.press("text:Sign In")?;
     app.wait_for_within("text:Xenia can’t reach this device’s keyring, so unlock it and try again.", SLOW)?;
     Ok(())
@@ -175,6 +182,8 @@ fn signing_in_then_removing_the_account_asks_first() -> Result<(), String> {
     let options = engine::ephemeral_options(dir.path());
     let mut app = start(options.clone(), "add", None);
     fill_matrix(&mut app, LOCAL_SYNAPSE, "alex", LOCAL_PASSWORD)?;
+    // Sign In waits for the server's check.
+    app.wait_for_within("text:localhost:8008", SLOW)?;
     app.press("text:Sign In")?;
     app.wait_for_within("text:flow:done", SLOW)?;
     drop(app);
@@ -235,5 +244,52 @@ fn appearance_and_contrast_are_kept() -> Result<(), String> {
     let entries = storage.entries();
     assert_eq!(entries.get("xenia.appearance").map(String::as_str), Some("dark"));
     assert_eq!(entries.get("xenia.increase-contrast").map(String::as_str), Some("1"));
+    Ok(())
+}
+
+#[test]
+fn conversation_and_privacy_choices_are_kept() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let storage = MemoryStorage::new([]);
+    let mut app = start(engine::ephemeral_options(dir.path()), "settings", Some(storage.clone()));
+    app.wait_for_within("text:Conversations", SLOW)?;
+    app.press("text:Conversations")?;
+    app.wait_for_within("role:switch[Color-Code People]", SLOW)?;
+    app.press("role:switch[Color-Code People]")?;
+    app.wait_for("text:Each person’s name gets its own color.")?;
+    assert_eq!(storage.entries().get("xenia.color-code-people").map(String::as_str), Some("1"));
+    // One color for every bubble: the palette shows.
+    app.press("role:switch[Match Account Color]")?;
+    app.wait_for("label:Indigo")?;
+    app.press("label:Indigo")?;
+    assert_eq!(storage.entries().get("xenia.bubble-color").map(String::as_str), Some("5"));
+    assert_eq!(storage.entries().get("xenia.bubbles-match-account").map(String::as_str), Some("0"));
+    drop(app);
+
+    let again = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut app = start(engine::ephemeral_options(again.path()), "settings", Some(storage.clone()));
+    app.wait_for_within("text:Privacy", SLOW)?;
+    app.press("text:Privacy")?;
+    app.wait_for("role:switch[Share Typing Status]")?;
+    app.press("role:switch[Share Typing Status]")?;
+    assert_eq!(storage.entries().get("xenia.typing-status").map(String::as_str), Some("0"));
+    // Encrypted previews are a choice only while previews are on.
+    app.wait_for("role:switch[Previews in Encrypted Conversations]")?;
+    app.press("role:switch[Show Link Previews]")?;
+    app.wait_for_gone("role:switch[Previews in Encrypted Conversations]", SLOW)?;
+    assert_eq!(storage.entries().get("xenia.link-previews").map(String::as_str), Some("0"));
+    Ok(())
+}
+
+#[test]
+fn storage_says_what_photos_and_files_take() -> Result<(), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let mut app = start(engine::ephemeral_options(dir.path()), "settings", None);
+    // The row says the size before the page opens.
+    app.wait_for_within("text:None", SLOW)?;
+    app.press("text:Storage")?;
+    app.wait_for_within("text:Photos and Files", SLOW)?;
+    app.wait_for_within("text:None", SLOW)?;
+    assert!(!app.screen().enabled("label:Clear Photos and Files")?, "nothing to clear");
     Ok(())
 }

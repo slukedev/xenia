@@ -11,8 +11,8 @@ use crate::engine::{AppStore, ListSource, app_store};
 use crate::shell::{Page, nav};
 use crate::theme::{Role, metrics, platform};
 use crate::ui::{
-    ButtonVariant, Icon, ItemTint, MenuEntry, Size, button, category_button, empty_state, filter_chip, icon_button,
-    menu, notice_banner, search_field,
+    ButtonVariant, Icon, ItemTint, MenuEntry, SearchKeys, Size, button, category_button, empty_state, filter_chip,
+    icon_button, menu, notice_banner, search_field_with,
 };
 
 /// The title a page goes by.
@@ -77,6 +77,7 @@ pub(super) fn notices(source: impl Fn() -> ListSource + Clone + 'static) -> impl
                 })
                 .collect::<Vec<_>>()
         }))
+        .child(crate::screens::security::verify_device_notice(store))
 }
 
 /// Mail's category buttons over the merged list: All, then each category. Only in Together mode
@@ -228,9 +229,19 @@ pub fn filter_menu(page: impl Fn() -> Page + Clone + 'static) -> impl IntoElemen
 }
 
 /// Find in the list: the core narrows every list as you type.
+/// Find in List (Opt Cmd F) gives it the keyboard.
 pub fn find_field() -> impl IntoElement {
     let store = app_store();
-    search_field("Search", move || store.query().text, move |text| store.set_list_text(text))
+    let nav = nav();
+    let field = element_ref();
+    let asked = nav.find.get_untracked();
+    effect(move || {
+        if nav.find.get() != asked {
+            field.focus();
+        }
+    });
+    let keys = SearchKeys { field: Some(field), ..SearchKeys::default() };
+    search_field_with("Search", move || store.query().text, move |text| store.set_list_text(text), keys)
 }
 
 /// New Message.

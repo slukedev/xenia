@@ -11,8 +11,8 @@ pub const GROUP_NAME: &str = "Group Name";
 pub const ADD_PEOPLE: &str = "Add People";
 pub const MESSAGE: &str = "Message";
 pub const SEND: &str = "Send";
+pub const NAME_OR_ADDRESS: &str = "Name or address";
 pub const CREATE: &str = "Create";
-pub const OPEN: &str = "Open";
 pub const CANCEL: &str = "Cancel";
 pub const CLOSE: &str = "Close";
 pub const NO_ACCOUNTS: &str = "No Accounts";
@@ -21,12 +21,9 @@ pub const NO_ACCOUNTS_BODY: &str = "Add an account to start a conversation.";
 pub const SEARCHING: &str = "Searching";
 pub const NO_GROUP_SERVICE: &str = "Your server doesn\u{2019}t host groups. Ask its administrator to turn them on.";
 
-/// The To field's placeholder before anyone is in it.
-pub fn address_prompt(network: Network) -> &'static str {
-    match network {
-        Network::Matrix => "name or @name:server",
-        Network::Xmpp => "name@example.org",
-    }
+/// The To field's placeholder before anyone is in it, on either network.
+pub fn address_prompt(_network: Network) -> &'static str {
+    NAME_OR_ADDRESS
 }
 
 /// Typed text that isn't anyone yet.

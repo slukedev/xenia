@@ -4,10 +4,11 @@
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
+use super::account_badge::badge_mark;
 use super::{Icon, icon_points};
 use crate::theme::{
-    Ease, MotionDuration, Moves, Role, TextRole, Typeset, color, enter_motion, metrics, motion_tokens, person_color,
-    tone,
+    Ease, MotionDuration, Moves, Platform, Role, TextRole, Typeset, color, enter_motion, metrics, motion_tokens,
+    person_color, platform, readable_ink, tone,
 };
 
 /// What an avatar stands for.
@@ -35,7 +36,7 @@ pub enum AvatarSize {
 }
 
 impl AvatarSize {
-    fn points(self) -> f32 {
+    pub(crate) fn points(self) -> f32 {
         let m = untracked(metrics);
         match self {
             AvatarSize::Message => m.avatar[0],
@@ -65,6 +66,7 @@ pub struct Avatar {
     src: Option<ImageSrc>,
     color: Option<usize>,
     badge: Option<AccountBadge>,
+    surface: Role,
     load: Option<PictureLoader>,
 }
 
@@ -77,6 +79,7 @@ pub fn avatar(name: impl Into<SharedString>) -> Avatar {
         src: None,
         color: None,
         badge: None,
+        surface: Role::Background,
         load: None,
     }
 }
@@ -111,6 +114,17 @@ impl Avatar {
         self
     }
 
+    /// The color of what the avatar sits on, which the badge's ring cuts out in: a list row's
+    /// background by default, `Role::Card` in a grouped list.
+    pub fn badge_surface(mut self, surface: Role) -> Self {
+        self.surface = surface;
+        self
+    }
+
+    pub(crate) fn surface(&self) -> Role {
+        self.surface
+    }
+
     /// A picture that loads: `load` gets the avatar's side in points when it is built and gives
     /// back the picture as it comes. One there from the start shows at once; one that arrives
     /// later fades in over the initials. Screens pass a source (`Avatar::source` in `engine`).
@@ -128,12 +142,15 @@ impl IntoElement for Avatar {
         let colored = self.color.or(room.then_some(crate::theme::person_index(&self.name)));
         let initials_size = side * if room { 0.38 } else { 0.4 };
         let label = self.name.clone();
+        let letters = initials(&self.name);
+        let surface = self.surface;
         let loaded = self.load.map(|load| loaded_picture(load(side), radius));
         nsh_base::avatar()
             .name(self.name)
             .src(self.src)
             .accessibility_label(label)
             .fallback_delay(120.0)
+            .fallback(text(letters).number_of_lines(1))
             .relative()
             .size(px(side))
             .flex_shrink_0()
@@ -149,11 +166,11 @@ impl IntoElement for Avatar {
                     .rounded(px(radius))
                     .items_center()
                     .justify_center()
-                    .text_color(tone(Role::PrimaryForeground))
+                    .text_color(move || initials_ink(colored.is_some()))
                     .text_size(px(initials_size))
                     .font_weight(FontWeight::SEMIBOLD);
                 match colored {
-                    Some(index) => s.bg(move || person_color(index)),
+                    Some(index) => s.bg(move || avatar_fill(index)),
                     None => s
                         .bg_linear_to_b()
                         .gradient_from(tone(Role::MonogramTop))
@@ -161,7 +178,7 @@ impl IntoElement for Avatar {
                 }
             })
             .child(loaded)
-            .child(self.badge.map(|b| account_badge(b, side)))
+            .child(self.badge.map(|b| badge_mark(b, side, surface)))
             .into_element()
     }
 }
@@ -186,24 +203,75 @@ fn loaded_picture(picture: Signal<Option<ImageSrc>>, radius: f32) -> impl IntoEl
     )
 }
 
-/// The account badge at an avatar's bottom end: 36 % of the avatar, the account's symbol at
-/// half its size, ringed in the background so it reads over any picture.
-fn account_badge(badge: AccountBadge, avatar_side: f32) -> impl IntoElement {
-    let side = (avatar_side * 0.36).max(12.0);
-    let ring = (side * 0.1).max(1.5);
-    view()
-        .absolute()
-        .right(px(-ring))
-        .bottom(px(-ring))
-        .size(px(side + ring * 2.0))
-        .rounded_full()
-        .border(px(ring))
-        .border_color(tone(Role::Background))
-        .bg(move || person_color(badge.color))
-        .items_center()
-        .justify_center()
-        .text_color(tone(Role::PrimaryForeground))
-        .child(icon_points(badge.icon, side * 0.5, true))
+/// Person color `index` as an avatar's fill. Apple's and Android's own avatars take the
+/// appearance's tone of a color; GNOME's (libadwaita's `AdwAvatar`) and Fluent's colorful
+/// avatars keep their saturated fill in dark, where their palettes' person colors turn pastel
+/// for text.
+fn avatar_fill(index: usize) -> AdaptiveColor {
+    let c = person_color(index);
+    match platform() {
+        Platform::Gnome | Platform::Windows => AdaptiveColor { light: c.light, dark: c.light },
+        _ => c,
+    }
+}
+
+/// White initials, as every platform draws them on a fill, except Material's tonal avatars in
+/// dark, whose light fills take the dark ink of the accent.
+fn initials_ink(colored: bool) -> AdaptiveColor {
+    if colored && platform() == Platform::Android { color(Role::PrimaryForeground) } else { readable_ink() }
+}
+
+/// An avatar's initials: the first grapheme of a one-word name ("Mom" is "M"), else of its first
+/// and last words ("Theo Lindqvist" is "TL"), skipping suffixes ("III") and a Matrix ID's "@"
+/// and server.
+pub fn initials(name: &str) -> String {
+    const SUFFIXES: [&str; 9] = ["jr", "sr", "ii", "iii", "iv", "v", "phd", "md", "esq"];
+    let trimmed = name.trim().trim_start_matches(['@', '#', '!']);
+    let plain = trimmed.split(':').next().unwrap_or(trimmed);
+    let words: Vec<&str> = plain
+        .split(|c: char| c.is_whitespace() || c == '.' || c == '_')
+        .filter(|w| !w.is_empty() && !SUFFIXES.contains(&w.trim_end_matches('.').to_lowercase().as_str()))
+        .collect();
+    let picked: String = match words.as_slice() {
+        [] => String::new(),
+        [one] => lead(one).to_owned(),
+        [first, .., last] => format!("{}{}", lead(first), lead(last)),
+    };
+    picked.to_uppercase()
+}
+
+/// A word's first grapheme, from its first letter or digit when it has one.
+fn lead(word: &str) -> &str {
+    let start = word.char_indices().find(|(_, c)| c.is_alphanumeric()).map_or(0, |(i, _)| i);
+    let rest = &word[start..];
+    let mut chars = rest.char_indices();
+    let Some((_, first)) = chars.next() else { return rest };
+    let mut end = first.len_utf8();
+    let mut joined = false;
+    let mut flags = u32::from(is_regional(first));
+    for (i, c) in chars {
+        let extends = is_extending(c) || joined || (is_regional(c) && flags == 1);
+        if !extends {
+            break;
+        }
+        flags += u32::from(is_regional(c));
+        joined = c == '\u{200D}';
+        end = i + c.len_utf8();
+    }
+    &rest[..end]
+}
+
+/// Marks, variation selectors, skin tones, tags and the joiner: parts of the grapheme before them.
+fn is_extending(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x0610..=0x061A | 0x064B..=0x065F
+        | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E
+        | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200C..=0x200D | 0x20D0..=0x20FF
+        | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0x1F3FB..=0x1F3FF | 0xE0020..=0xE007F | 0xE0100..=0xE01EF)
+}
+
+fn is_regional(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
 }
 
 /// The mark beside a room's name: `#`, or a globe for public rooms.
@@ -311,4 +379,35 @@ pub fn unread_dot(unread: impl Fn() -> bool + Clone + 'static) -> impl IntoEleme
         .style_when(move || !shown(), |s| s.opacity(0.0).scale(0.5))
         .label("Unread")
         .accessibility_elements_hidden(move || !unread())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initials;
+
+    #[test]
+    fn one_word_names_get_one_initial() {
+        assert_eq!(initials("Mom"), "M");
+        assert_eq!(initials("Family"), "F");
+        assert_eq!(initials("@maya:localhost"), "M");
+        assert_eq!(initials("theo@localhost"), "T");
+        assert_eq!(initials("王小明"), "王");
+    }
+
+    #[test]
+    fn several_words_get_the_first_and_last() {
+        assert_eq!(initials("Theo Lindqvist"), "TL");
+        assert_eq!(initials("Christopher Montgomery-Wellington III"), "CM");
+        assert_eq!(initials("Launch Planning Team"), "LT");
+        assert_eq!(initials("  ada   lovelace "), "AL");
+    }
+
+    #[test]
+    fn an_initial_is_a_whole_grapheme() {
+        assert_eq!(initials("E\u{301}mile Zola"), "E\u{301}Z");
+        assert_eq!(initials("\u{1F469}\u{200D}\u{1F4BB} Crew"), "\u{1F469}\u{200D}\u{1F4BB}C");
+        assert_eq!(initials("\u{1F1F8}\u{1F1EA}"), "\u{1F1F8}\u{1F1EA}");
+        assert_eq!(initials("\u{1F44B}\u{1F3FD}"), "\u{1F44B}\u{1F3FD}");
+        assert_eq!(initials(""), "");
+    }
 }

@@ -64,7 +64,14 @@ pub fn conversation_row(
     let apple = p.is_apple();
     let lines = if apple { 2 } else { 1 };
     let unread = data.unread != UnreadMark::None;
-    let name_weight = if unread && !apple { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
+    // Material lists set read conversations in the regular weight and unread ones bold, name and
+    // preview alike; the others keep a semibold name.
+    let android = p == Platform::Android;
+    let name_weight = match (unread, apple, android) {
+        (true, false, _) => FontWeight::BOLD,
+        (false, _, true) => FontWeight::NORMAL,
+        _ => FontWeight::SEMIBOLD,
+    };
     let windows_pill = p == Platform::Windows;
     let is_selected = selected.clone();
     let swipes = p.is_mobile() && !(swipe_leading.is_empty() && swipe_trailing.is_empty());
@@ -101,6 +108,7 @@ pub fn conversation_row(
     let preview = text("")
         .typeset(TextRole::Subhead)
         .text_color(if unread && !apple { tone(Role::Foreground) } else { tone(Role::MutedForeground) })
+        .when(unread && android, |t| t.font_weight(FontWeight::SEMIBOLD))
         .number_of_lines(lines)
         .flex_1()
         .child(

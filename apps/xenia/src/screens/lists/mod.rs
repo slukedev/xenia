@@ -5,33 +5,54 @@
 pub mod actions;
 mod chrome;
 pub mod copy;
+mod pins;
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use nsh_core::prelude::*;
-use xenia_core::{AccountState, ConversationSummary, ListFilter, SendState, UnreadKind};
+use xenia_core::{AccountId, AccountState, ConversationRef, ConversationSummary, ListFilter, SendState, UnreadKind};
 
 pub use chrome::{category_bar, compose_button, filter_chips, filter_menu, find_field, list_title, mark_all_read};
 
-use crate::engine::{AppStore, AvatarSource, ListSource, app_store};
+use crate::engine::{AppStore, AvatarSource, ListSource, ShownConversation, app_store};
 use crate::shell::{Nav, Page, nav};
 use crate::theme::{Platform, Role, metrics, person_index, platform};
 use crate::ui::{
     AccountBadge, AvatarKind, AvatarSize, ButtonVariant, ConversationRowData, Icon, PreviewLead, Size, UnreadMark,
     avatar, badged_avatar, button, context_menu, conversation_row, conversation_row_skeleton, list_link_row,
 };
-use actions::{Target, reference};
+use actions::{Abilities, Target, reference};
+
+use crate::screens::conversation::Request;
 
 /// One row of a list.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 enum Entry {
     Skeleton(usize),
-    Archive { count: u32, unread: u32 },
-    Conversation(Box<RowEntry>),
+    Archive {
+        count: u32,
+        unread: u32,
+    },
+    /// Shared with the next rebuild while the conversation is unchanged.
+    Conversation(Rc<RowEntry>),
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Entry::Skeleton(a), Entry::Skeleton(b)) => a == b,
+            (Entry::Archive { count: a, unread: b }, Entry::Archive { count: c, unread: d }) => a == c && b == d,
+            (Entry::Conversation(a), Entry::Conversation(b)) => Rc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
 struct RowEntry {
+    /// The list's key for it, made once.
+    key: SharedString,
     target: Target,
     /// Some row of the list is unread: every row keeps the mark's column.
     reserve: bool,
@@ -40,53 +61,94 @@ struct RowEntry {
 }
 
 impl Entry {
-    fn key(&self) -> String {
+    fn key(&self) -> SharedString {
         match self {
-            Entry::Skeleton(i) => format!("skeleton:{i}"),
+            Entry::Skeleton(i) => format!("skeleton:{i}").into(),
             Entry::Archive { .. } => "archive".into(),
-            Entry::Conversation(row) => format!("c:{}|{}", row.target.summary.account_id, row.target.summary.id),
+            Entry::Conversation(row) => row.key.clone(),
         }
     }
 }
+
+/// The rows of the last build, by conversation: a rebuild reuses each one whose conversation,
+/// account and marks are unchanged, so a list change costs a comparison per row, not a copy.
+type RowCache = HashMap<ConversationRef, Rc<RowEntry>>;
 
 /// How many stand-in rows show while loading.
 const SKELETONS: usize = 10;
 
 /// The rows `page` shows (the archive's with `archive`), as drawn: what was archived or left a
 /// moment ago has left already.
-fn entries(store: AppStore, page: &Page, archive: bool) -> Vec<Entry> {
+fn entries(store: AppStore, page: &Page, archive: bool, pin_rows: bool, cache: &mut RowCache) -> Vec<Entry> {
     let view = store.list(&page.source);
     if !view.is_loaded {
+        cache.clear();
         return (0..SKELETONS).map(Entry::Skeleton).collect();
     }
     let list = &view.list;
     let badges = store.has_several_accounts() && !matches!(page.source, ListSource::Account(_));
-    let keep = |s: &&ConversationSummary| {
-        page.kind.is_none_or(|k| s.scope == k)
-            && !store.pending(&reference(s)).is_some_and(|p| p.is_leaving || p.is_archived.is_some())
+    let shown = |s: &ConversationSummary| -> Option<ShownConversation> {
+        let gone = store.pending(&reference(s)).is_some_and(|p| p.is_leaving || p.is_archived.is_some());
+        (page.kind.is_none_or(|k| s.scope == k) && !gone).then(|| store.shown(s))
     };
-    let targets = |rows: &[ConversationSummary]| -> Vec<Target> {
-        rows.iter().filter(keep).map(|s| Target::of(store, s.clone())).collect()
+    fn pick<'a>(
+        rows: &'a [ConversationSummary],
+        shown: &impl Fn(&ConversationSummary) -> Option<ShownConversation>,
+    ) -> Vec<(&'a ConversationSummary, ShownConversation)> {
+        rows.iter().filter_map(|s| shown(s).map(|v| (s, v))).collect()
+    }
+    let (pins, rows) = if archive {
+        (Vec::new(), pick(&list.archived, &shown))
+    } else {
+        (if pin_rows { pick(&list.pins, &shown) } else { Vec::new() }, pick(&list.rows, &shown))
     };
-    let (pins, rows) =
-        if archive { (Vec::new(), targets(&list.archived)) } else { (targets(&list.pins), targets(&list.rows)) };
-    let reserve = pins.iter().chain(&rows).any(|t| t.shown.is_unread);
-    let row = |target: Target| {
-        let account = badges.then(|| store.account(&target.summary.account_id)).flatten();
-        Entry::Conversation(Box::new(RowEntry {
-            badge: account
-                .as_ref()
-                .map(|a| AccountBadge { icon: Icon::from_symbol(&a.symbol), color: a.color as usize }),
-            account_title: account.map(|a| a.title),
-            target,
-            reserve,
-        }))
+    let reserve = pins.iter().chain(&rows).any(|(_, v)| v.is_unread);
+    // What each account adds to its rows, looked up once per build.
+    let mut accounts: HashMap<AccountId, (Abilities, Option<AccountBadge>, Option<String>)> = HashMap::new();
+    let mut account = |id: &AccountId| {
+        accounts
+            .entry(id.clone())
+            .or_insert_with(|| {
+                let info = store.account(id);
+                let can = info.as_ref().map(|a| Abilities::from(&a.capabilities)).unwrap_or_default();
+                let marked = info.filter(|_| badges);
+                let badge = marked
+                    .as_ref()
+                    .map(|a| AccountBadge { icon: Icon::from_symbol(&a.symbol), color: a.color as usize });
+                (can, badge, marked.map(|a| a.title))
+            })
+            .clone()
     };
-    let mut out: Vec<Entry> = pins.into_iter().map(row).collect();
+    let mut fresh = RowCache::with_capacity(pins.len() + rows.len());
+    let mut row = |(summary, shown): (&ConversationSummary, ShownConversation)| {
+        let r = reference(summary);
+        let (can, badge, account_title) = account(&summary.account_id);
+        let reused = cache.remove(&r).filter(|old| {
+            old.reserve == reserve
+                && old.target.shown == shown
+                && old.target.can == can
+                && old.badge == badge
+                && old.account_title == account_title
+                && old.target.summary == *summary
+        });
+        let entry = reused.unwrap_or_else(|| {
+            Rc::new(RowEntry {
+                key: format!("c:{}|{}", summary.account_id, summary.id).into(),
+                target: Target { summary: summary.clone(), shown, can },
+                reserve,
+                badge,
+                account_title,
+            })
+        });
+        fresh.insert(r, Rc::clone(&entry));
+        Entry::Conversation(entry)
+    };
+    let mut out: Vec<Entry> = pins.into_iter().map(&mut row).collect();
     if !archive && list.shows_archive_row && page.kind.is_none() {
         out.push(Entry::Archive { count: list.archive.count, unread: list.archive.unread });
     }
-    out.extend(rows.into_iter().map(row));
+    out.extend(rows.into_iter().map(&mut row));
+    *cache = fresh;
     out
 }
 
@@ -103,7 +165,10 @@ pub fn conversation_list(
     let nav = nav();
     let page = Rc::new(page);
     let source = page.clone();
-    let rows = computed(move || entries(store, &source(), archive));
+    let cache: Stored<RowCache> = stored(RowCache::new());
+    let grid = !archive && pins::as_grid();
+    let rows = computed(move || cache.with(|c| entries(store, &source(), archive, !grid, c)));
+    let pinned = page.clone();
     let notices = page.clone();
     let empty_page = page.clone();
     let row_height = untracked(metrics).conversation_row;
@@ -127,7 +192,7 @@ pub fn conversation_list(
                         })
                         .into_element()
                     }
-                    Some(Entry::Conversation(row)) => row_element(store, nav, *row, compact),
+                    Some(Entry::Conversation(row)) => row_element(store, nav, (*row).clone(), compact),
                 })
             })
         },
@@ -138,9 +203,21 @@ pub fn conversation_list(
         view()
             .child(header)
             .child(chrome::notices(move || notices().source))
-            .child((!archive).then(|| chrome::category_bar(page.clone()))),
+            .child((!archive).then(|| chrome::category_bar(page.clone())))
+            .child(grid.then(|| pins::grid(store, nav, pinned, compact))),
     )
-    .empty(chrome::placeholder(move || empty_page(), archive))
+    .empty({
+        // Every conversation pinned: the grid shows them, and the list isn't empty.
+        let pinned_page = empty_page.clone();
+        let only_pins = move || grid && !store.list(&pinned_page().source).list.pins.is_empty();
+        view().flex_1().child(when(
+            move || !only_pins(),
+            move || {
+                let empty_page = empty_page.clone();
+                chrome::placeholder(move || empty_page(), archive)
+            },
+        ))
+    })
     .content_padding_bottom(Points(96.0))
     .flex_1()
     .test_id(if archive { "archive-list" } else { "conversation-list" })
@@ -214,8 +291,33 @@ fn row_element(store: AppStore, nav: Nav, row: RowEntry, compact: bool) -> AnyEl
     let selected_ref = conversation.clone();
     let selected = move || !compact && nav.selected.with(|s| s.as_ref() == Some(&selected_ref));
     let open = conversation.clone();
-    let element = conversation_row(data, selected, move || nav.open(open.clone(), compact), leading, trailing);
-    context_menu(element, actions::menu(store, nav, &t)).into_element()
+    let element = conversation_row(
+        data,
+        selected,
+        move || {
+            nav.open(open.clone(), compact);
+            // The list keeps the keyboard after a click, as a Mac's sidebar list does: the arrows walk it.
+            if !compact {
+                nav.list_focus.update(|n| *n += 1);
+            }
+        },
+        leading,
+        trailing,
+    );
+    let menu = actions::menu(store, nav, &t);
+    if summary.is_invite || !is_desktop() {
+        return context_menu(element, menu).into_element();
+    }
+    // Files dropped on a row open it with them waiting in its composer, as on the Mac.
+    let target = conversation.clone();
+    let dropped = view().on_file_drop(move |e: &FileDropEvent| {
+        if e.files.is_empty() && e.uris.is_empty() {
+            return;
+        }
+        nav.request.set(Some(Request::Files { conversation: target.clone(), drop: e.clone() }));
+        nav.open(target.clone(), compact);
+    });
+    context_menu(dropped.child(element), menu).into_element()
 }
 
 /// What screen readers say for a row: who, where, what's new, the latest message and when.
@@ -260,7 +362,16 @@ fn is_plain_filter(store: AppStore, page: &Page) -> bool {
 
 /// The order Next and Previous Conversation walk: the rows as the list for `page` shows them.
 pub fn order(store: AppStore, page: &Page) -> Vec<xenia_core::ConversationRef> {
-    entries(store, page, false)
+    order_of(store, page, false)
+}
+
+/// [`order`] for the archive's list.
+pub fn archive_order(store: AppStore, page: &Page) -> Vec<xenia_core::ConversationRef> {
+    order_of(store, page, true)
+}
+
+fn order_of(store: AppStore, page: &Page, archive: bool) -> Vec<xenia_core::ConversationRef> {
+    entries(store, page, archive, true, &mut RowCache::new())
         .into_iter()
         .filter_map(|e| match e {
             Entry::Conversation(row) => Some(row.target.reference()),

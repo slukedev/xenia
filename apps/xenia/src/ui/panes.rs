@@ -23,10 +23,15 @@ pub fn pane_switcher(
     items: Vec<PaneItem>,
     selected: impl Fn() -> SharedString + Clone + 'static,
     on_select: impl Fn(SharedString) + Clone + 'static,
+    compact: bool,
 ) -> impl IntoElement {
     let p = untracked(platform);
     let vertical = p == Platform::Windows;
-    let stacked = p == Platform::MacOs;
+    // Narrow windows: Windows' pane shows only its glyphs, GNOME's switcher becomes the bottom
+    // bar's glyphs over labels (AdwViewSwitcherBar).
+    let icon_only = vertical && compact;
+    let bar = compact && p == Platform::Gnome;
+    let stacked = p == Platform::MacOs || bar;
     let item = move |pane: PaneItem| {
         let chosen = selected.clone();
         let current = pane.value.clone();
@@ -41,7 +46,9 @@ pub fn pane_switcher(
             .accessibility_label(pane.label.clone())
             .relative()
             .items_center()
-            .when(vertical, |t| t.flex_row().gap_3().h(px(36.0)).px_3().w_full())
+            .when(vertical && !icon_only, |t| t.flex_row().gap_3().h(px(36.0)).px_3().w_full())
+            .when(icon_only, |t| t.h(px(40.0)).w(px(40.0)).justify_center())
+            .when(bar, |t| t.flex_1())
             .when(stacked, |t| t.gap(px(2.0)).min_w(px(64.0)).h(px(52.0)).px_2().justify_center())
             .when(!vertical && !stacked, |t| t.flex_row().gap_2().h(px(34.0)).px_3().justify_center())
             .rounded(corner(RadiusRole::Control))
@@ -74,18 +81,19 @@ pub fn pane_switcher(
                         move || stacked && selected()
                     })),
             )
-            .child(
+            .child((!icon_only).then(|| {
                 text(pane.label)
                     .typeset(if stacked { TextRole::Caption } else { TextRole::Body })
                     .number_of_lines(1)
                     .when(vertical, |t| t.flex_1())
-                    .text_color(tone(Role::Foreground)),
-            )
+                    .text_color(tone(Role::Foreground))
+            }))
     };
     let margin = untracked(metrics).margin;
     nsh_base::tabs()
         .accessibility_label(label.into())
         .when(vertical, |t| t.flex_col().gap_1().p_2())
-        .when(!vertical, |t| t.flex_row().items_center().justify_center().gap_1().px(px(margin)).py_1())
+        .when(!vertical && !bar, |t| t.flex_row().items_center().justify_center().gap_1().px(px(margin)).py_1())
+        .when(bar, |t| t.flex_row().items_center().gap_1().px_2().py_1().pb_safe_area())
         .children(items.into_iter().map(item))
 }

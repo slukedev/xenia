@@ -3,8 +3,8 @@
 //! | Platform | Store |
 //! |---|---|
 //! | macOS | The login Keychain |
-//! | iOS | The data protection Keychain, this device only, readable after first unlock |
-//! | Windows | Credential Manager, long values split across several credentials |
+//! | iOS | The data protection Keychain, this device only, readable after first unlock (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`), so a push can be read while the phone is locked but nothing moves to another device |
+//! | Windows | Credential Manager with Local persistence (this computer only, never roamed to a domain), long values split across several credentials |
 //! | Linux and BSD | The Secret Service (GNOME Keyring, KWallet) over D-Bus |
 //! | Android | Values encrypted with a key held in the Android Keystore |
 //!
@@ -82,6 +82,14 @@ fn platform_store() -> Result<Arc<CredentialStore>, SecretsError> {
     Err(SecretsError::Unsupported)
 }
 
+/// How each entry is kept, as the platform's keyring store names it.
+#[cfg(target_os = "ios")]
+const MODIFIERS: &[(&str, &str)] = &[("access-policy", "AfterFirstUnlockThisDeviceOnly")];
+#[cfg(target_os = "windows")]
+const MODIFIERS: &[(&str, &str)] = &[("persistence", "Local")];
+#[cfg(not(any(target_os = "ios", target_os = "windows")))]
+const MODIFIERS: &[(&str, &str)] = &[];
+
 /// Credential Manager holds at most 2560 bytes per credential; longer values (the account list
 /// with many accounts) are split. Other stores take any length.
 #[cfg(target_os = "windows")]
@@ -92,17 +100,18 @@ const CHUNK_BYTES: Option<usize> = None;
 /// Secrets in a keyring-core store, as UTF-8 bytes under [`SERVICE`].
 pub struct KeyringSecrets {
     store: Arc<CredentialStore>,
+    modifiers: HashMap<&'static str, &'static str>,
     /// Values longer than this are split across several entries.
     chunk: Option<usize>,
 }
 
 impl KeyringSecrets {
     pub fn new(store: Arc<CredentialStore>, chunk: Option<usize>) -> Self {
-        Self { store, chunk }
+        Self { store, modifiers: MODIFIERS.iter().copied().collect(), chunk }
     }
 
     fn entry(&self, key: &str) -> Option<Entry> {
-        Entry::new_in_store(&self.store, SERVICE, key).ok()
+        Entry::new_in_store_with_modifiers(&self.store, SERVICE, key, &self.modifiers).ok()
     }
 
     fn read(&self, key: &str) -> Read {
@@ -131,75 +140,121 @@ enum Read {
     Failed,
 }
 
-/// The first character says how a value is kept when values may be split: whole, or as a count
-/// of parts kept under `key#0`, `key#1`, ...
+/// The first character says how a value is kept when values may be split: whole, or as parts.
+/// A split value's header is `p{generation}.{count}`, its parts under `key#{generation}.0`, ...;
+/// an older header `p{count}` has its parts under `key#0`, ...
 const WHOLE: char = 'v';
 const PARTS: char = 'p';
 
-fn part_key(key: &str, index: usize) -> String {
-    format!("{key}#{index}")
+/// Where a split value's parts are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Parts {
+    generation: Option<u64>,
+    count: usize,
+}
+
+impl Parts {
+    fn parse(header: &str) -> Option<Self> {
+        let rest = header.strip_prefix(PARTS)?;
+        match rest.split_once('.') {
+            Some((generation, count)) => {
+                Some(Self { generation: Some(generation.parse().ok()?), count: count.parse().ok()? })
+            }
+            None => Some(Self { generation: None, count: rest.parse().ok()? }),
+        }
+    }
+
+    fn header(&self) -> String {
+        match self.generation {
+            Some(generation) => format!("{PARTS}{generation}.{}", self.count),
+            None => format!("{PARTS}{}", self.count),
+        }
+    }
+
+    fn key(&self, key: &str, index: usize) -> String {
+        match self.generation {
+            Some(generation) => format!("{key}#{generation}.{index}"),
+            None => format!("{key}#{index}"),
+        }
+    }
 }
 
 impl SecretStore for KeyringSecrets {
     fn load(&self, key: String) -> Option<String> {
-        let Read::Found(stored) = self.read(&key) else { return None };
+        let stored = match self.read(&key) {
+            Read::Found(stored) => stored,
+            Read::Missing => return None,
+            Read::Failed => {
+                // The trait has no way to say "couldn't read": it reads as absent, noted here.
+                log::warn!("The secret store didn't answer a read; the value reads as absent");
+                return None;
+            }
+        };
         if self.chunk.is_none() {
             return Some(stored);
         }
-        let mut chars = stored.chars();
-        match chars.next() {
-            Some(WHOLE) => Some(chars.as_str().to_owned()),
-            Some(PARTS) => {
-                let count: usize = chars.as_str().parse().ok()?;
-                let mut value = String::new();
-                for index in 0..count {
-                    let Read::Found(part) = self.read(&part_key(&key, index)) else {
-                        log::warn!("A saved secret is missing a part; it reads as absent");
-                        return None;
-                    };
-                    value.push_str(&part);
-                }
-                Some(value)
-            }
-            _ => None,
+        if let Some(value) = stored.strip_prefix(WHOLE) {
+            return Some(value.to_owned());
         }
+        let parts = Parts::parse(&stored)?;
+        let mut value = String::new();
+        for index in 0..parts.count {
+            match self.read(&parts.key(&key, index)) {
+                Read::Found(part) => value.push_str(&part),
+                Read::Missing => {
+                    log::warn!("A saved secret is missing a part; it reads as absent");
+                    return None;
+                }
+                Read::Failed => {
+                    log::warn!("The secret store didn't answer a read; the value reads as absent");
+                    return None;
+                }
+            }
+        }
+        Some(value)
     }
 
     fn save(&self, key: String, value: String) -> bool {
         let Some(limit) = self.chunk else { return self.write(&key, &value) };
         let before = self.parts_of(&key);
-        let saved = if value.len() < limit {
-            self.write(&key, &format!("{WHOLE}{value}"))
+        let (saved, written) = if value.len() < limit {
+            (self.write(&key, &format!("{WHOLE}{value}")), None)
         } else {
-            let parts = split_utf8(&value, limit);
-            // The parts first, then what points at them: stopped halfway, the old value still reads.
-            parts.iter().enumerate().all(|(index, part)| self.write(&part_key(&key, index), part))
-                && self.write(&key, &format!("{PARTS}{}", parts.len()))
+            // A fresh generation of parts, then the header that points at them, then the old
+            // parts go: stopped anywhere, the header names a whole value, old or new.
+            let pieces = split_utf8(&value, limit);
+            let generation = before.and_then(|b| b.generation).map_or(1, |g| g.wrapping_add(1));
+            let parts = Parts { generation: Some(generation), count: pieces.len() };
+            let saved = pieces.iter().enumerate().all(|(index, piece)| self.write(&parts.key(&key, index), piece))
+                && self.write(&key, &parts.header());
+            (saved, Some(parts))
         };
-        if saved {
-            let now = self.parts_of(&key);
-            for index in now..before {
-                self.remove(&part_key(&key, index));
+        let stale = if saved { before } else { written };
+        if let Some(stale) = stale {
+            for index in 0..stale.count {
+                self.remove(&stale.key(&key, index));
             }
         }
         saved
     }
 
     fn delete(&self, key: String) {
-        let parts = if self.chunk.is_some() { self.parts_of(&key) } else { 0 };
+        let parts = if self.chunk.is_some() { self.parts_of(&key) } else { None };
         self.remove(&key);
-        for index in 0..parts {
-            self.remove(&part_key(&key, index));
+        if let Some(parts) = parts {
+            for index in 0..parts.count {
+                self.remove(&parts.key(&key, index));
+            }
         }
     }
 }
 
 impl KeyringSecrets {
-    /// How many parts the value under `key` is kept in; 0 when whole or absent.
-    fn parts_of(&self, key: &str) -> usize {
+    /// Where the value under `key` keeps its parts; `None` when whole or absent.
+    fn parts_of(&self, key: &str) -> Option<Parts> {
         match self.read(key) {
-            Read::Found(stored) => stored.strip_prefix(PARTS).and_then(|n| n.parse().ok()).unwrap_or(0),
-            Read::Missing | Read::Failed => 0,
+            Read::Found(stored) => Parts::parse(&stored),
+            Read::Missing | Read::Failed => None,
         }
     }
 }
@@ -325,6 +380,43 @@ mod tests {
     }
 
     #[test]
+    fn a_new_long_value_never_overwrites_the_parts_the_header_names() {
+        let (secrets, store) = chunked(16);
+        let first = "a".repeat(40);
+        let second = "b".repeat(40);
+        assert!(secrets.save("k".into(), first));
+        assert!(secrets.save("k".into(), second.clone()));
+        assert_eq!(secrets.load("k".into()), Some(second));
+        // The header and the second generation's three parts; the first generation is gone.
+        assert_eq!(test_store::count(&store), 4);
+    }
+
+    #[test]
+    fn a_save_stopped_halfway_leaves_the_old_value() {
+        let (secrets, store) = chunked(16);
+        let old = "a".repeat(40);
+        assert!(secrets.save("k".into(), old.clone()));
+        test_store::fail_writes_after(&store, 1);
+        assert!(!secrets.save("k".into(), "b".repeat(40)));
+        test_store::fail_writes_after(&store, usize::MAX);
+        assert_eq!(secrets.load("k".into()), Some(old), "the old header still names whole parts");
+        assert_eq!(test_store::count(&store), 4, "the new generation's parts are cleared");
+    }
+
+    #[test]
+    fn values_split_by_older_builds_still_read() {
+        let (secrets, store) = chunked(16);
+        let entry = |key: &str| Entry::new_in_store(&store, SERVICE, key).expect("an entry");
+        entry("k#0").set_secret(b"hello ").expect("a part");
+        entry("k#1").set_secret(b"world").expect("a part");
+        entry("k").set_secret(b"p2").expect("a header");
+        assert_eq!(secrets.load("k".into()), Some("hello world".into()));
+        assert!(secrets.save("k".into(), "x".repeat(40)));
+        assert_eq!(secrets.load("k".into()), Some("x".repeat(40)));
+        assert_eq!(test_store::count(&store), 4, "the older parts go");
+    }
+
+    #[test]
     fn a_value_that_looks_like_a_header_stays_itself() {
         let (secrets, _) = chunked(64);
         assert!(secrets.save("k".into(), "p3".into()));
@@ -354,21 +446,36 @@ mod tests {
             values: Arc<Mutex<HashMap<String, Vec<u8>>>>,
             limit: usize,
             fails: bool,
+            /// Writes left before they fail.
+            writes: Arc<Mutex<usize>>,
         }
 
         impl Store {
             pub fn new(limit: usize) -> Arc<Self> {
-                Arc::new(Self { values: Arc::default(), limit, fails: false })
+                Arc::new(Self { values: Arc::default(), limit, fails: false, writes: Arc::new(Mutex::new(usize::MAX)) })
             }
 
             pub fn failing() -> Arc<Self> {
-                Arc::new(Self { values: Arc::default(), limit: usize::MAX, fails: true })
+                Arc::new(Self {
+                    values: Arc::default(),
+                    limit: usize::MAX,
+                    fails: true,
+                    writes: Arc::new(Mutex::new(usize::MAX)),
+                })
             }
         }
 
         pub fn count(store: &Arc<keyring_core::CredentialStore>) -> usize {
             let store = store.as_any().downcast_ref::<Store>().map(|s| s.values.clone());
             store.map_or(0, |values| values.lock().map_or(0, |v| v.len()))
+        }
+
+        pub fn fail_writes_after(store: &Arc<keyring_core::CredentialStore>, writes: usize) {
+            if let Some(store) = store.as_any().downcast_ref::<Store>()
+                && let Ok(mut left) = store.writes.lock()
+            {
+                *left = writes;
+            }
         }
 
         impl std::fmt::Debug for Store {
@@ -392,6 +499,7 @@ mod tests {
                     values: self.values.clone(),
                     limit: self.limit,
                     fails: self.fails,
+                    writes: self.writes.clone(),
                 };
                 Ok(Entry::new_with_credential(Arc::new(cred)))
             }
@@ -407,12 +515,22 @@ mod tests {
             values: Arc<Mutex<HashMap<String, Vec<u8>>>>,
             limit: usize,
             fails: bool,
+            writes: Arc<Mutex<usize>>,
         }
 
         impl CredentialApi for Cred {
             fn set_secret(&self, secret: &[u8]) -> Result<()> {
                 if self.fails {
                     return Err(Error::NoStorageAccess("locked".into()));
+                }
+                {
+                    let mut left = self.writes.lock().map_err(|_| Error::NoEntry)?;
+                    if *left == 0 {
+                        return Err(Error::NoStorageAccess("full".into()));
+                    }
+                    if *left != usize::MAX {
+                        *left -= 1;
+                    }
                 }
                 if secret.len() > self.limit {
                     return Err(Error::TooLong("secret".into(), self.limit as u32));

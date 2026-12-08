@@ -2,7 +2,9 @@
 //! page on phones. An empty field is a switcher (pinned, recent, commands); words find
 //! conversations by name, people in directories and messages, with the matches marked.
 
+pub mod conversation;
 mod model;
+pub mod syntax;
 
 use std::collections::HashMap;
 
@@ -10,29 +12,47 @@ use nsh_core::keymap::Keystroke;
 use nsh_core::prelude::*;
 use xenia_core::{ConversationRef, ConversationSummary, MessageHit};
 
-pub use model::{FoundPerson, SearchModel, matching};
+pub use model::{FoundPerson, FoundRoom, SearchModel, matching};
 
 use crate::engine::{AppStore, AvatarSource, app_store};
 use crate::screens::lists::{self, copy};
 use crate::shell::{Nav, nav};
 use crate::theme::{Role, TextRole, Typeset, person_index, platform, tone};
 use crate::ui::{
-    AvatarKind, AvatarSize, CommandEntry, CommandItem, Icon, IconSize, avatar, command_palette, empty_state, icon,
-    marked_text, press_row, search_field, spinner,
+    AvatarKind, AvatarSize, CommandEntry, CommandItem, Icon, IconSize, SearchKeys, avatar, command_palette,
+    empty_state, icon, marked_text, press_row, search_field_with, spinner,
 };
 
 /// A command search can run, found by its name or a word for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteAction {
+    NewMessage,
+    NewGroup,
+    BrowseRooms,
     Settings,
     MarkAllRead,
 }
 
 impl PaletteAction {
-    const ALL: [PaletteAction; 2] = [PaletteAction::Settings, PaletteAction::MarkAllRead];
+    const ALL: [PaletteAction; 5] = [
+        PaletteAction::NewMessage,
+        PaletteAction::NewGroup,
+        PaletteAction::BrowseRooms,
+        PaletteAction::Settings,
+        PaletteAction::MarkAllRead,
+    ];
+
+    /// The commands this setup can run: Browse Rooms needs a server with a directory.
+    fn available(store: AppStore) -> impl Iterator<Item = PaletteAction> {
+        let browse = !crate::screens::rooms::directory_accounts(store).is_empty();
+        Self::ALL.into_iter().filter(move |a| *a != PaletteAction::BrowseRooms || browse)
+    }
 
     pub fn title(self) -> &'static str {
         match self {
+            PaletteAction::NewMessage => "New Message",
+            PaletteAction::NewGroup => "New Group",
+            PaletteAction::BrowseRooms => "Browse Rooms",
             PaletteAction::Settings => "Settings",
             PaletteAction::MarkAllRead => "Mark All as Read",
         }
@@ -40,6 +60,9 @@ impl PaletteAction {
 
     fn icon(self) -> Icon {
         match self {
+            PaletteAction::NewMessage => Icon::Compose,
+            PaletteAction::NewGroup => Icon::People,
+            PaletteAction::BrowseRooms => Icon::Globe,
             PaletteAction::Settings => Icon::Settings,
             PaletteAction::MarkAllRead => Icon::CheckCircle,
         }
@@ -47,6 +70,9 @@ impl PaletteAction {
 
     fn shortcut(self) -> &'static str {
         match self {
+            PaletteAction::NewMessage => "mod+n",
+            PaletteAction::NewGroup => "shift+mod+n",
+            PaletteAction::BrowseRooms => "shift+mod+b",
             PaletteAction::Settings => "mod+,",
             PaletteAction::MarkAllRead => "shift+mod+k",
         }
@@ -54,6 +80,9 @@ impl PaletteAction {
 
     fn keywords(self) -> &'static [&'static str] {
         match self {
+            PaletteAction::NewMessage => &["compose", "write", "chat", "start", "dm"],
+            PaletteAction::NewGroup => &["compose", "create", "room", "start"],
+            PaletteAction::BrowseRooms => &["join", "directory", "public", "explore", "find"],
             PaletteAction::Settings => &["preferences", "account", "options"],
             PaletteAction::MarkAllRead => &["unread", "clear"],
         }
@@ -76,6 +105,7 @@ pub enum Hit {
     Conversation(ConversationSummary),
     Person(FoundPerson),
     Message(MessageHit),
+    PublicRoom(FoundRoom),
     Action(PaletteAction),
 }
 
@@ -85,6 +115,7 @@ impl Hit {
             Hit::Conversation(c) => format!("room:{}|{}", c.account_id, c.id),
             Hit::Person(p) => format!("person:{}|{}", p.account, p.person.user_id),
             Hit::Message(m) => format!("message:{}|{}", m.account_id, m.event_id),
+            Hit::PublicRoom(r) => format!("public:{}|{}", r.account, r.room.id),
             Hit::Action(a) => format!("action:{}", a.title()),
         }
     }
@@ -94,13 +125,15 @@ impl Hit {
             Hit::Conversation(c) => c.name.clone(),
             Hit::Person(p) => p.person.name(),
             Hit::Message(m) => m.text.clone(),
+            Hit::PublicRoom(r) => r.room.name.clone(),
             Hit::Action(a) => a.title().into(),
         }
     }
 }
 
 /// The sections search shows now, in order, each with its results.
-pub fn sections(store: AppStore, search: SearchModel) -> Vec<(&'static str, Vec<Hit>)> {
+/// `commands` adds the Commands section (the desktop palette; phones search only).
+pub fn sections(store: AppStore, search: SearchModel, commands: bool) -> Vec<(&'static str, Vec<Hit>)> {
     let term = search.trimmed();
     let mut out: Vec<(&'static str, Vec<Hit>)> = Vec::new();
     let mut add = |title: &'static str, hits: Vec<Hit>| {
@@ -116,14 +149,19 @@ pub fn sections(store: AppStore, search: SearchModel) -> Vec<(&'static str, Vec<
             list.rows.iter().filter(|c| !c.is_invite).take(6).cloned().map(Hit::Conversation).collect();
         add("Pinned", pins);
         add("Recent", recent);
-        add("Commands", PaletteAction::ALL.into_iter().map(Hit::Action).collect());
+        if commands {
+            add("Commands", PaletteAction::available(store).map(Hit::Action).collect());
+        }
         return out;
     }
     let conversations = search.conversations.get();
     add("Top Hit", conversations.iter().take(1).cloned().map(Hit::Conversation).collect());
     add("Conversations", conversations.iter().skip(1).take(7).cloned().map(Hit::Conversation).collect());
     add("People", search.people.get().into_iter().take(6).map(Hit::Person).collect());
-    add("Commands", PaletteAction::ALL.into_iter().filter(|a| a.matches(&term)).map(Hit::Action).collect());
+    if commands {
+        add("Commands", PaletteAction::available(store).filter(|a| a.matches(&term)).map(Hit::Action).collect());
+    }
+    add("Public Rooms", search.rooms.get().into_iter().take(5).map(Hit::PublicRoom).collect());
     add("Messages", search.messages.get().into_iter().map(Hit::Message).collect());
     out
 }
@@ -132,9 +170,11 @@ pub fn sections(store: AppStore, search: SearchModel) -> Vec<(&'static str, Vec<
 pub fn choose(store: AppStore, nav: Nav, hit: &Hit, compact: bool) {
     match hit {
         Hit::Conversation(c) => nav.open(lists::actions::reference(c), compact),
-        Hit::Message(m) => {
-            nav.open(ConversationRef { account_id: m.account_id.clone(), id: m.room_id.clone() }, compact)
-        }
+        Hit::Message(m) => nav.open_message(
+            ConversationRef { account_id: m.account_id.clone(), id: m.room_id.clone() },
+            Some(m.event_id.clone()),
+            compact,
+        ),
         Hit::Person(p) => {
             let (account, user) = (p.account.clone(), p.person.user_id.clone());
             let reply =
@@ -146,6 +186,17 @@ pub fn choose(store: AppStore, nav: Nav, hit: &Hit, compact: bool) {
                 }
             });
         }
+        Hit::PublicRoom(r) => {
+            if r.room.is_joined {
+                nav.open(ConversationRef { account_id: r.account.clone(), id: r.room.id.clone() }, compact);
+            } else {
+                let address = r.room.alias.clone().unwrap_or_else(|| r.room.id.clone());
+                crate::screens::rooms::join(store, r.account.clone(), address, || {});
+            }
+        }
+        Hit::Action(PaletteAction::NewMessage) => nav.new_message(),
+        Hit::Action(PaletteAction::NewGroup) => nav.new_group(),
+        Hit::Action(PaletteAction::BrowseRooms) => nav.browse_rooms(),
         Hit::Action(PaletteAction::Settings) => nav.settings.set(true),
         Hit::Action(PaletteAction::MarkAllRead) => {
             let page = nav.page.get_untracked();
@@ -196,9 +247,11 @@ fn hit_row(store: AppStore, hit: &Hit) -> AnyElement {
         ),
         Hit::Message(m) => {
             let room = store.conversation(&ConversationRef { account_id: m.account_id.clone(), id: m.room_id.clone() });
-            let who = if m.is_own { "You".to_owned() } else { m.sender_name.clone() };
+            let who = if m.is_own { "You".to_owned() } else { sender_name(store, m) };
+            let direct = room.as_ref().is_some_and(|r| r.is_dm || r.is_direct);
             let place = room.map(|r| r.name).unwrap_or_default();
-            let mut runs = vec![(format!("{who}: "), false)];
+            // In a chat with one person the place already says who.
+            let mut runs = if direct { Vec::new() } else { vec![(format!("{who}: "), false)] };
             runs.extend(m.snippet.iter().map(|mark| (mark.text.clone(), mark.is_match)));
             let time = copy::list_time(m.timestamp_ms, untracked(locale_settings).hour_cycle.twelve_hour());
             (
@@ -209,6 +262,33 @@ fn hit_row(store: AppStore, hit: &Hit) -> AnyElement {
                 marked_text(runs, TextRole::Body, 2).into_element(),
                 Some(
                     text(if place.is_empty() { time } else { format!("{place}, {time}") })
+                        .typeset(TextRole::Footnote)
+                        .text_color(tone(Role::MutedForeground))
+                        .number_of_lines(1)
+                        .into_element(),
+                ),
+            )
+        }
+        Hit::PublicRoom(r) => {
+            let members = if r.room.member_count == 1 {
+                "1 member".to_owned()
+            } else {
+                format!("{} members", r.room.member_count)
+            };
+            let detail = match r.room.topic.as_deref().filter(|t| !t.trim().is_empty()) {
+                Some(topic) => format!("{members}, {topic}"),
+                None => members,
+            };
+            (
+                avatar(r.room.name.clone())
+                    .size(AvatarSize::Points(28.0))
+                    .kind(AvatarKind::Room)
+                    .color(person_index(&r.room.id))
+                    .source(AvatarSource::new(&r.account, r.room.avatar_url.as_deref()))
+                    .into_element(),
+                text(r.room.name.clone()).typeset(TextRole::Body).number_of_lines(1).into_element(),
+                Some(
+                    text(detail)
                         .typeset(TextRole::Footnote)
                         .text_color(tone(Role::MutedForeground))
                         .number_of_lines(1)
@@ -246,6 +326,21 @@ fn hit_row(store: AppStore, hit: &Hit) -> AnyElement {
         .child(view().flex_1().min_w(px(0.0)).gap(px(1.0)).child(title).child(detail))
         .child(shortcut)
         .into_element()
+}
+
+/// Who sent `m`, by the name they go by: the core's name, else the chat's name when it is a chat
+/// with them, else the address.
+fn sender_name(store: AppStore, m: &MessageHit) -> String {
+    let local = m.sender_id.trim_start_matches('@').split(':').next().unwrap_or_default();
+    if !m.sender_name.trim().is_empty() && m.sender_name != local && m.sender_name != m.sender_id {
+        return m.sender_name.clone();
+    }
+    let room = store.conversation(&ConversationRef { account_id: m.account_id.clone(), id: m.room_id.clone() });
+    match room {
+        Some(r) if r.dm_user_id.as_deref() == Some(m.sender_id.as_str()) => r.name,
+        _ if m.sender_name.trim().is_empty() => m.sender_id.clone(),
+        _ => m.sender_name.clone(),
+    }
 }
 
 /// The status under the results: searching, nothing found, or the message search failing.
@@ -288,7 +383,7 @@ pub fn palette(on_close: impl Fn() + Clone + 'static) -> impl IntoElement {
     let store = app_store();
     let nav = nav();
     let search = SearchModel::new(store);
-    let found = computed(move || sections(store, search));
+    let found = computed(move || sections(store, search, true));
     let by_id = computed(move || {
         found.with(|s| {
             s.iter().flat_map(|(_, hits)| hits.iter().map(|h| (h.id(), h.clone()))).collect::<HashMap<_, _>>()
@@ -309,9 +404,10 @@ pub fn palette(on_close: impl Fn() + Clone + 'static) -> impl IntoElement {
     view()
         .w_full()
         .gap_1()
+        .test_id("search-everything")
         .child(
             command_palette(
-                "Search conversations, people and messages",
+                "Search",
                 items,
                 move || SharedString::from(search.query.get()),
                 move |q| search.set_query(q.to_string()),
@@ -329,55 +425,61 @@ pub fn palette(on_close: impl Fn() + Clone + 'static) -> impl IntoElement {
         .child(status(search))
 }
 
-/// The phone search page's content: a field under the header and sections of results.
-pub fn search_page() -> impl IntoElement {
+/// The phone search page: its field (for the page's header, with the keyboard on arrival) and its
+/// sections of results, sharing one search. No commands on phones: they search.
+pub fn search_parts() -> (AnyElement, AnyElement) {
     let store = app_store();
     let nav = nav();
     let search = SearchModel::new(store);
-    let found = computed(move || sections(store, search));
+    let found = computed(move || sections(store, search, false));
     let margin = untracked(crate::theme::metrics).margin;
-    view()
+    let field = element_ref();
+    spawn(async move {
+        timer(std::time::Duration::from_millis(0)).await;
+        field.focus();
+    });
+    let keys = SearchKeys { field: Some(field), ..SearchKeys::default() };
+    let input =
+        search_field_with("Search", move || search.query.get(), move |q| search.set_query(q), keys).into_element();
+    let results = scroll()
         .flex_1()
-        .child(view().px(px(margin)).py_2().child(search_field(
-            "Search conversations, people and messages",
-            move || search.query.get(),
-            move |q| search.set_query(q),
-        )))
+        .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+        .test_id("search-results")
         .child(
-            scroll().flex_1().keyboard_dismiss_mode(KeyboardDismissMode::OnDrag).child(
-                view()
-                    .pb_safe_area()
-                    .child(dynamic(move || {
-                        found
-                            .get()
-                            .into_iter()
-                            .map(|(title, hits)| {
-                                untracked(|| {
-                                    view()
-                                        .pt_3()
-                                        .child(
-                                            text(title)
-                                                .typeset_weight(TextRole::Subhead, FontWeight::SEMIBOLD)
-                                                .text_color(tone(Role::MutedForeground))
-                                                .px(px(margin))
-                                                .pb_1()
-                                                .role(AccessibilityRole::Header),
+            view()
+                .pb_safe_area()
+                .child(dynamic(move || {
+                    found
+                        .get()
+                        .into_iter()
+                        .map(|(title, hits)| {
+                            untracked(|| {
+                                view()
+                                    .pt_3()
+                                    .child(
+                                        text(title)
+                                            .typeset_weight(TextRole::Subhead, FontWeight::SEMIBOLD)
+                                            .text_color(tone(Role::MutedForeground))
+                                            .px(px(margin))
+                                            .pb_1()
+                                            .role(AccessibilityRole::Header),
+                                    )
+                                    .children(hits.into_iter().map(|hit| {
+                                        let chosen = hit.clone();
+                                        let label = hit.label();
+                                        press_row(
+                                            label,
+                                            move || choose(store, nav, &chosen, true),
+                                            hit_row(store, &hit),
                                         )
-                                        .children(hits.into_iter().map(|hit| {
-                                            let chosen = hit.clone();
-                                            let label = hit.label();
-                                            press_row(
-                                                label,
-                                                move || choose(store, nav, &chosen, true),
-                                                hit_row(store, &hit),
-                                            )
-                                        }))
-                                        .into_element()
-                                })
+                                    }))
+                                    .into_element()
                             })
-                            .collect::<Vec<_>>()
-                    }))
-                    .child(status(search)),
-            ),
+                        })
+                        .collect::<Vec<_>>()
+                }))
+                .child(status(search)),
         )
+        .into_element();
+    (input, results)
 }

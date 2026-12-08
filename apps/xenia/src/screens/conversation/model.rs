@@ -8,8 +8,8 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use tokio::sync::{mpsc, oneshot, watch};
 use xenia_core::{
-    Attachment, ComposedMessage, ConversationRef, EditableText, ReadReceipts, Reader, TimelineController,
-    TimelineFocus, TimelineListener, TimelineUpdate,
+    AccountId, Attachment, ComposedMessage, ConversationRef, EditableText, LinkPreview, ReadReceipts, Reader,
+    TimelineController, TimelineFocus, TimelineListener, TimelineUpdate,
 };
 
 use super::prep::{self, Clock, Prepared, Previous};
@@ -38,6 +38,15 @@ pub trait Backend {
     fn forward(&self, row_id: String, to: ConversationRef) -> Reply<()>;
     fn permalink(&self, row_id: String) -> Reply<String>;
     fn read_receipts(&self, row_id: String) -> Reply<ReadReceipts>;
+    /// The whole selection, replacing an earlier vote; empty withdraws it.
+    fn vote(&self, row_id: String, answer_ids: Vec<String>) -> Reply<()>;
+    fn end_poll(&self, row_id: String) -> Reply<()>;
+    fn create_poll(&self, question: String, answers: Vec<String>, max_selections: u32, disclosed: bool) -> Reply<()>;
+    fn report(&self, row_id: String, reason: Option<String>) -> Reply<()>;
+    /// A link's card, read by the account's server; `None` when the page has nothing to show.
+    fn link_preview(&self, url: String) -> Reply<Option<LinkPreview>>;
+    /// Blocks `user_id` on this conversation's account.
+    fn block(&self, user_id: String) -> Reply<()>;
 }
 
 /// A reply that is already there.
@@ -64,6 +73,7 @@ impl TimelineListener for Listener {
 /// taken before it opened wait for it.
 pub struct CoreBackend {
     store: AppStore,
+    account: AccountId,
     controller: watch::Receiver<Option<Arc<TimelineController>>>,
 }
 
@@ -89,7 +99,7 @@ impl CoreBackend {
     ) -> Rc<Self> {
         let (tx, rx) = watch::channel(None);
         let account = conversation.account_id.clone();
-        let reply = store.call_for(account, move |m| async move {
+        let reply = store.call_for(account.clone(), move |m| async move {
             let controller = m.timeline(conversation, focus, Arc::new(Listener(feed))).await?;
             let _ = tx.send(Some(Arc::clone(&controller)));
             Ok(())
@@ -99,7 +109,7 @@ impl CoreBackend {
                 on_failed(error);
             }
         });
-        Rc::new(Self { store, controller: rx })
+        Rc::new(Self { store, account, controller: rx })
     }
 
     /// Runs `work` with the controller on the engine thread, once it is there.
@@ -197,6 +207,32 @@ impl Backend for CoreBackend {
     fn read_receipts(&self, row_id: String) -> Reply<ReadReceipts> {
         self.with(move |c| async move { c.read_receipts(row_id).await })
     }
+
+    fn vote(&self, row_id: String, answer_ids: Vec<String>) -> Reply<()> {
+        self.with(move |c| async move { c.vote(row_id, answer_ids).await })
+    }
+
+    fn end_poll(&self, row_id: String) -> Reply<()> {
+        self.with(move |c| async move { c.end_poll(row_id).await })
+    }
+
+    fn create_poll(&self, question: String, answers: Vec<String>, max_selections: u32, disclosed: bool) -> Reply<()> {
+        self.with(move |c| async move { c.create_poll(question, answers, max_selections, disclosed).await })
+    }
+
+    fn report(&self, row_id: String, reason: Option<String>) -> Reply<()> {
+        self.with(move |c| async move { c.report(row_id, reason).await })
+    }
+
+    fn link_preview(&self, url: String) -> Reply<Option<LinkPreview>> {
+        let account = self.account.clone();
+        self.store.call_for(account.clone(), move |m| async move { m.link_preview(account, url).await })
+    }
+
+    fn block(&self, user_id: String) -> Reply<()> {
+        let account = self.account.clone();
+        self.store.call_for(account.clone(), move |m| async move { m.block(account, user_id).await })
+    }
 }
 
 /// The open conversation's state on the UI thread.
@@ -244,7 +280,12 @@ impl Timeline {
                     (prepared, prev)
                 })
                 .await;
-                let Ok((prepared, prev)) = done else { break };
+                let Ok((prepared, prev)) = done else {
+                    // Preparing failed (a panic on the worker): say so rather than stop silently.
+                    log::error!("the timeline couldn't be prepared");
+                    self.failed.set(Some(ActionError::Core(xenia_core::XeniaError::Unsupported)));
+                    break;
+                };
                 previous = Some(prev);
                 // Anything newer that came in while this one was prepared wins next round.
                 self.prepared.set(Shared::new(prepared));

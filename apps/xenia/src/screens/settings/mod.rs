@@ -2,6 +2,7 @@
 //! a window of panes on macOS (toolbar), GNOME (view switcher) and Windows (navigation list).
 
 mod account;
+mod extra;
 mod organize;
 mod pages;
 
@@ -14,7 +15,7 @@ use xenia_core::AccountId;
 use super::accounts::nav::{Stack, grouped_page as page};
 use super::accounts::{AccountRoute, FlowActions, account_page};
 use crate::engine::app_store;
-use crate::theme::{Platform, Role, platform, tone};
+use crate::theme::{Moves, Platform, Role, Typeset, platform, tone};
 use crate::ui::{Icon, PaneItem, pane_switcher};
 
 /// A settings page.
@@ -27,6 +28,8 @@ pub enum SettingsRoute {
     /// A category's editor; `None` makes a new one.
     Category(Option<String>),
     ChatBackup(AccountId),
+    /// The people an account blocked (phones; the desktops show them on the account's page).
+    Blocked(AccountId),
     Devices(AccountId),
     Licenses,
     /// Adding an account, signing in again, a contact code.
@@ -51,6 +54,9 @@ pub enum Pane {
     Organize,
     Notifications,
     Privacy,
+    /// The phones' page for how conversations read; the desktops put it in General.
+    Conversations,
+    Storage,
     Appearance,
     About,
 }
@@ -63,6 +69,8 @@ impl Pane {
             Pane::Organize => "Organize",
             Pane::Notifications => "Notifications",
             Pane::Privacy => "Privacy",
+            Pane::Conversations => "Conversations",
+            Pane::Storage => "Storage",
             Pane::Appearance => "Appearance",
             Pane::About => "About",
         }
@@ -75,6 +83,8 @@ impl Pane {
             Pane::Organize => Icon::Grid,
             Pane::Notifications => Icon::Bell,
             Pane::Privacy => Icon::Shield,
+            Pane::Conversations => Icon::Chats,
+            Pane::Storage => Icon::Download,
             Pane::Appearance => Icon::Palette,
             Pane::About => Icon::Info,
         }
@@ -82,7 +92,8 @@ impl Pane {
 
     fn tint(self) -> Role {
         match self {
-            Pane::General | Pane::About => Role::MutedForeground,
+            Pane::General | Pane::About | Pane::Storage => Role::MutedForeground,
+            Pane::Conversations => Role::Success,
             Pane::Accounts => Role::Primary,
             Pane::Organize => Role::Warning,
             Pane::Notifications => Role::Destructive,
@@ -92,9 +103,17 @@ impl Pane {
     }
 
     fn parse(text: &str) -> Option<Pane> {
-        [Pane::General, Pane::Accounts, Pane::Organize, Pane::Notifications, Pane::Privacy]
-            .into_iter()
-            .find(|p| p.title() == text)
+        [
+            Pane::General,
+            Pane::Accounts,
+            Pane::Organize,
+            Pane::Notifications,
+            Pane::Privacy,
+            Pane::Conversations,
+            Pane::Storage,
+        ]
+        .into_iter()
+        .find(|p| p.title() == text)
     }
 }
 
@@ -136,7 +155,10 @@ pub fn settings_screen() -> impl IntoElement {
         }
         stack.reset(route);
     }
-    if std::env::var("XENIA_SETTINGS_PAGE").is_ok_and(|p| matches!(p.as_str(), "Account" | "ChatBackup" | "Devices")) {
+    if cfg!(debug_assertions)
+        && std::env::var("XENIA_SETTINGS_PAGE")
+            .is_ok_and(|p| matches!(p.as_str(), "Account" | "ChatBackup" | "Devices" | "Blocked"))
+    {
         pane.set(Pane::Accounts);
         stack.reset(SettingsRoute::Pane(Pane::Accounts));
     }
@@ -149,41 +171,64 @@ pub fn settings_screen() -> impl IntoElement {
         list.extend([Pane::Notifications, Pane::Privacy]);
         list
     };
-    let switcher = dynamic(move || {
-        let items = panes()
-            .into_iter()
-            .map(|p| PaneItem { value: p.title().into(), icon: p.icon(), label: p.title().into() })
-            .collect();
-        pane_switcher(
-            "Settings",
-            items,
-            move || pane.get().title().into(),
-            move |chosen: SharedString| {
-                if let Some(next) = Pane::parse(&chosen) {
-                    pane.set(next);
-                    stack.reset(SettingsRoute::Pane(next));
-                }
-            },
-        )
-    });
+    // Below 640 points the switcher goes compact: glyphs alone on Windows, a bottom bar on GNOME.
+    let width = signal(f32::MAX);
+    let compact = computed(move || width.get() < COMPACT_BELOW);
+    let switcher = move || {
+        dynamic(move || {
+            let items = panes()
+                .into_iter()
+                .map(|p| PaneItem { value: p.title().into(), icon: p.icon(), label: p.title().into() })
+                .collect();
+            pane_switcher(
+                "Settings",
+                items,
+                move || pane.get().title().into(),
+                move |chosen: SharedString| {
+                    if let Some(next) = Pane::parse(&chosen) {
+                        pane.set(next);
+                        stack.reset(SettingsRoute::Pane(next));
+                    }
+                },
+                compact.get(),
+            )
+        })
+    };
     let content = view().flex_1().bg(tone(Role::GroupedBackground)).child(settings_stack(stack));
+    let root = view().flex_1().bg(tone(Role::Background)).on_layout(move |b: &Bounds<Points>| {
+        let w = b.size.width.0;
+        if (w < COMPACT_BELOW) != (untracked(|| width.get()) < COMPACT_BELOW) {
+            width.set(w);
+        }
+    });
     if p == Platform::Windows {
-        view()
-            .flex_1()
-            .flex_row()
-            .bg(tone(Role::Background))
-            .child(view().w(px(260.0)).pt_2().child(switcher))
+        root.flex_row()
+            .child(
+                view()
+                    .w(move || px(if compact.get() { 56.0 } else { 260.0 }))
+                    .pt_2()
+                    .moves_all(crate::theme::MotionDuration::Base, crate::theme::Ease::Move)
+                    .child(switcher()),
+            )
             .child(view().flex_1().child(content))
             .into_element()
-    } else {
-        view()
-            .flex_1()
-            .bg(tone(Role::Background))
-            .child(view().bg(tone(Role::Layer)).child(switcher))
+    } else if p == Platform::Gnome {
+        root.child(when(move || !compact.get(), move || view().bg(tone(Role::Layer)).child(switcher())))
             .child(content)
+            .child(when(
+                move || compact.get(),
+                move || {
+                    view().bg(tone(Role::Layer)).border_t(px(1.0)).border_color(tone(Role::Border)).child(switcher())
+                },
+            ))
             .into_element()
+    } else {
+        root.child(view().bg(tone(Role::Layer)).child(switcher())).child(content).into_element()
     }
 }
+
+/// The width below which Settings' pane switcher goes compact.
+const COMPACT_BELOW: f32 = 640.0;
 
 /// Debug builds: `XENIA_SETTINGS_PAGE` opens a page at start (`Accounts`, `Privacy`, `Account`,
 /// `ChatBackup`, `Devices`, `Licenses`...), for screenshots. Pages of an account open once the
@@ -220,6 +265,7 @@ fn open_account_page_when_loaded(stack: Stack<SettingsRoute>) {
         "Account" => SettingsRoute::Account,
         "ChatBackup" => SettingsRoute::ChatBackup,
         "Devices" => SettingsRoute::Devices,
+        "Blocked" => SettingsRoute::Blocked,
         "ContactCode" => |id| SettingsRoute::Flow(AccountRoute::ContactCode(id)),
         "SignInAgain" => |id| SettingsRoute::Flow(AccountRoute::SignInAgain(id)),
         _ => return,
@@ -231,7 +277,7 @@ fn open_account_page_when_loaded(stack: Stack<SettingsRoute>) {
         if done.replace(true) {
             return;
         }
-        if matches!(name.as_str(), "ChatBackup" | "Devices") {
+        if matches!(name.as_str(), "ChatBackup" | "Devices" | "Blocked") {
             stack.push(SettingsRoute::Account(id.clone()));
         }
         stack.push(make(id));
@@ -252,9 +298,23 @@ fn settings_page_for(route: SettingsRoute, nav: SettingsNav, back: Option<Rc<dyn
     let titled = |title: &'static str, body: AnyElement| page(title, back.clone(), Vec::new(), false, body);
     match route {
         SettingsRoute::Home => page("Settings", None, Vec::new(), true, pages::home(nav).into_element()),
-        SettingsRoute::Pane(pane) if !p.is_mobile() && back.is_none() => nsh_base::nav_page()
-            .title(pane.title())
-            .child(view().flex_1().text_color(tone(Role::Foreground)).child(pages::pane(pane, nav))),
+        SettingsRoute::Pane(pane) if !p.is_mobile() && back.is_none() => {
+            nsh_base::nav_page().title(pane.title()).child(
+                view()
+                    .flex_1()
+                    .bg(tone(Role::GroupedBackground))
+                    .text_color(tone(Role::Foreground))
+                    // Windows Settings heads each page with its name, 28pt semibold.
+                    .child((p == Platform::Windows).then(|| {
+                        text(pane.title())
+                            .typeset(crate::theme::TextRole::Display)
+                            .role(AccessibilityRole::Header)
+                            .px(px(24.0))
+                            .pt(px(20.0))
+                    }))
+                    .child(pages::pane(pane, nav)),
+            )
+        }
         SettingsRoute::Pane(pane) => titled(pane.title(), pages::pane(pane, nav).into_element()),
         SettingsRoute::Account(id) => {
             let store = app_store();
@@ -268,6 +328,9 @@ fn settings_page_for(route: SettingsRoute, nav: SettingsNav, back: Option<Rc<dyn
         SettingsRoute::ChatBackup(id) => titled("Chat Backup", super::security::chat_backup(id).into_element()),
         SettingsRoute::Devices(id) => titled("Devices", super::security::devices(id).into_element()),
         SettingsRoute::Licenses => titled("Licenses", pages::licenses().into_element()),
+        SettingsRoute::Blocked(id) => {
+            titled("Blocked", crate::ui::settings_page(vec![extra::blocked_group(id)]).into_element())
+        }
         SettingsRoute::Flow(route) => {
             let push: Rc<dyn Fn(AccountRoute)> = Rc::new(move |r| nav.push(SettingsRoute::Flow(r)));
             let done: Rc<dyn Fn()> = Rc::new(move || nav.done_with_flow());

@@ -8,6 +8,7 @@ use xenia_core::{AccountId, ConversationRef, ConversationSummary, Scope};
 use crate::engine::{AppStore, ListSource};
 use crate::screens::accounts::AccountRoute;
 use crate::screens::compose::Opening;
+use crate::screens::conversation::Request;
 
 /// A page pushed over the list in the compact stack.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -79,6 +80,12 @@ pub struct Nav {
     pub pane_collapsed: Signal<bool>,
     /// The sidebar shows (Mac, GNOME, iPad).
     pub sidebar_shown: Signal<bool>,
+    /// What the menu or a search result asks of the open conversation.
+    pub request: Signal<Option<Request>>,
+    /// Browse Rooms, from this account's server when it names one.
+    pub browsing: Signal<Option<Option<AccountId>>>,
+    /// Asks the desktop list for the keyboard, so its arrows walk it after a click on a row.
+    pub list_focus: Signal<u64>,
 }
 
 impl Nav {
@@ -101,7 +108,36 @@ impl Nav {
             find: signal(0),
             pane_collapsed: signal(false),
             sidebar_shown: signal(true),
+            request: signal(None),
+            browsing: signal(None),
+            list_focus: signal(0),
         }
+    }
+
+    /// Opens `conversation` at the message `event_id` (a search result, a link to a message),
+    /// loading the timeline around it when it isn't loaded.
+    pub fn open_message(&self, conversation: ConversationRef, event_id: Option<String>, compact: bool) {
+        // Asked first, so a conversation opening for it starts around the message.
+        if let Some(event_id) = event_id {
+            self.request.set(Some(Request::Show { conversation: conversation.clone(), event_id }));
+        }
+        self.open(conversation, compact);
+    }
+
+    /// Asks the open conversation for `request` (Search in Conversation, Jump to Latest).
+    pub fn ask(&self, request: Request) {
+        if self.selected.get_untracked().is_some() {
+            self.request.set(Some(request));
+        }
+    }
+
+    /// Browse Rooms, from the account the list shows when it shows one.
+    pub fn browse_rooms(&self) {
+        let from = match self.page.get_untracked().source {
+            ListSource::Account(id) => Some(id),
+            _ => None,
+        };
+        self.browsing.set(Some(from));
     }
 
     /// Opens `conversation`: the detail column shows it, or the stack pushes it over the list
@@ -161,7 +197,7 @@ impl Nav {
     pub fn composed(&self, conversation: Option<ConversationRef>) {
         self.composing.set(None);
         if let Some(conversation) = conversation {
-            self.open(conversation, horizontal_size_class() == SizeClass::Compact);
+            self.open(conversation, super::is_compact());
         }
     }
 
@@ -225,6 +261,23 @@ impl Nav {
         };
         if let Some(target) = order.get(next) {
             self.open(target.clone(), compact);
+        }
+    }
+}
+
+impl Nav {
+    /// The arrow keys in a list: the row above or below opens, stopping at the ends.
+    pub fn move_selection(&self, order: &[ConversationRef], by: isize) {
+        let at = self.selected.get_untracked().and_then(|c| order.iter().position(|r| *r == c));
+        let next = match at {
+            Some(i) => (i as isize + by).clamp(0, order.len() as isize - 1) as usize,
+            None if by < 0 => order.len().saturating_sub(1),
+            None => 0,
+        };
+        if at != Some(next)
+            && let Some(target) = order.get(next)
+        {
+            self.open(target.clone(), false);
         }
     }
 }

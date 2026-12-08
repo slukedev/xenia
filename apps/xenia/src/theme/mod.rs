@@ -2,10 +2,14 @@
 //! (`DESIGN.md`). Raw values live only in `palettes/*.json` and the tables of this module; the `ui`
 //! layer reads roles from here and never a color, size or duration of its own.
 
+mod casing;
+pub mod dates;
 mod metrics;
 mod motion;
 mod typography;
 
+pub use casing::{Casing, cased, cased_for};
+pub use dates::DateStyle;
 pub use metrics::{Metrics, for_platform as metrics_for, metrics};
 pub use motion::{Ease, MotionDuration, MotionTokens, Moves, enter_motion, motion_tokens, transition_ms};
 pub use typography::{TextRole, TypeSpec, Typeset, type_spec};
@@ -183,6 +187,9 @@ pub enum Role {
     BubbleInForeground,
     BubbleOut,
     Link,
+    /// Text in the accent color: its readable tone on the background (libadwaita's
+    /// `accent_color`, Fluent's `AccentTextFillColorPrimary`).
+    AccentText,
     Success,
     Warning,
     Unread,
@@ -231,6 +238,7 @@ impl Role {
             Role::BubbleInForeground => "bubble-in-foreground",
             Role::BubbleOut => "bubble-out",
             Role::Link => "link",
+            Role::AccentText => "accent-text",
             Role::Success => "success",
             Role::Warning => "warning",
             Role::Unread => "unread",
@@ -269,15 +277,27 @@ pub fn person_color(index: usize) -> AdaptiveColor {
     theme.color(NAMES[index % PERSON_COLORS]).unwrap_or(theme.primary)
 }
 
-/// A stable color index for a name or id, so a person keeps one color everywhere.
+/// The person color every dialect's accent is: blue. People never wear it, so a face never
+/// reads as a control or as my own messages.
+pub const ACCENT_PERSON_COLOR: usize = 4;
+
+/// A stable color index for a person's or room's id, so they keep one color everywhere. Seeded
+/// as the core's `avatar_color_index` (Java's string hash, stable across runs and platforms) and
+/// spread over every person color but the accent's.
 pub fn person_index(key: &str) -> usize {
-    // FNV-1a: stable across runs and platforms, unlike `DefaultHasher`.
-    let mut hash: u32 = 0x811c_9dc5;
-    for b in key.bytes() {
-        hash ^= u32::from(b);
-        hash = hash.wrapping_mul(0x0100_0193);
+    let mut hash: i32 = 0;
+    for unit in key.encode_utf16() {
+        hash = hash.wrapping_mul(31).wrapping_add(i32::from(unit));
     }
-    (hash as usize) % PERSON_COLORS
+    // Ids differ mostly in a few middle characters; mixing spreads them over the palette.
+    let mut mixed = hash.unsigned_abs();
+    mixed ^= mixed >> 16;
+    mixed = mixed.wrapping_mul(0x85eb_ca6b);
+    mixed ^= mixed >> 13;
+    mixed = mixed.wrapping_mul(0xc2b2_ae35);
+    mixed ^= mixed >> 16;
+    let index = mixed as usize % (PERSON_COLORS - 1);
+    if index >= ACCENT_PERSON_COLOR { index + 1 } else { index }
 }
 
 /// Radius token `name` in points (`radius-control`, `radius-card`, ...).
@@ -419,15 +439,79 @@ mod tests {
                 ("background", "foreground"),
                 ("bubble-in", "bubble-in-foreground"),
             ] {
+                let filled = bg;
                 let (Some(bg), Some(fg)) = (tokens.color(bg), tokens.color(fg)) else {
                     panic!("{platform:?} {bg}");
                 };
+                // iOS fills with systemBlue itself, as Apple does: white on it is 4.0:1 (3.7:1 in
+                // dark), under labels of 17 points semibold. Increase Contrast darkens it.
+                let floor = if platform == Platform::Ios && !contrast && filled == "primary" { 3.5 } else { 4.5 };
                 for (b, f) in [(bg.light, fg.light), (bg.dark, fg.dark)] {
                     let ratio = b.contrast_ratio(b.blend(f));
-                    assert!(ratio >= 4.5, "{platform:?} contrast {contrast} {bg:?}: {ratio}");
+                    assert!(ratio >= floor, "{platform:?} contrast {contrast} {bg:?}: {ratio}");
                 }
             }
         }
+    }
+
+    /// Text roles set small (footnotes, times, status words), and what they sit on.
+    const SMALL_TEXT: [&str; 6] = ["muted-foreground", "accent-text", "link", "destructive", "success", "warning"];
+    const SURFACES: [&str; 6] = ["background", "grouped-background", "card", "layer", "sidebar", "popover"];
+
+    /// The lowest contrast of `fg` over each surface, in light and dark.
+    fn lowest(tokens: &Tokens, fg: &str) -> f32 {
+        lowest_on(tokens, fg, &SURFACES)
+    }
+
+    fn lowest_on(tokens: &Tokens, fg: &str, surfaces: &[&str]) -> f32 {
+        let (Some(base), Some(ink)) = (tokens.color("background"), tokens.color(fg)) else {
+            panic!("{fg}");
+        };
+        let mut low = f32::MAX;
+        for surface in surfaces {
+            let Some(s) = tokens.color(surface) else { continue };
+            for (b, s, f) in [(base.light, s.light, ink.light), (base.dark, s.dark, ink.dark)] {
+                let under = b.blend(s);
+                low = low.min(under.contrast_ratio(under.blend(f)));
+            }
+        }
+        low
+    }
+
+    #[test]
+    fn small_text_reads_with_increase_contrast() {
+        for platform in Platform::ALL {
+            let Ok(tokens) = tokens_for(platform, true) else { panic!("{platform:?} parses") };
+            for fg in SMALL_TEXT {
+                let ratio = lowest(&tokens, fg);
+                assert!(ratio >= 4.5, "{platform:?} {fg}: {ratio}");
+            }
+        }
+    }
+
+    // Apple's secondary label and systemBlue sit under 4.5:1 on white by design; elsewhere the
+    // native values reach it on the content surfaces (libadwaita's accent text is 4.0:1 on its
+    // sidebar).
+    #[test]
+    fn secondary_and_accent_text_read_where_native_values_allow() {
+        for platform in [Platform::Android, Platform::Windows, Platform::Gnome] {
+            let Ok(tokens) = tokens_for(platform, false) else { panic!("{platform:?} parses") };
+            for fg in ["muted-foreground", "accent-text"] {
+                let ratio = lowest_on(&tokens, fg, &["background", "grouped-background", "card", "popover"]);
+                assert!(ratio >= 4.5, "{platform:?} {fg}: {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn apple_and_gnome_accents_are_their_own() {
+        let accent = |p, role: &str| tokens_for(p, false).ok().and_then(|t| t.color(role));
+        let hex = |c: Option<AdaptiveColor>| c.map(|c| (c.light.to_hex(), c.dark.to_hex()));
+        let blue = Some(("#007AFF".to_owned(), "#0A84FF".to_owned()));
+        assert_eq!(hex(accent(Platform::Ios, "primary")), blue);
+        assert_eq!(hex(accent(Platform::Ios, "link")), blue);
+        assert_eq!(hex(accent(Platform::Ios, "person-4")), blue);
+        assert_eq!(hex(accent(Platform::Gnome, "accent-text")).map(|c| c.1), Some("#78AEED".to_owned()));
     }
 
     #[test]
@@ -450,7 +534,25 @@ mod tests {
         assert!(person_index("x") < PERSON_COLORS);
     }
 
-    const ALL_ROLES: [Role; 42] = [
+    #[test]
+    fn people_spread_over_the_colors_but_the_accent() {
+        let ids: Vec<String> = ["mom", "dad", "theo", "nina", "luke", "maya", "sam", "priya", "alex", "zoe"]
+            .iter()
+            .flat_map(|n| [format!("@{n}:localhost"), format!("{n}@localhost"), format!("!{n}room:localhost")])
+            .collect();
+        let mut used = [0_usize; PERSON_COLORS];
+        for id in &ids {
+            used[person_index(id)] += 1;
+        }
+        assert_eq!(used[ACCENT_PERSON_COLOR], 0, "{used:?}");
+        let colors = used.iter().filter(|n| **n > 0).count();
+        assert_eq!(colors, PERSON_COLORS - 1, "{used:?}");
+        assert!(used.iter().all(|n| *n <= ids.len() / 4), "{used:?}");
+        let family = ["@mom:localhost", "@theo:localhost", "!family:localhost"].map(person_index);
+        assert!(family[0] != family[1] || family[1] != family[2], "{family:?}");
+    }
+
+    const ALL_ROLES: [Role; 43] = [
         Role::Background,
         Role::Foreground,
         Role::GroupedBackground,
@@ -483,6 +585,7 @@ mod tests {
         Role::BubbleInForeground,
         Role::BubbleOut,
         Role::Link,
+        Role::AccentText,
         Role::Success,
         Role::Warning,
         Role::Unread,

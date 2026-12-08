@@ -11,8 +11,10 @@ mod bars;
 mod bubble;
 mod button;
 mod conversation_row;
+mod emoji;
 mod feedback;
 mod field;
+mod find;
 mod form;
 mod header_fields;
 mod lifted;
@@ -33,16 +35,18 @@ pub use avatar::{
     AccountBadge, Avatar, AvatarKind, AvatarSize, BadgeTone, avatar, badge, count_badge, room_marker, unread_dot,
 };
 pub use bars::{
-    page_header, page_header_on, page_header_titled, tab_bar, toolbar, toolbar_cluster, toolbar_divider,
+    page_header, page_header_on, page_header_titled, tab_bar, toolbar, toolbar_cluster, toolbar_divider, top_of_window,
     window_title_bar, window_title_bar_on,
 };
-pub use bubble::{Delivery, MessageBubble, RunPosition, message_bubble, message_bubble_with};
+pub use bubble::{Delivery, MessageBubble, RunPosition, bubble_fill, message_bubble, message_bubble_with};
 pub use button::{Button, ButtonEvent, ButtonProps, ButtonVariant, button, icon_button};
 pub use conversation_row::{
     ConversationRowData, PreviewLead, UnreadMark, conversation_row, conversation_row_skeleton, list_link_row,
 };
+pub use emoji::emoji_picker;
 pub use feedback::{SkeletonShape, empty_state, progress_bar, skeleton, spinner};
-pub use field::{FieldContent, TextField, search_field, text_field};
+pub use field::{FieldContent, SearchKeys, TextField, search_field, search_field_with, text_field};
+pub use find::{choice_chip, result_row};
 pub use form::{
     Footer, code_well, content_row, control_row, control_row_with, group, hero, hero_tile, row_icon, settings_page,
     status_line, swatch_picker, symbol_picker, value_row,
@@ -60,7 +64,7 @@ pub use segmented::{SegmentStyle, segmented};
 pub use select::select;
 pub use sidebar::{
     ItemTint, category_button, filter_chip, marked_text, notice_banner, press_row, search_trigger, sidebar_heading,
-    sidebar_item, tab_item,
+    sidebar_item, tab_item, tab_item_counted,
 };
 pub use switch::switch;
 pub use toast::{ToastMessage, Toaster, show_toast, toaster};

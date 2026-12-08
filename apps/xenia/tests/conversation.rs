@@ -63,11 +63,26 @@ fn ConversationHarness(props: HarnessProps) -> impl IntoElement {
 }
 
 fn body(store: AppStore) -> impl IntoElement {
-    let (ctx, backend) = preview::context(store, fixtures::sample(), vec![fixtures::history("old", 20)]);
+    let (mut ctx, backend) = preview::context(store, fixtures::sample(), vec![fixtures::history("old", 20)]);
     let prepared = ctx.timeline.prepared;
+    let failed = ctx.timeline.failed;
     let calls = signal(String::from("calls:"));
+    let retried = signal(0_u32);
+    ctx.composer.members.set(Some(vec![xenia_core::Member {
+        user_id: "@maya:example.org".into(),
+        name: "Maya".into(),
+        avatar_url: None,
+        is_invited: false,
+        is_admin: false,
+        is_you: false,
+    }]));
+    ctx.retry = Some(Rc::new(move || {
+        retried.update(|n| *n += 1);
+        failed.set(None);
+    }));
     let shown: Rc<FakeBackend> = backend.clone();
     let burst = backend.clone();
+    let plain = backend.clone();
     view()
         .flex_1()
         .child(
@@ -84,6 +99,11 @@ fn body(store: AppStore) -> impl IntoElement {
                         format!("rows:{} last:{}", p.0.rows.len(), p.0.rows.last().map(|r| r.id.as_str()).unwrap_or(""))
                     })
                 }))
+                .child(button("Fail", move || {
+                    failed.set(Some(engine::ActionError::Core(xenia_core::XeniaError::NotFound)))
+                }))
+                .child(text(move || format!("retried:{}", retried.get())))
+                .child(button("Plain", move || plain.set_plain()))
                 .child(text(move || calls.get())),
         )
         .child(screen(ctx, true))
@@ -224,7 +244,7 @@ fn scrolling_up_loads_older_history() -> Result<(), String> {
     let (mut app, _dir) = start()?;
     // The sample fits the window, so the page above it loads at once, and no more is asked
     // for once the start is reached.
-    app.wait_for_within("text:rows:33 last:m9", SLOW)?;
+    app.wait_for_within("text:rows:36 last:m9", SLOW)?;
     app.wait_for("text:Earlier message 19")?;
     let _ = app.scroll("label:Messages", Points(-3000.0));
     let log = calls(&mut app)?;
@@ -253,5 +273,131 @@ fn a_failed_message_can_be_tried_again() -> Result<(), String> {
     app.wait_for_gone("text:Not Delivered", SLOW)?;
     let log = calls(&mut app)?;
     assert!(log.contains("retry m9"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn pressing_a_choice_votes_for_it() -> Result<(), String> {
+    let (mut app, _dir) = start()?;
+    app.wait_for("text:Where should we eat after?")?;
+    app.wait_for("text:Poll \u{b7} 3 votes")?;
+    app.press("label:Noodle Bar")?;
+    app.wait_for_within("text:Poll \u{b7} 4 votes", SLOW)?;
+    let log = calls(&mut app)?;
+    assert!(log.contains("vote p1 answer-1"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn a_new_poll_is_sent_from_the_attach_menu_and_can_be_ended() -> Result<(), String> {
+    let (mut app, _dir) = start()?;
+    app.press("label:Attach")?;
+    app.press("text:Poll")?;
+    app.wait_for("text:New Poll")?;
+    app.type_text("label:Question", "Lunch?")?;
+    app.type_text("label:Answer >> nth=0", "Soup")?;
+    app.type_text("label:Answer >> nth=1", "Salad")?;
+    app.press("role:button[Send]")?;
+    app.wait_for_within("text:Lunch?", SLOW)?;
+    let log = calls(&mut app)?;
+    assert!(log.contains("poll Lunch? [Soup,Salad] max=1 disclosed=true"), "{log}");
+    app.right_click("text:Lunch?")?;
+    app.press("text:End Poll\u{2026}")?;
+    app.wait_for("text:End This Poll?")?;
+    app.press("role:button[End Poll]")?;
+    app.wait_for_within("text:/^Final Results/", SLOW)?;
+    let log = calls(&mut app)?;
+    assert!(log.contains("end_poll local"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn a_message_is_reported_once_with_its_reason() -> Result<(), String> {
+    let (mut app, _dir) = start()?;
+    app.right_click("text:Morning. Did anyone book the table?")?;
+    app.press("text:Report\u{2026}")?;
+    app.wait_for("text:Report Message")?;
+    app.wait_for("text:/won\u{2019}t be told/")?;
+    app.type_text("label:Reason (Optional)", "Spam")?;
+    app.press("label:Block Jonas")?;
+    app.press("role:button[Report]")?;
+    app.wait_for_gone("text:Report Message", SLOW)?;
+    let log = calls(&mut app)?;
+    assert_eq!(log.matches("report m1 Spam").count(), 1, "{log}");
+    assert!(log.contains("block "), "{log}");
+    Ok(())
+}
+
+#[test]
+fn my_own_messages_cannot_be_reported() -> Result<(), String> {
+    let (mut app, _dir) = start()?;
+    app.right_click("text:I booked it for seven")?;
+    app.wait_for("text:Copy")?;
+    assert_eq!(app.screen().matches("text:Report\u{2026}"), Ok(false));
+    Ok(())
+}
+
+#[test]
+fn a_link_shows_its_card_from_the_server() -> Result<(), String> {
+    let (mut app, _dir) = start()?;
+    // Encrypted conversations ask the server for no cards unless the setting says so.
+    let log = calls(&mut app)?;
+    assert!(!log.contains("link_preview"), "{log}");
+    app.press("label:Plain")?;
+    app.wait_for_within("text:Harbor Caf\u{e9}, a table by the water", SLOW)?;
+    app.wait_for("text:harbor.example")?;
+    let log = calls(&mut app)?;
+    assert_eq!(log.matches("link_preview https://harbor.example/cafe").count(), 1, "{log}");
+    Ok(())
+}
+
+#[test]
+fn more_reactions_opens_the_emoji_picker() -> Result<(), String> {
+    let (mut app, _dir) = start()?;
+    app.right_click("text:Morning. Did anyone book the table?")?;
+    app.press_key("Escape")?;
+    // Double click: the Tapback strip and the actions lifted over the conversation.
+    app.press("text:Morning. Did anyone book the table?")?;
+    app.press("text:Morning. Did anyone book the table?")?;
+    app.wait_for("label:More Reactions")?;
+    app.press("label:More Reactions")?;
+    app.wait_for("label:Emoji")?;
+    Ok(())
+}
+
+#[test]
+fn tab_takes_the_first_suggested_person() -> Result<(), String> {
+    let (mut app, _dir) = start()?;
+    app.type_text("label:Message", "Hi @ma")?;
+    app.wait_for_within("label:Mentions", SLOW)?;
+    app.press_key("Tab")?;
+    app.wait_for_gone("label:Mentions", SLOW)?;
+    app.submit("label:Message")?;
+    app.wait_for_within("text:/last:local/", SLOW)?;
+    let log = calls(&mut app)?;
+    // The mention is sent as the person's name, linked to them.
+    assert!(log.contains("send Hi Maya "), "{log}");
+    Ok(())
+}
+
+#[test]
+fn a_conversation_that_could_not_open_can_be_tried_again() -> Result<(), String> {
+    let (mut app, _dir) = start()?;
+    app.press("label:Fail")?;
+    app.wait_for("text:Couldn\u{2019}t Open the Conversation")?;
+    app.press("role:button[Try Again]")?;
+    app.wait_for("text:retried:1")?;
+    app.wait_for_gone("text:Couldn\u{2019}t Open the Conversation", SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn a_voice_message_plays_in_its_bubble() -> Result<(), String> {
+    let (mut app, _dir) = start()?;
+    app.wait_for("text:0:14")?;
+    app.press("label:Play")?;
+    app.wait_for("label:Pause")?;
+    app.press("label:Pause")?;
+    app.wait_for("label:Play")?;
     Ok(())
 }

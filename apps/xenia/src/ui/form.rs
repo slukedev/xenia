@@ -318,8 +318,14 @@ pub fn settings_page(content: Vec<AnyElement>) -> impl IntoElement {
     scroll().flex_1().bg(tone(Role::GroupedBackground)).child(
         view()
             .w_full()
-            .max_w(px(if p.is_mobile() { 10_000.0 } else { 720.0 }))
-            .self_center()
+            // iPad's form column stays readable; Windows' settings start at the pane's edge.
+            .max_w(px(match p {
+                Platform::Ios => 700.0,
+                Platform::Android => 10_000.0,
+                _ => 720.0,
+            }))
+            .when(p != Platform::Windows, |v| v.self_center())
+            .when(p == Platform::Windows, |v| v.self_start())
             .gap(px(if p == Platform::Android { 20.0 } else { 24.0 }))
             .py(px(if p.is_mobile() { 12.0 } else { 20.0 }))
             .pb_safe_area()

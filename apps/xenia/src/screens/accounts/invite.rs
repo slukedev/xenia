@@ -25,12 +25,16 @@ pub fn invitation_form(open: Rc<dyn Fn(String)>) -> impl IntoElement {
     let problem: Signal<Option<SharedString>> = signal(None);
     let go = {
         let open = open.clone();
-        Rc::new(move |typed: String| match valid_link(&typed) {
-            Some(valid) => {
-                problem.set(None);
-                open(valid);
+        Rc::new(move |typed: String| {
+            match valid_link(&typed)
+                .or_else(|| crate::integrations::links::parse(&typed).map(|_| typed.trim().to_owned()))
+            {
+                Some(valid) => {
+                    problem.set(None);
+                    open(valid);
+                }
+                None => problem.set(Some("Xenia couldn’t find an XMPP link there. Try another link.".into())),
             }
-            None => problem.set(Some("Xenia couldn’t find an XMPP link there. Try another link.".into())),
         })
     };
     let on_submit = go.clone();

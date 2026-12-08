@@ -100,6 +100,11 @@ fn start(options: EngineOptions, look: Platform, size: (f32, f32), sign_in: bool
     Headless::start(config).expect("the engine starts")
 }
 
+/// Search Everything's field in the palette.
+const PALETTE_FIELD: &str = "id:search-everything >> label:Search";
+/// The phone search page's field.
+const PHONE_FIELD: &str = "id:search-field >> label:Search";
+
 const WIDE: (f32, f32) = (1280.0, 800.0);
 const PHONE: (f32, f32) = (390.0, 844.0);
 
@@ -197,17 +202,17 @@ fn the_context_menu_pins_and_unpins() -> Result<(), String> {
 fn the_palette_finds_a_room_clears_and_cancels() -> Result<(), String> {
     let Some((mut app, _dir)) = signed_in(Platform::Gnome, WIDE)? else { return Ok(()) };
     app.press_key("ctrl+k")?;
-    app.wait_for("label:Search conversations, people and messages")?;
+    app.wait_for(PALETTE_FIELD)?;
     // A query with no answer, replaced at once by one with: only the newer one's results show.
-    app.type_text("label:Search conversations, people and messages", "zzqx")?;
-    app.clear("label:Search conversations, people and messages")?;
-    app.type_text("label:Search conversations, people and messages", "weekend")?;
+    app.type_text(PALETTE_FIELD, "zzqx")?;
+    app.clear(PALETTE_FIELD)?;
+    app.type_text(PALETTE_FIELD, "weekend")?;
     app.wait_for_within("text:Top Hit", SLOW)?;
     assert!(!app.screen().shows("No Results"), "a stale answer replaced the newer one");
-    app.clear("label:Search conversations, people and messages")?;
+    app.clear(PALETTE_FIELD)?;
     app.wait_for_gone("text:Top Hit", SLOW)?;
     app.press_key("escape")?;
-    app.wait_for_gone("label:Search conversations, people and messages", SLOW)?;
+    app.wait_for_gone(PALETTE_FIELD, SLOW)?;
     Ok(())
 }
 
@@ -215,11 +220,11 @@ fn the_palette_finds_a_room_clears_and_cancels() -> Result<(), String> {
 fn choosing_a_palette_result_opens_it() -> Result<(), String> {
     let Some((mut app, _dir)) = signed_in(Platform::MacOs, WIDE)? else { return Ok(()) };
     app.press_key("ctrl+k")?;
-    app.type_text("label:Search conversations, people and messages", "weekend")?;
+    app.type_text(PALETTE_FIELD, "weekend")?;
     app.wait_for_within("text:Top Hit", SLOW)?;
     app.press_key("enter")?;
     app.wait_for_within("id:conversation", SLOW)?;
-    app.wait_for_gone("label:Search conversations, people and messages", SLOW)?;
+    app.wait_for_gone(PALETTE_FIELD, SLOW)?;
     Ok(())
 }
 
@@ -227,8 +232,8 @@ fn choosing_a_palette_result_opens_it() -> Result<(), String> {
 fn phones_search_on_a_page_of_their_own() -> Result<(), String> {
     let Some((mut app, _dir)) = signed_in(Platform::Android, PHONE)? else { return Ok(()) };
     app.press("label:Search")?;
-    app.wait_for("label:Search conversations, people and messages")?;
-    app.type_text("label:Search conversations, people and messages", "weekend")?;
+    app.wait_for(PHONE_FIELD)?;
+    app.type_text(PHONE_FIELD, "weekend")?;
     app.wait_for_within("text:Top Hit", SLOW)?;
     app.back()?;
     app.wait_for_gone("text:Top Hit", SLOW)?;
@@ -248,5 +253,139 @@ fn keyboard_moves_between_conversations_and_sources() -> Result<(), String> {
     app.wait_for("label:Show Sidebar")?;
     app.press_key("f9")?;
     app.wait_for("label:Hide Sidebar")?;
+    Ok(())
+}
+
+#[test]
+fn search_in_conversation_finds_a_message_and_closes() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::Gnome, WIDE)? else { return Ok(()) };
+    app.press(&format!("text:{ROOM}"))?;
+    app.wait_for_within("id:conversation", SLOW)?;
+    app.press_key("ctrl+f")?;
+    app.wait_for("id:find-in-conversation")?;
+    let field = "id:find-in-conversation >> label:Search Messages";
+    app.type_text(field, "tacos")?;
+    app.wait_for_within("id:find-in-conversation >> label:/tacos/", SLOW)?;
+    // A typed filter becomes a chip and leaves the words.
+    app.clear(field)?;
+    app.type_text(field, "from:me ")?;
+    app.wait_for_within("id:find-in-conversation >> label:/coffee/", SLOW)?;
+    app.press("id:find-in-conversation >> label:Done")?;
+    app.wait_for_gone("id:find-in-conversation", SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn phones_search_a_conversation_from_its_header() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::Ios, PHONE)? else { return Ok(()) };
+    app.press(&format!("text:{ROOM}"))?;
+    app.wait_for_within("id:conversation", SLOW)?;
+    app.press("label:Search in Conversation")?;
+    app.wait_for("id:find-in-conversation")?;
+    app.type_text("id:find-in-conversation >> label:Search Messages", "Ewoldsen")?;
+    app.wait_for_within("id:find-in-conversation >> label:/Ewoldsen/", SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn the_palette_offers_commands_and_a_message_hit_opens_at_it() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::MacOs, WIDE)? else { return Ok(()) };
+    app.press_key("ctrl+k")?;
+    app.type_text(PALETTE_FIELD, "new")?;
+    app.wait_for("id:search-everything >> text:New Message")?;
+    app.wait_for("id:search-everything >> text:New Group")?;
+    app.clear(PALETTE_FIELD)?;
+    app.type_text(PALETTE_FIELD, "ewoldsen")?;
+    app.wait_for_within("id:search-everything >> text:Messages", SLOW)?;
+    app.press("id:search-everything >> label:/Ewoldsen/")?;
+    app.wait_for_within("id:conversation", SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn browse_rooms_lists_and_searches_the_directory() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::Ios, PHONE)? else { return Ok(()) };
+    app.press("label:Account")?;
+    app.press("text:Browse Rooms")?;
+    app.wait_for("id:browse-rooms")?;
+    // The local server may refuse to publish rooms; then the directory is empty, and says so.
+    app.wait_until("the directory", SLOW, |s| s.shows("Xenia Community") || s.shows("No Public Rooms"))?;
+    if app.screen().shows("Xenia Community") {
+        app.type_text("id:browse-rooms >> label:Search Rooms", "design")?;
+        app.wait_for_within("text:Matrix Design", SLOW)?;
+        app.wait_for_gone("text:Xenia Community", SLOW)?;
+    }
+    // A full address can be joined as typed.
+    app.clear("id:browse-rooms >> label:Search Rooms")?;
+    app.type_text("id:browse-rooms >> label:Search Rooms", "#nowhere:localhost")?;
+    app.wait_for("label:Join #nowhere:localhost")?;
+    Ok(())
+}
+
+#[test]
+fn pins_show_as_photos_and_move() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::MacOs, WIDE)? else { return Ok(()) };
+    // A menu the system shows (a Mac's) is read and chosen as a menu; one drawn in views as text.
+    fn offers(app: &Headless, label: &str) -> bool {
+        match app.menu() {
+            Some(entries) => entries.iter().any(|e| e.label == label),
+            None => app.screen().shows(label),
+        }
+    }
+    fn choose(app: &mut Headless, label: &str) -> Result<(), String> {
+        if app.menu().is_some() { app.choose_menu_item(label) } else { app.press(&format!("text:{label}")) }
+    }
+    let tile = |name: &str| format!("id:pinned >> label:/^{name}, Pinned/");
+    // The list fills in after the pins.
+    app.wait_for_within("text:Design Crit", SLOW)?;
+    for name in [ROOM, "Design Crit"] {
+        if app.screen().count(&tile(name))? == 0 {
+            app.right_click(&format!("id:conversation-list >> label:/^{name}/ >> nth=0"))?;
+            choose(&mut app, "Pin")?;
+            app.wait_for_within(&tile(name), SLOW)?;
+        }
+    }
+    app.right_click(&tile(ROOM))?;
+    let step = if offers(&app, "Move Right") { "Move Right" } else { "Move Left" };
+    assert!(offers(&app, step), "the pin's menu offers no move");
+    choose(&mut app, step)?;
+    // The other way is offered now.
+    let back = if step == "Move Right" { "Move Left" } else { "Move Right" };
+    app.right_click(&tile(ROOM))?;
+    assert!(offers(&app, back), "{ROOM} didn't move");
+    if app.menu().is_some() {
+        app.close_menu()?;
+    } else {
+        app.press_key("escape")?;
+    }
+    for name in [ROOM, "Design Crit"] {
+        app.right_click(&tile(name))?;
+        choose(&mut app, "Unpin")?;
+        app.wait_for_gone(&tile(name), SLOW)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn arrow_keys_walk_the_list() -> Result<(), String> {
+    let Some((mut app, _dir)) = signed_in(Platform::Gnome, WIDE)? else { return Ok(()) };
+    app.press(&format!("text:{ROOM}"))?;
+    app.wait_for_within(&format!("id:conversation >> text:{ROOM}"), SLOW)?;
+    app.press_key("down")?;
+    app.wait_for_gone(&format!("id:conversation >> text:{ROOM}"), SLOW)?;
+    app.press_key("up")?;
+    app.wait_for_within(&format!("id:conversation >> text:{ROOM}"), SLOW)?;
+    Ok(())
+}
+
+#[test]
+fn files_dropped_on_a_row_wait_in_its_composer() -> Result<(), String> {
+    let Some((mut app, dir)) = signed_in(Platform::Gnome, WIDE)? else { return Ok(()) };
+    let file = dir.path().join("packing-list.txt");
+    std::fs::write(&file, "tent, stove").map_err(|e| e.to_string())?;
+    let uri = format!("file://{}", file.display());
+    app.drop_files(&format!("id:conversation-list >> label:/^{ROOM}/ >> nth=0"), vec![uri])?;
+    app.wait_for_within("id:conversation", SLOW)?;
+    app.wait_for_within("text:/packing-list/", SLOW)?;
     Ok(())
 }

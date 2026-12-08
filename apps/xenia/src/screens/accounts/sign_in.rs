@@ -109,8 +109,10 @@ pub enum ServerLine {
 }
 
 impl ServerLine {
-    fn blocks(&self) -> bool {
-        matches!(self, ServerLine::Problem { blocks: true, .. })
+    /// Signing in waits for this: the server checked for what's typed now, and either named as
+    /// the host the password goes to, or not answering (the core then says why it can't).
+    fn is_ready(&self) -> bool {
+        matches!(self, ServerLine::Ready(_) | ServerLine::Problem { blocks: false, .. })
     }
 }
 
@@ -163,10 +165,11 @@ impl ServerCheck {
             self.line.set(ServerLine::Idle);
             return;
         };
+        // Checking from the first keystroke: a password never goes to a host not yet checked.
         let line = self.line;
+        line.set(ServerLine::Checking);
         self.pending.replace(Some(spawn(async move {
             timer(MATRIX_DEBOUNCE).await;
-            line.set(ServerLine::Checking);
             line.set(matrix_line(store.check_matrix_server(server).await));
         })));
     }
@@ -177,10 +180,11 @@ impl ServerCheck {
             self.line.set(ServerLine::Idle);
             return;
         };
+        // Checking from the first keystroke: a password never goes to a host not yet checked.
         let line = self.line;
+        line.set(ServerLine::Checking);
         self.pending.replace(Some(spawn(async move {
             timer(XMPP_DEBOUNCE).await;
-            line.set(ServerLine::Checking);
             let check = store.check_xmpp_server(domain.clone()).await.unwrap_or(XmppCheck::Unreachable);
             line.set(xmpp_line(check, &domain));
         })));
@@ -317,7 +321,7 @@ pub fn matrix_form(on_done: Rc<dyn Fn(AccountInfo)>) -> impl IntoElement {
             && !matrix_username(&username.get()).0.is_empty()
             && !password.with(String::is_empty)
             && valid_server(&server.get()).is_some()
-            && !check.line.with(ServerLine::blocks)
+            && check.line.with(ServerLine::is_ready)
     };
     let submit = move || {
         if !untracked(can_submit) {
@@ -439,7 +443,7 @@ pub fn xmpp_form(
         !working.get()
             && valid_xmpp_address(&address.get())
             && !password.with(String::is_empty)
-            && !check.line.with(ServerLine::blocks)
+            && check.line.with(ServerLine::is_ready)
     };
     let submit = Rc::new(move || {
         if !untracked(can_submit) {
@@ -625,6 +629,15 @@ pub fn sign_in_again_form(account: AccountId, on_done: Rc<dyn Fn()>) -> impl Int
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_checked_server_takes_a_password() {
+        assert!(!ServerLine::Idle.is_ready());
+        assert!(!ServerLine::Checking.is_ready());
+        assert!(!ServerLine::Problem { message: "No".into(), blocks: true }.is_ready());
+        assert!(ServerLine::Problem { message: "Unreachable".into(), blocks: false }.is_ready());
+        assert!(ServerLine::Ready("example.org".into()).is_ready());
+    }
 
     #[test]
     fn matrix_usernames_fill_the_server() {

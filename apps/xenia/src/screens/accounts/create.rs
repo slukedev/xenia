@@ -41,24 +41,38 @@ fn field_of(error: &ActionError) -> Field {
     }
 }
 
-/// An invitation link as pasted, if it may be one: an `xmpp:` link or an https page, short
-/// enough, without spaces.
+/// An invitation link as pasted, if it may be one: an `xmpp:` link or an https page with a host
+/// and no user info, short enough, without spaces. Schemes match in any case.
 pub fn valid_link(typed: &str) -> Option<String> {
     let typed = typed.trim();
     if typed.is_empty() || typed.len() > MAX_LINK || typed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    let lower = typed.to_ascii_lowercase();
-    (lower.starts_with("xmpp:") || lower.starts_with("https://")).then(|| typed.to_owned())
+    link_host(typed).map(|_| typed.to_owned())
 }
 
-/// The host an invitation link points to, to show where the account will be.
+/// The host an invitation link points to, to show where the account will be: the host alone,
+/// never anything before it. `None` for a link with no host, or with user info.
 pub fn link_host(link: &str) -> Option<String> {
-    if let Some(rest) = link.strip_prefix("https://") {
-        return rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty()).map(str::to_owned);
+    let scheme = link.split_once(':').map(|(s, _)| s.to_ascii_lowercase())?;
+    match scheme.as_str() {
+        "https" => {
+            let url = url::Url::parse(link).ok()?;
+            if !url.username().is_empty() || url.password().is_some() {
+                return None;
+            }
+            url.host_str().filter(|h| !h.is_empty()).map(str::to_ascii_lowercase)
+        }
+        "xmpp" => {
+            let rest = &link[scheme.len() + 1..];
+            // `xmpp://` names an authority to act as, never the account's server.
+            if rest.starts_with("//") {
+                return None;
+            }
+            xmpp_domain(rest.split(['?', '#']).next().unwrap_or_default())
+        }
+        _ => None,
     }
-    let rest = link.strip_prefix("xmpp:")?;
-    xmpp_domain(rest.split('?').next().unwrap_or_default())
 }
 
 /// Create Account for XMPP. `server` is prefilled; `invitation` is a link that makes the
@@ -123,6 +137,15 @@ pub fn create_form(server: String, invitation: Option<String>, on_done: Rc<dyn F
     let on_submit = submit.clone();
     let on_submit_2 = submit.clone();
     let fixed = fixed_host.is_some();
+    if invitation.is_some() && !fixed {
+        // An invitation names its server; one that doesn't is refused, never asked for.
+        return view()
+            .p_4()
+            .child(status_line(Icon::WarningCircle, Role::Destructive, || {
+                "This invitation doesn’t name a server. Ask for a new one.".into()
+            }))
+            .into_element();
+    }
     let mut children = vec![
         view()
             .items_center()
@@ -244,7 +267,7 @@ pub fn create_form(server: String, invitation: Option<String>, on_done: Rc<dyn F
             .w_full()
             .into_element(),
     ]);
-    form_column(children)
+    form_column(children).into_element()
 }
 
 #[cfg(test)]
@@ -265,6 +288,22 @@ mod tests {
         assert_eq!(link_host("xmpp:example.org?register;preauth=abc").as_deref(), Some("example.org"));
         assert_eq!(link_host("xmpp:luke@example.org?roster").as_deref(), Some("example.org"));
         assert_eq!(link_host("https://invite.example.org/abc").as_deref(), Some("invite.example.org"));
+    }
+
+    #[test]
+    fn invitations_show_only_their_host_and_refuse_tricks() {
+        assert_eq!(link_host("HTTPS://Invite.Example.org/abc").as_deref(), Some("invite.example.org"));
+        assert_eq!(link_host("XMPP:example.org?register").as_deref(), Some("example.org"));
+        assert!(valid_link("HTTPS://invite.example.org/abc").is_some());
+        // User info could pass for a host: "bank.example@evil.example".
+        assert!(link_host("https://bank.example@evil.example/i").is_none());
+        assert!(link_host("https://user:pw@invite.example.org/i").is_none());
+        assert!(valid_link("https://bank.example@evil.example/i").is_none());
+        // No host, no invitation.
+        assert!(valid_link("https://").is_none());
+        assert!(valid_link("https://?x").is_none());
+        assert!(valid_link("xmpp:?register").is_none());
+        assert!(valid_link("xmpp://example.org").is_none());
     }
 
     #[test]

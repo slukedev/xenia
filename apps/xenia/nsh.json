@@ -18,24 +18,125 @@
       "monochrome": "icons/android-monochrome.png"
     }
   },
-  "schemes": ["matrix", "xmpp"],
+  "schemes": [
+    "matrix",
+    "xmpp"
+  ],
   "singleInstance": true,
+  "fileTypes": [
+    {
+      "name": "Image",
+      "role": "viewer",
+      "extensions": [
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "webp",
+        "heic"
+      ],
+      "mimeTypes": [
+        "image/*"
+      ],
+      "contentTypes": [
+        "public.image"
+      ]
+    },
+    {
+      "name": "Video",
+      "role": "viewer",
+      "extensions": [
+        "mp4",
+        "mov",
+        "m4v",
+        "webm"
+      ],
+      "mimeTypes": [
+        "video/*"
+      ],
+      "contentTypes": [
+        "public.movie"
+      ]
+    },
+    {
+      "name": "Audio",
+      "role": "viewer",
+      "extensions": [
+        "m4a",
+        "mp3",
+        "aac",
+        "ogg",
+        "opus",
+        "wav"
+      ],
+      "mimeTypes": [
+        "audio/*"
+      ],
+      "contentTypes": [
+        "public.audio"
+      ]
+    },
+    {
+      "name": "PDF Document",
+      "role": "viewer",
+      "extensions": [
+        "pdf"
+      ],
+      "mimeTypes": [
+        "application/pdf"
+      ],
+      "contentTypes": [
+        "com.adobe.pdf"
+      ]
+    },
+    {
+      "name": "Document",
+      "role": "viewer",
+      "extensions": [
+        "txt",
+        "rtf",
+        "doc",
+        "docx",
+        "xls",
+        "xlsx",
+        "ppt",
+        "pptx",
+        "odt",
+        "ods",
+        "odp",
+        "csv",
+        "zip"
+      ],
+      "mimeTypes": [
+        "text/plain",
+        "application/*"
+      ],
+      "contentTypes": [
+        "public.text",
+        "public.data"
+      ]
+    }
+  ],
   "ios": {
     "infoPlist": {
       "ITSAppUsesNonExemptEncryption": false,
       "LSApplicationCategoryType": "public.app-category.social-networking",
-      "NSCameraUsageDescription": "Xenia uses the camera to take photos and videos to send in conversations, and to scan codes that add accounts and contacts.",
       "NSPhotoLibraryUsageDescription": "Xenia lets you choose photos and videos to send in conversations.",
       "NSPhotoLibraryAddUsageDescription": "Xenia saves photos and videos from conversations to your library when you ask it to.",
-      "NSLocalNetworkUsageDescription": "Xenia connects to Matrix servers on your local network, like one running on your Mac."
+      "NSLocalNetworkUsageDescription": "Xenia connects to Matrix servers on your local network, like one running on your Mac.",
+      "UIBackgroundModes": [
+        "remote-notification"
+      ]
+    },
+    "entitlements": {
+      "aps-environment": "development"
     }
   },
   "macos": {
     "infoPlist": {
       "ITSAppUsesNonExemptEncryption": false,
       "LSApplicationCategoryType": "public.app-category.social-networking",
-      "NSHumanReadableCopyright": "© 2026 Xenia",
-      "NSCameraUsageDescription": "Xenia uses the camera to take photos and videos to send in conversations, and to scan codes that add accounts and contacts."
+      "NSHumanReadableCopyright": "© 2026 Xenia"
     }
   },
   "store": {
@@ -51,7 +152,11 @@
     "linux": {
       "license": "GPL-3.0-or-later",
       "developer": "Xenia",
-      "categories": ["Network", "InstantMessaging", "Chat"]
+      "categories": [
+        "Network",
+        "InstantMessaging",
+        "Chat"
+      ]
     }
   }
 }

@@ -9,7 +9,9 @@ use xenia_core::{MessageContent, SendState};
 
 use super::Ctx;
 use super::prep::{MessageItem, RowItem, RowKind};
-use crate::theme::{Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, corner, platform, tone};
+use crate::theme::{
+    Ease, MotionDuration, Moves, RadiusRole, Role, TextRole, Typeset, corner, motion_tokens, platform, tone,
+};
 use crate::ui::{
     Backdrop, ButtonVariant, Icon, IconSize, MenuEntry, context_menu, dialog_action, dialog_card, icon, icon_button,
     lifted, menu, popover, sheet, show_toast,
@@ -83,6 +85,21 @@ pub fn entries(ctx: &Ctx, item: &MessageItem) -> Vec<MenuEntry> {
         let (glyph, label) = if pinned { (Icon::Unpin, "Unpin") } else { (Icon::Pin, "Pin") };
         out.push(MenuEntry::item(Some(glyph), label, move || drop(backend.set_pinned(id.clone(), !pinned))));
     }
+    if let MessageContent::Poll { can_end: true, is_ended: false, .. } = &m.content
+        && is_sent(item)
+        && ctx.can(|c| c.polls)
+    {
+        let (ending, id) = (ctx.ending_poll, m.id.clone());
+        out.push(MenuEntry::item(Some(Icon::Poll), "End Poll\u{2026}", move || ending.set(Some(id.clone()))));
+    }
+    if super::report::can_report(ctx, item) {
+        let (reporting, row) = (ctx.reporting, ctx.row_of(&m.id));
+        if let Some(row) = row {
+            out.push(MenuEntry::item(Some(Icon::Warning), "Report\u{2026}", move || {
+                reporting.set(Some(Arc::clone(&row)))
+            }));
+        }
+    }
     if m.send_state == SendState::Failed {
         let (backend, id) = (ctx.backend.clone(), m.id.clone());
         out.push(MenuEntry::item(Some(Icon::Retry), "Try Again", move || drop(backend.retry(id.clone()))));
@@ -124,8 +141,30 @@ pub fn wrap(ctx: &Ctx, item: Arc<RowItem>, content: AnyElement) -> AnyElement {
     if untracked(platform).is_mobile() {
         let lift = ctx.lifted;
         let shown = Arc::clone(&item);
+        let tapped = Arc::clone(&item);
+        let shown_time = ctx.shown_time;
+        let tapping_time = super::row::time_shown(untracked(platform)) == super::row::TimeShown::Tapped;
+        let id = m.message.id.clone();
+        let last_tap = std::rc::Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
+        let content = swipe_to_reply(ctx, &m, content);
         return view()
             .w_full()
+            .on_press(move || {
+                // A second tap soon after the first is a double tap: the Tapback strip, as in
+                // Messages. One tap on Android shows the time, as Google Messages does.
+                let now = std::time::Instant::now();
+                let double = last_tap.get().is_some_and(|t| now.duration_since(t).as_millis() <= DOUBLE_TAP_MS);
+                last_tap.set(if double { None } else { Some(now) });
+                if double {
+                    if tapping_time {
+                        shown_time.set(None);
+                    }
+                    haptic(Haptic::Impact(HapticImpact::Light));
+                    lift.set(Some(Arc::clone(&tapped)));
+                } else if tapping_time {
+                    shown_time.update(|s| *s = if s.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) });
+                }
+            })
             .on_long_press(move |_: &PressEvent| {
                 haptic(Haptic::Impact(HapticImpact::Medium));
                 lift.set(Some(Arc::clone(&shown)));
@@ -147,9 +186,17 @@ pub fn wrap(ctx: &Ctx, item: Arc<RowItem>, content: AnyElement) -> AnyElement {
     let mine = m.message.is_own;
     let bar = hover_bar(ctx, &m);
     let entries = entries(ctx, &m);
+    let lift = ctx.lifted;
+    let clicked = Arc::clone(&item);
     let target = view()
         .relative()
         .w_full()
+        .on_press(move |e: &PressEvent| {
+            // A double click brings up Tapback, as in Messages on the Mac.
+            if e.clicks == 2 {
+                lift.set(Some(Arc::clone(&clicked)));
+            }
+        })
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(Some(enter_id.clone())))
         .on_mouse_leave(move |_: &MouseEvent| {
             hovered.update(|h| {
@@ -234,7 +281,153 @@ pub fn reaction_strip(ctx: &Ctx, m: &MessageItem) -> AnyElement {
                     lift.set(None);
                 })
         }))
+        .child({
+            let (picking, id) = (ctx.picking, m.message.id.clone());
+            view()
+                .w(px(40.0))
+                .h(px(40.0))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .bg(tone(Role::Secondary))
+                .text_color(tone(Role::MutedForeground))
+                .hover(|s| s.bg(tone(Role::Hover)))
+                .active(|s| s.scale(0.9))
+                .moves_all(MotionDuration::Fast, Ease::Move)
+                .role(AccessibilityRole::Button)
+                .label("More Reactions")
+                .child(icon(Icon::Plus, IconSize::Bar))
+                .on_press(move || {
+                    lift.set(None);
+                    picking.set(Some(id.clone()));
+                })
+        })
         .into_element()
+}
+
+/// How soon a second tap makes a double tap.
+const DOUBLE_TAP_MS: u128 = 300;
+/// How far a message is pulled right before letting go replies to it.
+pub const REPLY_PULL: f32 = 64.0;
+
+/// Whether letting go a message pulled `moved` points right (with `velocity`) replies to it.
+pub fn pull_replies(moved: f32, velocity: f32) -> bool {
+    moved >= REPLY_PULL || (moved >= REPLY_PULL / 2.0 && velocity > 600.0)
+}
+
+/// A message on a phone that follows a finger dragging it right, with the reply arrow showing
+/// behind it, and replies once let go far enough, as Messages and Google Messages do. The
+/// timeline's own pull to the left (the times) is unaffected.
+fn swipe_to_reply(ctx: &Ctx, m: &MessageItem, content: AnyElement) -> AnyElement {
+    let message = &m.message;
+    let deleted = message.content == MessageContent::Deleted;
+    if !(message.can_reply && !deleted && ctx.can(|c| c.replies)) {
+        return content;
+    }
+    let x = animated_value(0.0);
+    // Follows the finger, then resists past the threshold.
+    let moved = x.interpolate(&[0.0, REPLY_PULL, REPLY_PULL * 3.0], &[0.0, REPLY_PULL, REPLY_PULL * 1.5]);
+    let arrow_opacity = x.interpolate(&[0.0, REPLY_PULL], &[0.0, 1.0]);
+    let arrow_scale = x.interpolate(&[0.0, REPLY_PULL], &[0.6, 1.0]);
+    let (c, i) = (ctx.clone(), m.clone());
+    let settle = move || {
+        let t = untracked(motion_tokens);
+        match t.structure_spring() {
+            Some(spring) if !t.reduced => {
+                x.spring(0.0, spring);
+            }
+            _ => {
+                x.timing(0.0, t.ms(MotionDuration::Base), t.easing(Ease::Move));
+            }
+        }
+    };
+    view()
+        .relative()
+        .w_full()
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .bottom(px(0.0))
+                .left(px(16.0))
+                .justify_center()
+                .text_color(tone(Role::MutedForeground))
+                .bind_opacity(&arrow_opacity)
+                .bind_scale(&arrow_scale)
+                .accessibility_elements_hidden(true)
+                .child(icon(Icon::Reply, IconSize::Bar)),
+        )
+        .child(
+            view()
+                .w_full()
+                .bind_translate_x(&moved)
+                .pan_values(Some(&x), None)
+                .pan_activation(PanActivation {
+                    active_offset_x: Some(px(14.0)),
+                    fail_offset_y: Some(px(10.0)),
+                    direction: Some(PanDirection::Right),
+                    ..PanActivation::default()
+                })
+                .on_pan_end(move |e: &PanEvent| {
+                    let at = e.value_x.unwrap_or(e.translation.x.0);
+                    if pull_replies(at, e.velocity_x) {
+                        // NSH reports no movement during a pan, so the tap comes as it lets go.
+                        haptic(Haptic::Impact(HapticImpact::Light));
+                        c.reply_to(&i);
+                    }
+                    settle();
+                })
+                .child(content),
+        )
+        .into_element()
+}
+
+/// The full emoji picker for a reaction: a sheet on phones, a card over the conversation on the
+/// desktops.
+pub fn emoji_sheet(ctx: &Ctx) -> impl IntoElement {
+    let picking = ctx.picking;
+    let backend = ctx.backend.clone();
+    let react = std::rc::Rc::new(move |emoji: String| {
+        if let Some(id) = untracked(|| picking.get()) {
+            if untracked(platform).is_mobile() {
+                haptic(Haptic::Selection);
+            }
+            drop(backend.toggle_reaction(id, emoji));
+        }
+        picking.set(None);
+    });
+    if untracked(platform).is_mobile() {
+        let open = signal(false);
+        effect(move || open.set(picking.with(Option::is_some)));
+        effect(move || {
+            if !open.get() {
+                untracked(|| picking.set(None));
+            }
+        });
+        return sheet(open, "Add Reaction", move || {
+            let react = react.clone();
+            crate::ui::emoji_picker(move |e| react(e), move || picking.set(None)).into_element()
+        })
+        .into_element();
+    }
+    when(
+        move || picking.with(Option::is_some),
+        move || {
+            let react = react.clone();
+            let close = move || picking.set(None);
+            let card = view().flex_1().items_center().justify_center().child(
+                view()
+                    .py_2()
+                    .rounded(corner(RadiusRole::Popup))
+                    .bg(tone(Role::Popover))
+                    .text_color(tone(Role::PopoverForeground))
+                    .shadow_xl()
+                    .child(crate::ui::emoji_picker(move |e| react(e), close)),
+            );
+            lifted("Add Reaction", Backdrop::Dim, card, close).into_element()
+        },
+    )
+    .into_element()
 }
 
 /// The lifted message on phones: reactions above, the message, actions under it.

@@ -4,16 +4,22 @@
 
 mod accounts;
 mod bridge;
+pub mod conversation_prefs;
+mod details;
 mod errors;
 mod lifecycle;
 mod lists;
 mod media;
 mod notifications;
+pub mod push;
 mod request;
+pub mod settings_extra;
+pub mod share;
 mod store;
 
 pub use accounts::{AppearanceChoice, Preferences, VerifyTarget, Verifying, XmppCheck};
 pub use bridge::{Bridge, EngineOptions, SecretsSource};
+pub use details::ThreadFeed;
 pub use errors::{ActionError, EngineStatus, StartError};
 pub use lifecycle::follow_lifecycle;
 pub use lists::{
@@ -21,6 +27,7 @@ pub use lists::{
     plain_query,
 };
 pub use media::{AvatarSource, decode_avatar};
+pub(crate) use media::{ByteLru, DecodeSlot};
 pub use request::{Latest, Reply, Ticket};
 pub use store::{AppStore, Numbered, Phase, ShownConversation, VerificationRequest, app_store};
 

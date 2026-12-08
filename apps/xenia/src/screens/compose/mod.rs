@@ -51,19 +51,24 @@ pub fn new_message_screen_opening(
     let store = app_store();
     let as_group = opening.as_group;
     let accounts = move || model::eligible(&store.accounts(), as_group);
-    let known = untracked(move || {
-        let all = store.accounts();
-        model::known_people(&store.directory().newest_first(), &all)
+    // Sorting every conversation is work for another thread; the sheet shows at once and the
+    // people fill in when it's done.
+    let known = signal(Vec::<Recipient>::new());
+    let (directory, all) = untracked(|| (store.directory(), store.accounts()));
+    spawn(async move {
+        let found = background(async move { model::known_people(&directory.0.newest_first(), &all) }).await;
+        known.set(found.unwrap_or_default());
     });
     new_message_with(Rc::new(StoreServices(store)), accounts, known, opening, on_done)
 }
 
 /// New Message over `services`, for `accounts` (read in a binding: accounts signed in or out
-/// while it is open update it) and the people already chatted with, most recent first.
+/// while it is open update it) and the people already chatted with, most recent first (a
+/// signal: they may arrive after the sheet shows).
 pub fn new_message_with(
     services: Services,
     accounts: impl Fn() -> Vec<AccountInfo> + 'static,
-    known: Vec<Recipient>,
+    known: Signal<Vec<Recipient>>,
     opening: Opening,
     on_done: impl Fn(Option<ConversationRef>) + 'static,
 ) -> impl IntoElement {

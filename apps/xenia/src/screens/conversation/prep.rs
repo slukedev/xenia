@@ -50,6 +50,8 @@ pub struct MessageItem {
     pub reply_line: Option<String>,
     /// The text copied by Copy.
     pub copy_text: Option<String>,
+    /// The first web link of a text message, for its card.
+    pub link: Option<String>,
 }
 
 /// A block of rich text.
@@ -88,10 +90,15 @@ pub struct Link {
     pub confirm: bool,
 }
 
+/// How close two runs by one person are for the second not to say the name again.
+pub const SAME_SENDER_MS: i64 = 5 * 60 * 1000;
+
 /// The timeline as the screen shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prepared {
     pub rows: Vec<Arc<RowItem>>,
+    /// The rows' ids in order, made with them off the UI thread, for the list's keys.
+    pub ids: Arc<Vec<String>>,
     pub is_ready: bool,
     pub is_loading_older: bool,
     pub is_at_start: bool,
@@ -104,6 +111,7 @@ impl Prepared {
     pub fn empty() -> Self {
         Self {
             rows: Vec::new(),
+            ids: Arc::new(Vec::new()),
             is_ready: false,
             is_loading_older: false,
             is_at_start: false,
@@ -119,6 +127,21 @@ impl Prepared {
             RowKind::Message(m) => Some(m.as_ref()),
             _ => None,
         })
+    }
+
+    /// Whether the message of row `id` starts a run by the same person as the message just
+    /// before it, with no day between and within five minutes: its name isn't said again.
+    pub fn continues_sender(&self, id: &str) -> bool {
+        let Some(at) = self.index_of(id) else { return false };
+        let RowKind::Message(this) = &self.rows[at].kind else { return false };
+        let before = self.rows[..at].iter().rev().find(|r| !matches!(r.kind, RowKind::ReadMarker));
+        match before.map(|r| &r.kind) {
+            Some(RowKind::Message(prev)) => {
+                prev.message.sender_id == this.message.sender_id
+                    && (this.message.timestamp_ms - prev.message.timestamp_ms).abs() <= SAME_SENDER_MS
+            }
+            _ => false,
+        }
     }
 
     pub fn index_of(&self, id: &str) -> Option<usize> {
@@ -146,12 +169,19 @@ pub struct Previous {
     rows: HashMap<String, (TimelineRow, Arc<RowItem>)>,
     newest: Option<String>,
     started: bool,
+    /// The day the rows' labels were made on: "Today" becomes "Yesterday" at midnight.
+    today: Option<NaiveDate>,
 }
 
 /// Prepares `update` against `previous`, which it then replaces. `today` is passed in so tests
 /// don't depend on the date.
 pub fn prepare(update: TimelineUpdate, previous: &mut Previous, clock: Clock, today: NaiveDate) -> Prepared {
     let mut seen = HashMap::with_capacity(update.rows.len());
+    if previous.today != Some(today) {
+        // Labels made on another day are made again.
+        previous.rows.clear();
+        previous.today = Some(today);
+    }
     let known_newest = previous.newest.clone();
     // Rows after the newest one seen before are new arrivals, unless this is the first look.
     let mut past_newest = known_newest.is_none();
@@ -185,8 +215,10 @@ pub fn prepare(update: TimelineUpdate, previous: &mut Previous, clock: Clock, to
     previous.newest = rows.last().map(|r| r.id.clone());
     previous.rows = seen;
     previous.started |= update.is_ready;
+    let ids = Arc::new(rows.iter().map(|r| r.id.clone()).collect());
     Prepared {
         rows,
+        ids,
         is_ready: update.is_ready,
         is_loading_older: update.is_loading_older,
         is_at_start: update.is_at_start,
@@ -235,7 +267,31 @@ pub fn message_item(message: TimelineMessage, clock: Clock) -> MessageItem {
         (None, _) => "Original message unavailable".to_owned(),
     });
     let spoken = spoken(&message, &time);
-    MessageItem { message, time, text, spoken, reply_line, copy_text }
+    let link = match &message.content {
+        MessageContent::Text { plain, .. } => first_web_link(&text, plain),
+        _ => None,
+    };
+    MessageItem { message, time, text, spoken, reply_line, copy_text, link }
+}
+
+/// The first web link worth a card: a link in the text's formatting, else an address typed in
+/// it. `matrix.to` links open in Xenia, so they get none.
+pub fn first_web_link(text: &[Paragraph], plain: &str) -> Option<String> {
+    let card = |url: &str| -> Option<String> {
+        let parsed = url::Url::parse(url).ok()?;
+        let web = matches!(parsed.scheme(), "http" | "https");
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        (web && host != "matrix.to" && links::is_openable(url)).then(|| url.to_owned())
+    };
+    let formatted = text.iter().flat_map(|p| &p.spans).filter_map(|s| s.link.as_ref()).find_map(|l| card(&l.url));
+    formatted.or_else(|| {
+        plain.split_whitespace().find_map(|word| {
+            let lower = word.to_ascii_lowercase();
+            let start = lower.find("https://").or_else(|| lower.find("http://"))?;
+            let url = word[start..].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '\'', '"']);
+            card(url)
+        })
+    })
 }
 
 fn spoken(message: &TimelineMessage, time: &str) -> String {
@@ -425,8 +481,7 @@ fn note_group(notes: &[NoteLine]) -> String {
     let lead = note_text(&first.note);
     match notes.len() - 1 {
         0 => lead,
-        1 => format!("{lead} and 1 other change"),
-        n => format!("{lead} and {n} other changes"),
+        n => format!("{lead}, and {n} more"),
     }
 }
 
@@ -505,5 +560,66 @@ mod tests {
         let clock = Clock { twelve_hour: false };
         assert_eq!(day_label(noon(today), today, clock), "Today 12:00");
         assert_eq!(day_label(noon(today.pred_opt().unwrap_or(today)), today, clock), "Yesterday 12:00");
+    }
+
+    #[test]
+    fn a_group_of_notes_reads_as_its_first_and_a_count() {
+        assert_eq!(note_group(&[]), "");
+    }
+
+    #[test]
+    fn a_name_is_said_once_for_close_runs_by_one_person() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap_or_default();
+        let at = |id: &str, sender: &str, ms: i64| {
+            let mut row = fixtures::text_row(id, sender, "Hi", false);
+            if let TimelineRow::Message { message } = &mut row {
+                message.timestamp_ms = ms;
+            }
+            row
+        };
+        let rows = vec![
+            at("a", "Maya", 0),
+            at("b", "Maya", 60_000),
+            at("c", "Jonas", 120_000),
+            at("d", "Jonas", 120_000 + SAME_SENDER_MS + 1),
+        ];
+        let prepared = prepare(update(rows), &mut Previous::default(), Clock::default(), today);
+        assert!(!prepared.continues_sender("a"));
+        assert!(prepared.continues_sender("b"));
+        assert!(!prepared.continues_sender("c"));
+        assert!(!prepared.continues_sender("d"));
+    }
+
+    #[test]
+    fn labels_are_made_again_after_midnight() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap_or_default();
+        let tomorrow = today.succ_opt().unwrap_or(today);
+        let at = Local
+            .from_local_datetime(&today.and_hms_opt(12, 0, 0).unwrap_or_default())
+            .single()
+            .map(|t| t.timestamp_millis())
+            .unwrap_or_default();
+        let header = || update(vec![TimelineRow::Header { id: "d1".into(), timestamp_ms: at }]);
+        let mut previous = Previous::default();
+        let first = prepare(header(), &mut previous, Clock::default(), today);
+        let second = prepare(header(), &mut previous, Clock::default(), tomorrow);
+        let label = |p: &Prepared| match &p.rows[0].kind {
+            RowKind::Day { label } => label.clone(),
+            _ => String::new(),
+        };
+        assert!(label(&first).starts_with("Today"), "{}", label(&first));
+        assert!(label(&second).starts_with("Yesterday"), "{}", label(&second));
+        assert_eq!(*second.ids, vec!["d1".to_owned()]);
+    }
+
+    #[test]
+    fn a_card_goes_with_the_first_web_link() {
+        assert_eq!(
+            first_web_link(&[], "see https://example.org/a, and http://b.example"),
+            Some("https://example.org/a".to_owned())
+        );
+        assert_eq!(first_web_link(&[], "https://matrix.to/#/@maya:example.org"), None);
+        assert_eq!(first_web_link(&[], "matrix:u/maya:example.org and nothing else"), None);
+        assert_eq!(first_web_link(&[], "https://evil.example\\@bank.example"), None);
     }
 }

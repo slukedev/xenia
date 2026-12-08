@@ -62,7 +62,7 @@ fn note(line: String, on_press: Option<Rc<dyn Fn()>>) -> AnyElement {
                 .typeset(TextRole::Footnote)
                 .text_color(tone(Role::MutedForeground))
                 .text_center()
-                .when(pressable, |t| t.underline().role(AccessibilityRole::Button))
+                .when(pressable, |t| t.role(AccessibilityRole::Button).hint("Shows each change"))
                 .when_some(on_press, |t, run| t.on_press(move || run())),
         )
         .into_element()
@@ -186,6 +186,15 @@ fn message_row(ctx: &Ctx, row_item: &Arc<RowItem>, item: &MessageItem) -> AnyEle
         MessageContent::Text { kind, is_jumbo, .. } => {
             let body = rich_text(&item.text, mine, *is_jumbo, on_link);
             let body = if *kind == TextKind::Notice { view().opacity(0.8).child(body).into_element() } else { body };
+            let body = match item.link.clone() {
+                Some(url) => view()
+                    .gap_1()
+                    .items_start()
+                    .child(body)
+                    .child(super::link_preview::card(ctx, url, mine))
+                    .into_element(),
+                None => body,
+            };
             (body, *is_jumbo)
         }
         MessageContent::Deleted
@@ -210,18 +219,7 @@ fn message_row(ctx: &Ctx, row_item: &Arc<RowItem>, item: &MessageItem) -> AnyEle
                 false,
             )
         }
-        MessageContent::Poll { question, answers, .. } => (
-            view()
-                .gap_1()
-                .child(text(question.clone()).typeset_weight(TextRole::Body, FontWeight::SEMIBOLD))
-                .children(answers.iter().map(|a| {
-                    text(format!("{}  {}", a.text, a.votes))
-                        .typeset(TextRole::Callout)
-                        .when(a.is_mine, |t| t.font_weight(FontWeight::SEMIBOLD))
-                }))
-                .into_element(),
-            false,
-        ),
+        MessageContent::Poll { .. } => (super::polls::card(ctx, item), true),
         MessageContent::Location { description, geo_uri } => {
             let label = description.clone().unwrap_or_else(|| "Location".into());
             let url = geo_uri.clone();
@@ -237,25 +235,10 @@ fn message_row(ctx: &Ctx, row_item: &Arc<RowItem>, item: &MessageItem) -> AnyEle
                 false,
             )
         }
-        _ => match media::content(item, &account, ctx.viewing) {
+        _ => match media::content(item, &account, ctx.viewing, &ctx.playback) {
             Some((el, bare)) => (el, bare),
             None => (text(super::prep::content_line(&m.content)).into_element(), false),
         },
-    };
-    let caption = match &m.content {
-        MessageContent::Image { caption: Some(c), .. } | MessageContent::Video { caption: Some(c), .. } => {
-            Some(c.clone())
-        }
-        _ => None,
-    };
-    let content = match caption {
-        Some(c) => view()
-            .gap_1()
-            .items_start()
-            .child(content)
-            .child(text(c).typeset(TextRole::Body).select_text().px_1())
-            .into_element(),
-        None => content,
     };
     let quote = item.reply_line.clone().zip(m.reply.clone()).map(|(line, reply)| {
         let who =
@@ -290,21 +273,29 @@ fn message_row(ctx: &Ctx, row_item: &Arc<RowItem>, item: &MessageItem) -> AnyEle
     });
     let backend = ctx.backend.clone();
     let id = m.id.clone();
+    // A player, a poll or a link card: each control is reached on its own.
+    let controls =
+        item.link.is_some() || matches!(m.content, MessageContent::Poll { .. } | MessageContent::Audio { .. });
     let mut bubble = message_bubble_with(content, item.spoken.clone(), mine)
         .position(position(m))
         .bare(bare)
+        .controls(controls)
         .quote(quote)
         .attached(attached)
         .footer(footer)
         .edited(m.is_edited)
-        .highlighted(m.is_highlighted || ctx.highlight.with(|h| h.as_deref() == Some(m.id.as_str())))
-        .arriving(row_item.arriving)
+        .highlighted({
+            let (lit, highlight, id) = (m.is_highlighted, ctx.highlight, m.id.clone());
+            move || lit || highlight.with(|h| h.as_deref() == Some(id.as_str()))
+        })
+        .arriving(row_item.arriving && ctx.arrived.borrow_mut().insert(row_item.id.clone()))
         .avatar(avatar_el, ctx.is_group && !mine)
         .on_retry(move || drop(backend.retry(id.clone())));
     if let Some(d) = delivery(m) {
         bubble = bubble.delivery(d);
     }
-    if m.show_sender && ctx.is_group && !mine {
+    let repeats = ctx.timeline.prepared.with_untracked(|p| p.0.continues_sender(&row_item.id));
+    if m.show_sender && ctx.is_group && !mine && !repeats {
         bubble = bubble.sender(m.sender_name.clone(), name_color);
     }
     let shield = trust_mark(m.sender_trust);
@@ -316,7 +307,9 @@ fn message_row(ctx: &Ctx, row_item: &Arc<RowItem>, item: &MessageItem) -> AnyEle
         .child(shield.map(|s| {
             view().absolute().top(px(4.0)).when(mine, |v| v.left(px(8.0))).when(!mine, |v| v.right(px(8.0))).child(s)
         }))
-        .child(revealed_detail(ctx, item));
+        .child(revealed_detail(ctx, item))
+        .child(hover_time(ctx, item));
+    let row = view().w_full().child(row).child(tapped_time(ctx, item));
     actions::wrap(ctx, Arc::clone(row_item), row.into_element())
 }
 
@@ -446,6 +439,83 @@ fn revealed_detail(ctx: &Ctx, item: &MessageItem) -> AnyElement {
         )
         .child(seen)
         .into_element()
+}
+
+/// How a message's time shows on each platform: Messages' sideways pull on Apple platforms, a
+/// tap on Android as Google Messages does, the pointer resting on it on Windows and GNOME.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeShown {
+    Pulled,
+    Tapped,
+    Hovered,
+}
+
+pub fn time_shown(p: crate::theme::Platform) -> TimeShown {
+    match p {
+        crate::theme::Platform::Android => TimeShown::Tapped,
+        crate::theme::Platform::Windows | crate::theme::Platform::Gnome => TimeShown::Hovered,
+        _ => TimeShown::Pulled,
+    }
+}
+
+/// The time under a message tapped on Android.
+fn tapped_time(ctx: &Ctx, item: &MessageItem) -> Option<AnyElement> {
+    if time_shown(untracked(platform)) != TimeShown::Tapped {
+        return None;
+    }
+    let shown = ctx.shown_time;
+    let id = item.message.id.clone();
+    let mine = item.message.is_own;
+    let time = item.time.clone();
+    Some(
+        when(
+            move || shown.with(|s| s.as_deref() == Some(id.as_str())),
+            move || {
+                let arrive = motion().entering(crate::theme::enter_motion(MotionDuration::Fast, 0.0, false));
+                view()
+                    .w_full()
+                    .px(px(untracked(crate::theme::metrics).margin + 4.0))
+                    .pt(px(2.0))
+                    .when(mine, |v| v.items_end())
+                    .bind_motion(&arrive)
+                    .child(
+                        text(time.clone())
+                            .typeset(TextRole::Caption)
+                            .tabular_nums()
+                            .text_color(tone(Role::MutedForeground)),
+                    )
+                    .into_element()
+            },
+        )
+        .into_element(),
+    )
+}
+
+/// The time beside a message while the pointer rests on it, on Windows and GNOME.
+fn hover_time(ctx: &Ctx, item: &MessageItem) -> Option<AnyElement> {
+    if time_shown(untracked(platform)) != TimeShown::Hovered {
+        return None;
+    }
+    let hovered = ctx.hovered;
+    let id = item.message.id.clone();
+    let mine = item.message.is_own;
+    Some(
+        view()
+            .absolute()
+            .bottom(px(2.0))
+            .when(mine, |v| v.left(px(16.0)))
+            .when(!mine, |v| v.right(px(16.0)))
+            .opacity(move || if hovered.with(|h| h.as_deref() == Some(id.as_str())) { 1.0_f32 } else { 0.0_f32 })
+            .moves_all(MotionDuration::Fast, Ease::Move)
+            .accessibility_elements_hidden(true)
+            .child(
+                text(item.time.clone())
+                    .typeset(TextRole::Caption)
+                    .tabular_nums()
+                    .text_color(tone(Role::MutedForeground)),
+            )
+            .into_element(),
+    )
 }
 
 fn footer(ctx: &Ctx, item: &MessageItem) -> Option<AnyElement> {

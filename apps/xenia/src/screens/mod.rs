@@ -5,6 +5,7 @@ pub mod accounts;
 pub mod compose;
 pub mod conversation;
 pub mod lists;
+pub mod rooms;
 pub mod search;
 pub mod security;
 pub mod settings;

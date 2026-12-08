@@ -6,7 +6,7 @@ use nsh_core::notifications::NotificationPermission;
 use nsh_core::prelude::*;
 use xenia_core::{AccountId, AccountInfo};
 
-use super::{Pane, SettingsNav, SettingsRoute, organize};
+use super::{Pane, SettingsNav, SettingsRoute, extra, organize};
 use crate::engine::{AppStore, AppearanceChoice, AvatarSource, app_store};
 use crate::integrations::{login_item, notifications as notify};
 use crate::screens::accounts::{AccountRoute, copy};
@@ -26,30 +26,27 @@ pub fn home(nav: SettingsNav) -> impl IntoElement {
         if store.accounts().len() > 1 || !store.organize().categories.is_empty() {
             rows.push(Pane::Organize);
         }
-        rows.extend([Pane::Notifications, Pane::Privacy, Pane::Appearance, Pane::About]);
+        rows.extend([Pane::Notifications, Pane::Privacy, Pane::Conversations, Pane::Appearance]);
         rows
     };
-    settings_page(vec![
+    let pane_row = move |pane: Pane| {
+        let row = list_row(move || pane.title().into()).leading(row_icon(pane.icon(), pane.tint()));
+        let row = if pane == Pane::Storage {
+            row.trailing(text(extra::storage_value).typeset(TextRole::Body).text_color(tone(Role::MutedForeground)))
+        } else {
+            row
+        };
+        row.chevron().on_press(move || nav.push(SettingsRoute::Pane(pane))).surface(Role::Card).into_element()
+    };
+    extra::measure_storage();
+    // As the Apple app: the areas, then Storage on its own, then About in place.
+    let mut groups = vec![
         accounts_group(nav, false).into_element(),
-        dynamic(move || {
-            group(
-                None,
-                None,
-                general()
-                    .into_iter()
-                    .map(|pane| {
-                        list_row(move || pane.title().into())
-                            .leading(row_icon(pane.icon(), pane.tint()))
-                            .chevron()
-                            .on_press(move || nav.push(SettingsRoute::Pane(pane)))
-                            .surface(Role::Card)
-                            .into_element()
-                    })
-                    .collect(),
-            )
-        })
-        .into_element(),
-    ])
+        dynamic(move || group(None, None, general().into_iter().map(pane_row).collect())).into_element(),
+        group(None, None, vec![pane_row(Pane::Storage)]).into_element(),
+    ];
+    groups.extend(about_groups(nav));
+    settings_page(groups)
 }
 
 /// One pane's groups.
@@ -58,6 +55,8 @@ pub fn pane(pane: Pane, nav: SettingsNav) -> impl IntoElement {
         Pane::General => {
             let mut all = appearance_groups();
             all.extend(conversation_groups());
+            all.extend(extra::conversation_groups());
+            all.extend(extra::storage_groups());
             all.extend(about_groups(nav));
             all
         }
@@ -66,9 +65,15 @@ pub fn pane(pane: Pane, nav: SettingsNav) -> impl IntoElement {
         Pane::Notifications => notification_groups(),
         Pane::Privacy => {
             let mut all = privacy_groups();
-            all.extend(conversation_groups());
+            all.extend(extra::privacy_groups());
             all
         }
+        Pane::Conversations => {
+            let mut all = conversation_groups();
+            all.extend(extra::conversation_groups());
+            all
+        }
+        Pane::Storage => extra::storage_groups(),
         Pane::Appearance => appearance_groups(),
         Pane::About => about_groups(nav),
     };
@@ -127,17 +132,20 @@ fn accounts_group(nav: SettingsNav, reorder: bool) -> impl IntoElement {
                 if reorder && several { movable(store, row, id, index, count, dragging) } else { row }
             })
             .collect();
-        rows.push(
+        // Apple's settings read an action row as tinted text; elsewhere it leads with its icon.
+        let apple = matches!(untracked(platform), Platform::Ios | Platform::MacOs);
+        let add =
             list_row(
                 || {
                     if untracked(platform) == Platform::Ios { "Add Account".into() } else { "Add Account…".into() }
                 },
-            )
-            .leading(row_icon(Icon::Plus, Role::Primary))
-            .on_press(move || nav.push(SettingsRoute::Flow(AccountRoute::Choose)))
-            .surface(Role::Card)
-            .test_id("add-account")
-            .into_element(),
+            );
+        let add = if apple { add.action() } else { add.leading(row_icon(Icon::Plus, Role::Primary)) };
+        rows.push(
+            add.on_press(move || nav.push(SettingsRoute::Flow(AccountRoute::Choose)))
+                .surface(Role::Card)
+                .test_id("add-account")
+                .into_element(),
         );
         let header: Option<SharedString> = Some(if several { "Accounts" } else { "Account" }.into());
         group(header, None, rows)
@@ -277,6 +285,8 @@ fn notification_groups() -> Vec<AnyElement> {
         )
         .into_element(),
         login_item_group(),
+        when(move || permission.get() == Some(NotificationPermission::Granted), extra::push_problem_group)
+            .into_element(),
         when(
             move || permission.get() == Some(NotificationPermission::Granted),
             || {
@@ -386,17 +396,11 @@ fn privacy_groups() -> Vec<AnyElement> {
 
 fn conversation_groups() -> Vec<AnyElement> {
     let store = app_store();
-    let membership: Footer = Rc::new(move || {
-        if store.preferences().show_membership_changes {
-            "Show when people join, leave or change names.".into()
-        } else {
-            "Show only messages.".into()
-        }
-    });
     vec![
         group(
-            Some("Conversations".into()),
-            Some(membership),
+            (!untracked(platform).is_mobile()).then(|| "Conversations".into()),
+            // The switch says it all: no footer restating it.
+            None,
             vec![control_row(
                 "Joins and Leaves",
                 switch(
@@ -419,43 +423,48 @@ fn appearance_groups() -> Vec<AnyElement> {
         AppearanceChoice::Light => "light".into(),
         AppearanceChoice::Dark => "dark".into(),
     };
-    vec![
-        group(
-            Some("Appearance".into()),
-            None,
-            vec![crate::ui::content_row(segmented(
+    let set = move |value: Option<SharedString>| {
+        store.set_appearance_preference(match value.as_deref() {
+            Some("light") => AppearanceChoice::Light,
+            Some("dark") => AppearanceChoice::Dark,
+            _ => AppearanceChoice::System,
+        })
+    };
+    let options: Vec<(SharedString, SharedString)> =
+        vec![("system".into(), "Automatic".into()), ("light".into(), "Light".into()), ("dark".into(), "Dark".into())];
+    // Each platform's own form: a full-width segmented control on iOS, a trailing one sized to
+    // its labels on the Mac, a trailing menu (ComboBox, combo row, dropdown) elsewhere.
+    let appearance = match untracked(platform) {
+        Platform::Ios => crate::ui::content_row(segmented(
+            SegmentStyle::Segmented,
+            "Appearance",
+            options,
+            choice,
+            move |value: SharedString| set(Some(value)),
+        ))
+        .into_element(),
+        // Sized to its labels: "Automatic" whole.
+        Platform::MacOs => control_row(
+            "Appearance",
+            view().w(px(260.0)).child(segmented(
                 SegmentStyle::Segmented,
                 "Appearance",
-                vec![
-                    ("system".into(), "Automatic".into()),
-                    ("light".into(), "Light".into()),
-                    ("dark".into(), "Dark".into()),
-                ],
+                options,
                 choice,
-                move |value: SharedString| {
-                    store.set_appearance_preference(match value.as_ref() {
-                        "light" => AppearanceChoice::Light,
-                        "dark" => AppearanceChoice::Dark,
-                        _ => AppearanceChoice::System,
-                    })
-                },
-            ))],
-        )
-        .into_element(),
-        group(
-            None,
-            None,
-            vec![control_row(
-                "Increase Contrast",
-                switch(
-                    move || store.preferences().increase_contrast,
-                    "Increase Contrast",
-                    move |on| store.set_contrast_preference(on),
-                ),
-            )],
-        )
-        .into_element(),
-    ]
+                move |value: SharedString| set(Some(value)),
+            )),
+        ),
+        _ => control_row("Appearance", select("Appearance", options, move || Some(choice()), set)),
+    };
+    let contrast = control_row(
+        "Increase Contrast",
+        switch(
+            move || store.preferences().increase_contrast,
+            "Increase Contrast",
+            move |on| store.set_contrast_preference(on),
+        ),
+    );
+    vec![group(None, None, vec![appearance, contrast]).into_element()]
 }
 
 // MARK: About

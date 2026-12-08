@@ -38,6 +38,7 @@ pub struct ListRow {
     trailing: Option<AnyElement>,
     chevron: bool,
     destructive: bool,
+    action: bool,
     selected: Option<Flag>,
     on_press: Option<Rc<dyn Fn()>>,
     surface: Role,
@@ -56,6 +57,7 @@ pub fn list_row(title: impl Fn() -> SharedString + 'static) -> ListRow {
         trailing: None,
         chevron: false,
         destructive: false,
+        action: false,
         selected: None,
         on_press: None,
         surface: Role::Background,
@@ -105,6 +107,12 @@ impl ListRow {
     /// The title in the destructive color (Sign out, Delete).
     pub fn destructive(mut self) -> Self {
         self.destructive = true;
+        self
+    }
+
+    /// The title in the accent, as an action row reads on Apple platforms (Add Account).
+    pub fn action(mut self) -> Self {
+        self.action = true;
         self
     }
 
@@ -208,6 +216,7 @@ fn row_content(row: &mut ListRow, p: Platform, selected: Rc<dyn Fn() -> bool>) -
         }
     };
     let destructive = row.destructive;
+    let action = row.action;
     let margin = untracked(metrics).margin;
     view()
         .flex_1()
@@ -227,7 +236,8 @@ fn row_content(row: &mut ListRow, p: Platform, selected: Rc<dyn Fn() -> bool>) -
                     text(move || title())
                         .typeset(TextRole::Body)
                         .number_of_lines(1)
-                        .when(destructive, |t| t.text_color(tone(Role::Destructive))),
+                        .when(destructive, |t| t.text_color(tone(Role::Destructive)))
+                        .when(action && !destructive, |t| t.text_color(tone(Role::Primary))),
                 )
                 .child(row.subtitle.clone().map(|subtitle| {
                     let secondary = secondary.clone();

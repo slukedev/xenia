@@ -10,9 +10,10 @@ use nsh_core::prelude::*;
 use super::*;
 use crate::theme::{self, Platform, Role, TextRole, Typeset, tone};
 
-/// Whether the gallery was asked for: the `XENIA_GALLERY` environment variable is set.
+/// Whether the gallery was asked for: the `XENIA_GALLERY` environment variable is set in a debug
+/// build.
 pub fn requested() -> bool {
-    std::env::var_os("XENIA_GALLERY").is_some()
+    cfg!(debug_assertions) && std::env::var_os("XENIA_GALLERY").is_some()
 }
 
 fn card(title: &'static str, content: impl IntoElement) -> impl IntoElement {

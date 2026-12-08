@@ -8,7 +8,7 @@ use nsh_base::{
     Anchor, ToastManager, ToastMotion, ToastOptions, ToastStackState, ToastTransitionStatus, toast, toast_stack,
 };
 use nsh_core::prelude::*;
-use nsh_core::time::now;
+use nsh_core::time::{Instant, now};
 
 use super::{Icon, IconSize, icon};
 use crate::theme::{
@@ -42,37 +42,96 @@ pub fn show_toast(text: impl Into<SharedString>, icon: Option<Icon>, action: Opt
         r.next += 1;
         let id = r.next;
         r.pending.push((id, ToastMessage { text: text.into(), icon, action }));
+        // With no Toaster mounted (the main window closed) nothing takes them; only the latest count.
+        let over = r.pending.len().saturating_sub(VISIBLE);
+        r.pending.drain(..over);
     });
 }
 
-type Shown = Vec<(u64, ToastMessage, ToastTransitionStatus)>;
+/// Toasts shown at once, and kept while none can be shown.
+const VISIBLE: usize = 3;
 
-/// The toast stack: bottom center on phones and GNOME, bottom end on the other desktops. Its
-/// timer runs only while a toast is shown.
-#[component]
-pub fn Toaster() -> impl IntoElement {
-    let manager = stored(ToastManager::<u64, ToastMessage>::new(ToastMotion::sonner()));
-    let shown = signal(Shown::new());
-    let state = ToastStackState::new();
-    let ticker = stored(None::<Spawned<()>>);
-    let sync = move || {
-        shown.set(manager.with(|m| m.visible(3).map(|(id, t, s)| (*id, t.clone(), s)).collect::<Shown>()));
-        if manager.with(|m| m.is_empty())
-            && let Some(task) = ticker.replace(None)
-        {
+type Shown = Vec<(u64, ToastMessage, ToastTransitionStatus)>;
+type Manager = ToastManager<u64, ToastMessage>;
+
+/// How long until `manager` changes on its own (a toast finishes appearing, times out or is gone),
+/// found by advancing copies of it. `None` while nothing will.
+fn next_change(manager: &Manager, now: Instant, paused: bool) -> Option<Duration> {
+    const HORIZON_MS: u64 = 60_000;
+    let changes_by = |ms: u64| manager.clone().advance(now + Duration::from_millis(ms), paused).changed;
+    if manager.is_empty() || !changes_by(HORIZON_MS) {
+        return None;
+    }
+    let (mut unchanged, mut changed) = (0, HORIZON_MS);
+    while unchanged + 1 < changed {
+        let mid = unchanged + (changed - unchanged) / 2;
+        if changes_by(mid) {
+            changed = mid;
+        } else {
+            unchanged = mid;
+        }
+    }
+    Some(Duration::from_millis(changed))
+}
+
+/// The stack's clock: one timer, set for the next change, and none while idle.
+#[derive(Clone, Copy)]
+struct Clock {
+    owner: Owner,
+    manager: Stored<Manager>,
+    shown: Signal<Shown>,
+    timer: Stored<Option<Spawned<()>>>,
+    paused: Stored<bool>,
+}
+
+impl Clock {
+    /// Shows what the manager holds and sets the timer for what comes next.
+    fn changed(self) {
+        self.shown.set(self.manager.with(|m| m.visible(VISIBLE).map(|(id, t, s)| (*id, t.clone(), s)).collect()));
+        self.schedule();
+    }
+
+    fn schedule(self) {
+        if let Some(task) = self.timer.replace(None) {
             task.cancel();
         }
-    };
-    let tick = move || {
-        if ticker.with(|t| t.is_none()) {
-            let task = set_interval(Duration::from_millis(50), move || {
-                if manager.with(|m| m.advance(now(), state.is_expanded()).changed) {
-                    sync();
-                }
-            });
-            ticker.replace(Some(task));
+        let paused = self.paused.get();
+        let Some(delay) = self.manager.with(|m| next_change(m, now(), paused)) else { return };
+        self.owner.run(|| {
+            let task = set_timeout(delay, move || self.advance(paused));
+            self.timer.replace(Some(task));
+        });
+    }
+
+    /// Brings the manager to now, counting the time since the last advance as `paused` or not.
+    fn advance(self, paused: bool) {
+        if self.manager.with(|m| m.advance(now(), paused).changed) {
+            self.changed();
+        } else {
+            self.schedule();
         }
-    };
+    }
+}
+
+/// The toast stack: bottom center on phones and GNOME, bottom end on the other desktops. Its
+/// timer is set only for the next change.
+#[component]
+pub fn Toaster() -> impl IntoElement {
+    let manager = stored(Manager::new(ToastMotion::sonner()));
+    let shown = signal(Shown::new());
+    let state = ToastStackState::new();
+    let clock = Clock { owner: Owner::current(), manager, shown, timer: stored(None), paused: stored(false) };
+    let sync = move || clock.changed();
+    effect(move || {
+        // Interaction holds the timeouts: the time until now counts as it was.
+        let expanded = state.is_expanded();
+        untracked(|| {
+            let was = clock.paused.replace(expanded);
+            if was != expanded {
+                clock.advance(was);
+            }
+        });
+    });
     effect(move || {
         let pending = global::<Requests>().with(|r| r.pending.len());
         if pending == 0 {
@@ -88,7 +147,6 @@ pub fn Toaster() -> impl IntoElement {
             manager.with(|m| m.push(id, message, ToastOptions::timeout(Some(Duration::from_secs(timeout))), now()));
         }
         sync();
-        tick();
     });
     let p = untracked(platform);
     let rise = untracked(motion_tokens).distance(2);

@@ -1,6 +1,7 @@
 //! The application menu and the keyboard: the same commands as the Mac app's menu bar (New
-//! Message, Search Everything, the sources by number, the open conversation's actions, Next
-//! and Previous Conversation, Mark All as Read). The menu carries the shortcuts where the
+//! Message, Add Account, Browse Rooms, Search Everything, find in the conversation and in the
+//! list, the sources by number, the open conversation's actions, Next and Previous
+//! Conversation, Mark All as Read, Window > Xenia). The menu carries the shortcuts where the
 //! platform shows one (macOS, Windows); elsewhere they are bound as keys.
 
 use nsh_core::desktop::MenuRole;
@@ -10,6 +11,9 @@ use nsh_core::prelude::*;
 
 use super::{Nav, Page, Route};
 use crate::engine::{AppStore, ListSource};
+use crate::integrations::window;
+use crate::screens::accounts::AccountRoute;
+use crate::screens::conversation::{Request, panels};
 use crate::screens::lists::{self, actions};
 use crate::theme::{Platform, platform};
 
@@ -18,8 +22,12 @@ use crate::theme::{Platform, platform};
 pub enum Command {
     NewMessage,
     NewGroup,
+    AddAccount,
+    BrowseRooms,
     SearchEverything,
+    /// Search in Conversation; Find in List while none is open.
     Find,
+    FindInList,
     Settings,
     ToggleSidebar,
     Source(usize),
@@ -28,10 +36,15 @@ pub enum Command {
     ToggleArchived,
     ToggleMuted,
     ShowDetails,
+    JumpToLatest,
+    Tapback,
+    ShowThreads,
+    ShowMentions,
     Leave,
     NextConversation,
     PreviousConversation,
     MarkAllRead,
+    ShowMain,
 }
 
 impl Command {
@@ -46,7 +59,9 @@ impl Command {
             Command::NewMessage => "mod+n",
             Command::NewGroup => "shift+mod+n",
             Command::SearchEverything => "mod+k",
+            Command::BrowseRooms => "shift+mod+b",
             Command::Find => "mod+f",
+            Command::FindInList => "alt+mod+f",
             Command::Settings => "mod+,",
             // Control-Command-S on the Mac; F9 elsewhere, as GNOME and Windows apps fold panes.
             Command::ToggleSidebar if apple => "ctrl+mod+s",
@@ -62,9 +77,14 @@ impl Command {
             Command::Source(9) => "mod+9",
             Command::ToggleRead => "shift+mod+u",
             Command::ShowDetails => "mod+i",
+            Command::JumpToLatest => "alt+mod+down",
+            Command::Tapback => "mod+t",
+            Command::ShowThreads => "shift+mod+t",
+            Command::ShowMentions => "shift+mod+m",
             Command::NextConversation => "ctrl+tab",
             Command::PreviousConversation => "ctrl+shift+tab",
             Command::MarkAllRead => "shift+mod+k",
+            Command::ShowMain if apple => "mod+0",
             _ => return None,
         })
     }
@@ -83,23 +103,47 @@ fn sources(store: AppStore) -> Vec<Page> {
 }
 
 fn compact() -> bool {
-    horizontal_size_class() == SizeClass::Compact
+    super::is_compact()
 }
 
 /// Carries `command` out.
 pub fn run(store: AppStore, nav: Nav, command: Command) {
     let open = nav.selected.get_untracked().and_then(|r| store.conversation(&r));
+    let has_open = open.is_some();
     let target = open.map(|summary| actions::Target::of(store, summary));
     match command {
         Command::NewMessage => nav.new_message(),
         Command::NewGroup => nav.new_group(),
-        Command::SearchEverything | Command::Find => {
+        Command::AddAccount => nav.add_account(AccountRoute::Choose),
+        Command::BrowseRooms => nav.browse_rooms(),
+        Command::SearchEverything => {
             if compact() {
                 nav.push(Route::Search);
             } else {
                 nav.palette.set(true);
             }
         }
+        Command::Find if has_open => nav.ask(Request::Find),
+        Command::Find | Command::FindInList => {
+            if compact() {
+                nav.push(Route::Search);
+            } else {
+                nav.find.update(|n| *n += 1);
+            }
+        }
+        Command::JumpToLatest => nav.ask(Request::JumpToLatest),
+        Command::Tapback => nav.ask(Request::Tapback),
+        Command::ShowThreads => {
+            if let Some(r) = nav.selected.get_untracked() {
+                panels::show_threads_for(&r);
+            }
+        }
+        Command::ShowMentions => {
+            if let Some(r) = nav.selected.get_untracked() {
+                panels::show_mentions_for(&r);
+            }
+        }
+        Command::ShowMain => window::show_main(),
         Command::Settings => nav.settings.set(true),
         Command::ToggleSidebar => nav.set_sidebar(!nav.sidebar_shown.get_untracked()),
         Command::Source(n) => {
@@ -142,12 +186,17 @@ pub fn install(store: AppStore, nav: Nav) {
         for command in [
             Command::NewMessage,
             Command::NewGroup,
+            Command::BrowseRooms,
             Command::SearchEverything,
             Command::Find,
+            Command::FindInList,
             Command::Settings,
             Command::ToggleSidebar,
             Command::ToggleRead,
             Command::ShowDetails,
+            Command::Tapback,
+            Command::ShowThreads,
+            Command::ShowMentions,
             Command::NextConversation,
             Command::PreviousConversation,
             Command::MarkAllRead,
@@ -176,6 +225,14 @@ fn menu(store: AppStore, nav: Nav, p: Platform) -> Vec<MenuItem> {
     let shown = open.as_ref().map(|s| store.shown(s));
     let has_open = open.is_some();
     let sidebar = nav.sidebar_shown.get();
+    let capable = |has: fn(&xenia_core::AccountCapabilities) -> bool| {
+        open.as_ref().and_then(|s| store.account(&s.account_id)).is_some_and(|a| has(&a.capabilities))
+    };
+    let can_search = capable(|c| c.message_search);
+    let can_react = capable(|c| c.reactions);
+    let can_thread = capable(|c| c.threads);
+    let can_mention = capable(|c| c.mentions_list);
+    let can_browse = store.accounts().iter().any(|a| a.capabilities.public_directory);
     let mut bar = Vec::new();
     let settings = item(store, nav, "Settings\u{2026}", Command::Settings);
     if p == Platform::MacOs {
@@ -195,7 +252,13 @@ fn menu(store: AppStore, nav: Nav, p: Platform) -> Vec<MenuItem> {
         ));
         bar.push(MenuItem::submenu(
             "File",
-            [item(store, nav, "New Message", Command::NewMessage), item(store, nav, "New Group", Command::NewGroup)],
+            [
+                item(store, nav, "New Message", Command::NewMessage),
+                item(store, nav, "New Group", Command::NewGroup),
+                MenuItem::separator(),
+                item(store, nav, "Add Account\u{2026}", Command::AddAccount),
+                item(store, nav, "Browse Rooms\u{2026}", Command::BrowseRooms).disabled(!can_browse),
+            ],
         ));
     } else {
         bar.push(MenuItem::submenu(
@@ -203,6 +266,9 @@ fn menu(store: AppStore, nav: Nav, p: Platform) -> Vec<MenuItem> {
             [
                 item(store, nav, "New Message", Command::NewMessage),
                 item(store, nav, "New Group", Command::NewGroup),
+                MenuItem::separator(),
+                item(store, nav, "Add Account\u{2026}", Command::AddAccount),
+                item(store, nav, "Browse Rooms\u{2026}", Command::BrowseRooms).disabled(!can_browse),
                 MenuItem::separator(),
                 settings,
                 MenuItem::separator(),
@@ -221,7 +287,8 @@ fn menu(store: AppStore, nav: Nav, p: Platform) -> Vec<MenuItem> {
             MenuItem::role(MenuRole::Paste),
             MenuItem::role(MenuRole::SelectAll),
             MenuItem::separator(),
-            item(store, nav, "Find\u{2026}", Command::Find),
+            item(store, nav, "Search in Conversation\u{2026}", Command::Find).disabled(!can_search),
+            item(store, nav, "Find in List", Command::FindInList),
             item(store, nav, "Search Everything\u{2026}", Command::SearchEverything),
         ],
     ));
@@ -253,6 +320,11 @@ fn menu(store: AppStore, nav: Nav, p: Platform) -> Vec<MenuItem> {
             MenuItem::separator(),
             item(store, nav, if nav.details.get() { "Hide Details" } else { "Show Details" }, Command::ShowDetails)
                 .disabled(!has_open),
+            item(store, nav, "Show All Threads", Command::ShowThreads).disabled(!can_thread),
+            item(store, nav, "Show Mentions", Command::ShowMentions).disabled(!can_mention),
+            MenuItem::separator(),
+            item(store, nav, "Tapback\u{2026}", Command::Tapback).disabled(!can_react),
+            item(store, nav, "Jump to Latest", Command::JumpToLatest).disabled(!has_open),
             MenuItem::separator(),
             item(store, nav, "Next Conversation", Command::NextConversation),
             item(store, nav, "Previous Conversation", Command::PreviousConversation),
@@ -270,6 +342,8 @@ fn menu(store: AppStore, nav: Nav, p: Platform) -> Vec<MenuItem> {
                 MenuItem::role(MenuRole::Minimize),
                 MenuItem::role(MenuRole::Zoom),
                 MenuItem::role(MenuRole::ToggleFullScreen),
+                MenuItem::separator(),
+                item(store, nav, "Xenia", Command::ShowMain),
             ],
         ));
     }
@@ -282,11 +356,14 @@ mod tests {
 
     use super::Command;
 
-    const ALL: [Command; 14] = [
+    const ALL: [Command; 22] = [
         Command::NewMessage,
         Command::NewGroup,
+        Command::AddAccount,
+        Command::BrowseRooms,
         Command::SearchEverything,
         Command::Find,
+        Command::FindInList,
         Command::Settings,
         Command::ToggleSidebar,
         Command::ToggleRead,
@@ -294,9 +371,14 @@ mod tests {
         Command::ToggleArchived,
         Command::ToggleMuted,
         Command::ShowDetails,
+        Command::JumpToLatest,
+        Command::Tapback,
+        Command::ShowThreads,
+        Command::ShowMentions,
         Command::Leave,
         Command::NextConversation,
         Command::MarkAllRead,
+        Command::ShowMain,
     ];
 
     #[test]

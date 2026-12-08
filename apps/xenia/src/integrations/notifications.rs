@@ -191,7 +191,7 @@ impl Shown {
 
 /// Automated runs (`XENIA_QUIET_NOTIFICATIONS=1`) never prompt or banner.
 pub(crate) fn quiet() -> bool {
-    std::env::var_os("XENIA_QUIET_NOTIFICATIONS").is_some_and(|v| v != "0")
+    cfg!(debug_assertions) && std::env::var_os("XENIA_QUIET_NOTIFICATIONS").is_some_and(|v| v != "0")
 }
 
 /// Banners for `store`'s messages, for as long as the current owner lives.

@@ -17,6 +17,10 @@ pub enum TextRole {
     Subhead,
     Footnote,
     Caption,
+    /// A list row's preview line, as the platform's own mail and messages lists set it.
+    ListPreview,
+    /// A list row's time.
+    ListTime,
 }
 
 /// A role's size, weight and line height.
@@ -44,6 +48,8 @@ pub fn type_spec(platform: Platform, role: TextRole) -> TypeSpec {
             Subhead => (15.0, n, 20.0),
             Footnote => (13.0, n, 18.0),
             Caption => (12.0, n, 16.0),
+            ListPreview => (15.0, n, 20.0),
+            ListTime => (15.0, n, 20.0),
         },
         Platform::MacOs => match role {
             Display => (26.0, b, 32.0),
@@ -54,6 +60,8 @@ pub fn type_spec(platform: Platform, role: TextRole) -> TypeSpec {
             Subhead => (11.0, n, 14.0),
             Footnote => (10.0, n, 13.0),
             Caption => (10.0, n, 13.0),
+            ListPreview => (13.0, n, 16.0),
+            ListTime => (12.0, n, 15.0),
         },
         Platform::Android => match role {
             Display => (32.0, n, 40.0),
@@ -64,6 +72,8 @@ pub fn type_spec(platform: Platform, role: TextRole) -> TypeSpec {
             Subhead => (14.0, m, 20.0),
             Footnote => (12.0, n, 16.0),
             Caption => (11.0, m, 16.0),
+            ListPreview => (14.0, n, 20.0),
+            ListTime => (12.0, n, 16.0),
         },
         Platform::Windows => match role {
             Display => (28.0, s, 36.0),
@@ -74,6 +84,8 @@ pub fn type_spec(platform: Platform, role: TextRole) -> TypeSpec {
             Subhead => (12.0, n, 16.0),
             Footnote => (12.0, n, 16.0),
             Caption => (12.0, n, 16.0),
+            ListPreview => (12.0, n, 16.0),
+            ListTime => (12.0, n, 16.0),
         },
         Platform::Gnome => match role {
             Display => (26.0, FontWeight::EXTRA_BOLD, 32.0),
@@ -84,6 +96,8 @@ pub fn type_spec(platform: Platform, role: TextRole) -> TypeSpec {
             Subhead => (13.0, n, 18.0),
             Footnote => (12.0, n, 16.0),
             Caption => (12.0, n, 16.0),
+            ListPreview => (13.0, n, 18.0),
+            ListTime => (12.0, n, 16.0),
         },
     };
     TypeSpec { size, weight, line_height }
@@ -106,3 +120,23 @@ pub trait Typeset: Styled + Sized {
 }
 
 impl<T: Styled + Sized> Typeset for T {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Messages, Mail, Google Messages, Outlook and Fractal set their lists' previews and times so.
+    #[test]
+    fn list_lines_match_each_platforms_own_lists() {
+        let sizes = |p| (type_spec(p, TextRole::ListPreview).size, type_spec(p, TextRole::ListTime).size);
+        assert_eq!(sizes(Platform::Ios), (15.0, 15.0));
+        assert_eq!(sizes(Platform::MacOs), (type_spec(Platform::MacOs, TextRole::Body).size, 12.0));
+        assert_eq!(sizes(Platform::MacOs).1, type_spec(Platform::MacOs, TextRole::Callout).size);
+        assert_eq!(sizes(Platform::Android), (14.0, 12.0));
+        assert_eq!(sizes(Platform::Windows), (12.0, 12.0));
+        assert_eq!(sizes(Platform::Gnome), (13.0, 12.0));
+        for p in Platform::ALL {
+            assert_eq!(type_spec(p, TextRole::ListPreview).weight, FontWeight::NORMAL, "{p:?}");
+        }
+    }
+}

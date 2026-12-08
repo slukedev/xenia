@@ -8,9 +8,9 @@ use std::rc::Rc;
 use tokio::sync::mpsc;
 use xenia_core::{
     AccountId, Attachment, ComposedMessage, ConversationRef, Delivery, EditableText, EncryptionProtocol,
-    EncryptionState, MediaInfo, MembershipNote, MessageContent, Note, NoteLine, Reaction, ReadReceipt, ReadReceipts,
-    Reader, ReplyPreview, ReplyState, RichBlock, RichSpan, RunPosition, SendState, SenderTrust, TextKind,
-    TimelineMessage, TimelineRow, TimelineUpdate,
+    EncryptionState, LinkPreview, MediaInfo, MembershipNote, MessageContent, Note, NoteLine, PollAnswer, Reaction,
+    ReadReceipt, ReadReceipts, Reader, ReplyPreview, ReplyState, RichBlock, RichSpan, RunPosition, SendState,
+    SenderTrust, TextKind, TimelineMessage, TimelineRow, TimelineUpdate,
 };
 
 use super::model::{Backend, Feed, ready};
@@ -90,6 +90,45 @@ fn reader(name: &str) -> Reader {
     Reader { user_id: format!("@{}:example.org", name.to_lowercase()), name: name.into(), avatar_url: None }
 }
 
+/// A poll with `answers`, nobody having voted.
+pub fn poll_message(
+    id: &str,
+    sender: &str,
+    own: bool,
+    question: &str,
+    answers: &[String],
+    disclosed: bool,
+) -> TimelineMessage {
+    let answers = answers
+        .iter()
+        .enumerate()
+        .map(|(i, a)| PollAnswer {
+            id: format!("answer-{i}"),
+            text: a.clone(),
+            votes: 0,
+            is_mine: false,
+            voters: Vec::new(),
+            is_winner: false,
+        })
+        .collect();
+    let mut m = message(
+        id,
+        sender,
+        own,
+        MessageContent::Poll {
+            question: question.into(),
+            answers,
+            is_disclosed: disclosed,
+            max_selections: 1,
+            voter_count: 0,
+            is_ended: false,
+            can_end: own,
+        },
+    );
+    m.can_edit = false;
+    m
+}
+
 fn at(mut row: TimelineRow, minutes_ago: i64, first: bool, last: bool) -> TimelineRow {
     if let TimelineRow::Message { message } = &mut row {
         message.timestamp_ms = NOW_MS - minutes_ago * 60_000;
@@ -163,6 +202,30 @@ pub fn sample() -> Vec<TimelineRow> {
         mimetype: Some("application/pdf".into()),
         caption: None,
     };
+    let mut poll = poll_message(
+        "p1",
+        "Jonas",
+        false,
+        "Where should we eat after?",
+        &["Harbor Café".to_owned(), "Noodle Bar".to_owned(), "Anywhere warm".to_owned()],
+        true,
+    );
+    if let MessageContent::Poll { answers, voter_count, .. } = &mut poll.content {
+        answers[0].votes = 2;
+        answers[0].voters = vec![reader("Maya"), reader("Jonas")];
+        answers[1].votes = 1;
+        answers[1].voters = vec![reader("Priya")];
+        *voter_count = 3;
+    }
+    let voice = MessageContent::Audio {
+        source: "fixture:voice".into(),
+        filename: "Voice message.ogg".into(),
+        duration_ms: Some(14_000),
+        size: Some(52_000),
+        mimetype: Some("audio/ogg".into()),
+        is_voice: true,
+        caption: None,
+    };
     let mut failed = message("m9", "You", true, text("Running five minutes late"));
     failed.send_state = SendState::Failed;
     vec![
@@ -181,6 +244,9 @@ pub fn sample() -> Vec<TimelineRow> {
         TimelineRow::Header { id: "h2".into(), timestamp_ms: NOW_MS - 40 * 60_000 },
         at(TimelineRow::Message { message: liked }, 40, true, true),
         at(TimelineRow::Message { message: message("m5", "Jonas", false, file) }, 38, true, true),
+        at(TimelineRow::Message { message: poll }, 36, true, true),
+        at(TimelineRow::Message { message: message("a1", "Maya", false, voice) }, 35, true, false),
+        at(text_row("l1", "Maya", "This one? https://harbor.example/cafe", false), 35, false, true),
         TimelineRow::ReadMarker { id: "read".into() },
         at(TimelineRow::Message { message: reply }, 30, true, false),
         at(text_row("m7", "You", "I booked it for seven", true), 30, false, true),
@@ -218,6 +284,8 @@ pub struct FakeBackend {
     pub calls: RefCell<Vec<String>>,
     /// Sends fail while set.
     pub failing: Cell<bool>,
+    /// What the timeline says of its encryption.
+    pub encryption: Cell<EncryptionState>,
 }
 
 impl FakeBackend {
@@ -229,6 +297,7 @@ impl FakeBackend {
             next: Cell::new(0),
             calls: RefCell::new(Vec::new()),
             failing: Cell::new(false),
+            encryption: Cell::new(EncryptionState::Encrypted { protocol: EncryptionProtocol::Megolm }),
         });
         this.publish();
         this
@@ -237,11 +306,18 @@ impl FakeBackend {
     fn publish(&self) {
         let mut update = update(self.rows.borrow().clone());
         update.is_at_start = self.older.borrow().is_empty();
+        update.encryption = self.encryption.get();
         let _ = self.feed.send(Feed::Update(update));
     }
 
     pub fn push(&self, rows: Vec<TimelineRow>) {
         self.rows.borrow_mut().extend(rows);
+        self.publish();
+    }
+
+    /// Says the conversation isn't encrypted, as a public room's timeline does.
+    pub fn set_plain(&self) {
+        self.encryption.set(EncryptionState::NotEncrypted);
         self.publish();
     }
 
@@ -374,6 +450,84 @@ impl Backend for FakeBackend {
 
     fn permalink(&self, row_id: String) -> Reply<String> {
         ready(Ok(format!("https://matrix.to/#/!preview:example.org/$event-{row_id}")))
+    }
+
+    fn vote(&self, row_id: String, answer_ids: Vec<String>) -> Reply<()> {
+        self.log(format!("vote {row_id} {}", answer_ids.join(",")));
+        self.change(&row_id, move |m| {
+            if let MessageContent::Poll { answers, voter_count, .. } = &mut m.content {
+                let had = answers.iter().any(|a| a.is_mine);
+                for a in answers.iter_mut() {
+                    let chosen = answer_ids.contains(&a.id);
+                    if a.is_mine && !chosen {
+                        a.votes -= 1;
+                        a.voters.retain(|r| r.name != "You");
+                    } else if !a.is_mine && chosen {
+                        a.votes += 1;
+                        a.voters.push(reader("You"));
+                    }
+                    a.is_mine = chosen;
+                }
+                let has = answers.iter().any(|a| a.is_mine);
+                match (had, has) {
+                    (false, true) => *voter_count += 1,
+                    (true, false) => *voter_count -= 1,
+                    _ => {}
+                }
+            }
+        });
+        ready(Ok(()))
+    }
+
+    fn end_poll(&self, row_id: String) -> Reply<()> {
+        self.log(format!("end_poll {row_id}"));
+        self.change(&row_id, |m| {
+            if let MessageContent::Poll { answers, is_ended, can_end, .. } = &mut m.content {
+                *is_ended = true;
+                *can_end = false;
+                let most = answers.iter().map(|a| a.votes).max().unwrap_or(0);
+                for a in answers.iter_mut() {
+                    a.is_winner = most > 0 && a.votes == most;
+                }
+            }
+        });
+        ready(Ok(()))
+    }
+
+    fn create_poll(&self, question: String, answers: Vec<String>, max_selections: u32, disclosed: bool) -> Reply<()> {
+        self.log(format!("poll {question} [{}] max={max_selections} disclosed={disclosed}", answers.join(",")));
+        let n = self.next.get() + 1;
+        self.next.set(n);
+        let mut row = poll_message(&format!("local{n}"), "You", true, &question, &answers, disclosed);
+        row.timestamp_ms = NOW_MS;
+        if let MessageContent::Poll { max_selections: max, .. } = &mut row.content {
+            *max = max_selections;
+        }
+        self.push(vec![TimelineRow::Message { message: row }]);
+        ready(Ok(()))
+    }
+
+    fn report(&self, row_id: String, reason: Option<String>) -> Reply<()> {
+        self.log(format!("report {row_id} {}", reason.unwrap_or_default()));
+        ready(Ok(()))
+    }
+
+    fn link_preview(&self, url: String) -> Reply<Option<LinkPreview>> {
+        self.log(format!("link_preview {url}"));
+        ready(Ok(Some(LinkPreview {
+            url,
+            title: Some("Harbor Café, a table by the water".into()),
+            description: None,
+            site_name: Some("Harbor Café".into()),
+            image: Some("fixture:link".into()),
+            image_width: 1200,
+            image_height: 630,
+        })))
+    }
+
+    fn block(&self, user_id: String) -> Reply<()> {
+        self.log(format!("block {user_id}"));
+        ready(Ok(()))
     }
 
     fn read_receipts(&self, _row_id: String) -> Reply<ReadReceipts> {

@@ -4,8 +4,9 @@
 //! request nobody waits for any more (its rows scrolled away) is dropped.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
+use std::time::{Duration, Instant};
 
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
@@ -18,7 +19,8 @@ use crate::ui::Avatar;
 const MEMORY_BUDGET: usize = 24 * 1024 * 1024;
 /// Avatars that failed this session are not asked for again, up to this many.
 const FAILED_LIMIT: usize = 512;
-const MAX_SIDE: u32 = 8_000;
+/// Avatar sources larger than this on a side are refused before decoding.
+const MAX_SIDE: u32 = 4_096;
 const MAX_ALLOC: u64 = 128 * 1024 * 1024;
 
 /// Where an avatar's picture comes from: an address the account's network gave (`mxc://` on
@@ -51,7 +53,7 @@ impl AvatarSource {
 }
 
 /// Values kept up to a budget of bytes, the least recently used going first.
-struct ByteLru<K, V> {
+pub(crate) struct ByteLru<K, V> {
     budget: usize,
     used: usize,
     tick: u64,
@@ -59,12 +61,12 @@ struct ByteLru<K, V> {
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> ByteLru<K, V> {
-    fn new(budget: usize) -> Self {
+    pub(crate) fn new(budget: usize) -> Self {
         Self { budget, used: 0, tick: 0, entries: HashMap::new() }
     }
 
     /// The value, now the most recently used.
-    fn get(&mut self, key: &K) -> Option<V> {
+    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
         self.tick += 1;
         let tick = self.tick;
         self.entries.get_mut(key).map(|(value, _, used)| {
@@ -75,7 +77,7 @@ impl<K: Eq + Hash + Clone, V: Clone> ByteLru<K, V> {
 
     /// Keeps `value` of `bytes`, dropping the least recently used until it fits. One larger than
     /// the whole budget is not kept.
-    fn insert(&mut self, key: K, value: V, bytes: usize) {
+    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) {
         if let Some((_, old, _)) = self.entries.remove(&key) {
             self.used -= old;
         }
@@ -166,7 +168,21 @@ struct Avatars {
     memory: ByteLru<Key, ImageSrc>,
     in_flight: InFlight<Key, Signal<Option<ImageSrc>>>,
     tasks: HashMap<Key, Spawned<()>>,
-    failed: HashSet<Key>,
+    /// Pictures that couldn't be had: for good when the file didn't decode, until the time
+    /// given when it didn't load (the network or the server may come back).
+    failed: HashMap<Key, Option<Instant>>,
+}
+
+/// How long a picture that didn't load waits before it is asked for again.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Whether a failure noted as `until` still stands.
+fn still_failed(until: Option<&Option<Instant>>) -> bool {
+    match until {
+        None => false,
+        Some(None) => true,
+        Some(Some(at)) => Instant::now() < *at,
+    }
 }
 
 thread_local! {
@@ -174,7 +190,7 @@ thread_local! {
         memory: ByteLru::new(MEMORY_BUDGET),
         in_flight: InFlight::default(),
         tasks: HashMap::new(),
-        failed: HashSet::new(),
+        failed: HashMap::new(),
     });
 }
 
@@ -195,7 +211,7 @@ impl AppStore {
     pub fn avatar_picture(&self, source: &AvatarSource, points: f32) -> Signal<Option<ImageSrc>> {
         let key = Key { source: source.clone(), size_px: pixel_side(points) };
         let shown = signal(None);
-        let (known, failed) = avatars(|a| (a.memory.get(&key), a.failed.contains(&key)));
+        let (known, failed) = avatars(|a| (a.memory.get(&key), still_failed(a.failed.get(&key))));
         if let Some(src) = known {
             shown.set(Some(src));
             return shown;
@@ -225,9 +241,10 @@ impl AppStore {
         // cancels it.
         Owner::detached().run(move || {
             spawn(async move {
-                let decoded = match reply.await {
-                    Ok(bytes) => blocking(move || decode_avatar(&bytes, size_px)).await.ok().flatten(),
-                    Err(_) => None,
+                // A file that doesn't decode never will; a load that failed may work later.
+                let (decoded, retry) = match reply.await {
+                    Ok(bytes) => (blocking(move || decode_avatar(&bytes, size_px)).await.ok().flatten(), None),
+                    Err(_) => (None, Some(Instant::now() + RETRY_AFTER)),
                 };
                 let picture = decoded.map(|(w, h, px)| (ImageSrc::rgba(w, h, px), (w * h * 4) as usize));
                 let waiters = avatars(|a| {
@@ -235,7 +252,7 @@ impl AppStore {
                     match &picture {
                         Some((src, bytes)) => a.memory.insert(key.clone(), src.clone(), *bytes),
                         None if a.failed.len() < FAILED_LIMIT => {
-                            a.failed.insert(key.clone());
+                            a.failed.insert(key.clone(), retry);
                         }
                         None => {}
                     }
@@ -260,9 +277,41 @@ impl Avatar {
     }
 }
 
+/// At most this many images decode at once in the process, so a burst of large ones can't
+/// claim several hundred megabytes together.
+const DECODES_AT_ONCE: usize = 2;
+
+static DECODING: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// A place among the decodes running at once, held until dropped. Blocks a worker thread, never
+/// the UI thread.
+pub(crate) struct DecodeSlot(());
+
+impl DecodeSlot {
+    pub(crate) fn wait() -> Self {
+        let (count, freed) = &DECODING;
+        let mut running = count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *running >= DECODES_AT_ONCE {
+            running = freed.wait(running).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *running += 1;
+        Self(())
+    }
+}
+
+impl Drop for DecodeSlot {
+    fn drop(&mut self) {
+        let (count, freed) = &DECODING;
+        let mut running = count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *running = running.saturating_sub(1);
+        freed.notify_one();
+    }
+}
+
 /// Decodes `bytes` and crops it to a square of `side` pixels, as an avatar fills its shape.
 /// Within bounds, so a hostile file can't take the memory. Runs on a worker thread.
 pub fn decode_avatar(bytes: &[u8], side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let _slot = DecodeSlot::wait();
     let limits = || {
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_SIDE);
@@ -286,6 +335,38 @@ pub fn decode_avatar(bytes: &[u8], side: u32) -> Option<(u32, u32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_that_did_not_load_is_asked_for_again_later() {
+        assert!(!still_failed(None));
+        // It didn't decode: for good.
+        assert!(still_failed(Some(&None)));
+        // It didn't load: until its time comes.
+        assert!(still_failed(Some(&Some(Instant::now() + RETRY_AFTER))));
+        assert!(!still_failed(Some(&Some(Instant::now() - Duration::from_secs(1)))));
+    }
+
+    #[test]
+    fn decodes_wait_for_a_place() {
+        let running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let (running, most) = (running.clone(), most.clone());
+                std::thread::spawn(move || {
+                    let _slot = DecodeSlot::wait();
+                    let now = running.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    most.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for t in threads {
+            let _ = t.join();
+        }
+        assert!(most.load(std::sync::atomic::Ordering::SeqCst) <= DECODES_AT_ONCE);
+    }
 
     #[test]
     fn the_cache_stays_within_its_budget_dropping_the_least_recent() {

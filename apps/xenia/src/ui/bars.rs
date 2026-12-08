@@ -31,28 +31,45 @@ pub fn window_title_bar_on(
 ) -> impl IntoElement {
     let p = untracked(platform);
     let centered = p == Platform::Gnome;
+    // The bar's own padding keeps its content clear of the window controls; the gutter goes on
+    // a row inside it, so it adds to that padding rather than replacing it.
     title_bar()
-        .flex_row()
-        .items_center()
-        .gap_2()
         .h(px(match p {
             Platform::MacOs => 52.0,
             Platform::Windows => 48.0,
             _ => 47.0,
         }))
-        .px_2()
         .bg(tone(surface))
-        .child(view().flex_row().items_center().gap_1().children(leading))
         .child(
-            text(title)
-                .typeset(if p == Platform::MacOs { TextRole::Headline } else { TextRole::Body })
-                .font_weight(FontWeight::SEMIBOLD)
-                .number_of_lines(1)
+            view()
                 .flex_1()
-                .when(centered, |t| t.text_center())
-                .role(AccessibilityRole::Header),
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .child(view().flex_row().items_center().gap_1().children(leading))
+                .child(
+                    text(title)
+                        .typeset(if p == Platform::MacOs { TextRole::Headline } else { TextRole::Body })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .number_of_lines(1)
+                        .flex_1()
+                        .when(centered, |t| t.text_center())
+                        .role(AccessibilityRole::Header),
+                )
+                .child(view().flex_row().items_center().gap_1().children(trailing)),
         )
-        .child(view().flex_row().items_center().gap_1().children(trailing))
+}
+
+/// A page header at the top of a desktop window (a narrow window's stack): it moves the window
+/// and keeps clear of the system's window controls, as [`window_title_bar`] does. Phones get
+/// `header` as it is.
+pub fn top_of_window(surface: Role, header: impl IntoElement) -> AnyElement {
+    if untracked(platform).is_mobile() || !is_desktop() {
+        return header.into_element();
+    }
+    title_bar().items_stretch().bg(tone(surface)).child(view().flex_1().min_w(px(0.0)).child(header)).into_element()
 }
 
 /// A toolbar of actions: arrow keys move between them, Tab enters at one.

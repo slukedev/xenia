@@ -3,7 +3,8 @@
 //! The data folder holds the accounts' stores (sessions, encryption keys, the search index) and
 //! lives in NSH's data directory for the app, the platform's place for an app's own data:
 //! `$XDG_DATA_HOME/<id>` on Linux, `Application Support/<id>` on Apple platforms,
-//! `%APPDATA%\<id>` on Windows, `filesDir/nsh/<id>` on Android. The cache folder holds what the
+//! `%LOCALAPPDATA%\<id>` on Windows (never the roaming profile: stores and keys stay on this
+//! computer), `filesDir/nsh/<id>` on Android. The cache folder holds what the
 //! system may clear (media) and follows each platform's cache convention.
 
 use std::path::{Path, PathBuf};
@@ -30,6 +31,10 @@ impl StoragePaths {
     /// The folders under NSH's data directory for the app (`nsh_core::data_dir()`, read on the
     /// engine thread) and the platform's cache directory.
     pub fn for_app(nsh_data_dir: Option<PathBuf>) -> Result<Self, PathsError> {
+        // NSH's directory on Windows is the roaming profile, copied to other computers on a
+        // domain: the stores (and their keys) stay in the local one instead.
+        #[cfg(target_os = "windows")]
+        let nsh_data_dir = local_data_dir(nsh_data_dir);
         let root = nsh_data_dir.or_else(fallback_data_dir).ok_or(PathsError::NoDataDirectory)?;
         let cache = cache_dir(&root).unwrap_or_else(|| root.join("cache"));
         Ok(Self { data: root.join("stores"), cache })
@@ -56,11 +61,28 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
+/// `%LOCALAPPDATA%\<id>`, with stores an earlier build left in the roaming folder moved over;
+/// the roaming folder still, if they can't move.
+#[cfg(target_os = "windows")]
+fn local_data_dir(roaming: Option<PathBuf>) -> Option<PathBuf> {
+    let local = directories::BaseDirs::new()?.data_local_dir().join(APP_ID);
+    if let Some(roaming) = roaming
+        && roaming.join("stores").is_dir()
+        && !local.join("stores").exists()
+        && (std::fs::create_dir_all(&local).is_err()
+            || std::fs::rename(roaming.join("stores"), local.join("stores")).is_err())
+    {
+        log::warn!("the stores couldn't move out of the roaming profile");
+        return Some(roaming);
+    }
+    Some(local)
+}
+
 /// The same place NSH would use, for code running before an engine (or without one).
 fn fallback_data_dir() -> Option<PathBuf> {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
-        directories::BaseDirs::new().map(|dirs| dirs.data_dir().join(APP_ID))
+        directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().join(APP_ID))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {

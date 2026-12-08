@@ -30,16 +30,16 @@ pub enum XmppCheck {
 }
 
 impl XmppCheck {
-    /// The core's answer. Its type isn't exported, so it is read from its stable debug form.
-    fn from_core(answer: &impl std::fmt::Debug) -> Self {
-        match format!("{answer:?}").as_str() {
-            "Ready { can_sign_up: true }" => XmppCheck::Ready { can_sign_up: true },
-            "Ready { can_sign_up: false }" => XmppCheck::Ready { can_sign_up: false },
-            "InvalidAddress" => XmppCheck::InvalidAddress,
-            "NotAServer" => XmppCheck::NotAServer,
-            "CertificateInvalid" => XmppCheck::CertificateInvalid,
-            "Insecure" => XmppCheck::Insecure,
-            _ => XmppCheck::Unreachable,
+    /// The core's answer, variant for variant.
+    fn from_core(answer: xenia_core::XmppServerCheck) -> Self {
+        use xenia_core::XmppServerCheck as Core;
+        match answer {
+            Core::Ready { can_sign_up } => XmppCheck::Ready { can_sign_up },
+            Core::InvalidAddress => XmppCheck::InvalidAddress,
+            Core::NotAServer => XmppCheck::NotAServer,
+            Core::CertificateInvalid => XmppCheck::CertificateInvalid,
+            Core::Insecure => XmppCheck::Insecure,
+            Core::Unreachable => XmppCheck::Unreachable,
         }
     }
 }
@@ -53,6 +53,8 @@ pub enum VerifyTarget {
     Session(String),
     /// A request someone sent.
     Incoming(VerificationPeer),
+    /// Someone else, by their user ID, through our chat.
+    Person(String),
 }
 
 /// One verification in progress: its state as the core reports it, and the handle to answer.
@@ -221,7 +223,7 @@ impl AppStore {
 
     /// Where a typed XMPP address points. Reads only public server records.
     pub fn check_xmpp_server(&self, address: String) -> Reply<XmppCheck> {
-        self.request(move |m| async move { XmppCheck::from_core(&m.check_xmpp_server(address).await) })
+        self.request(move |m| async move { XmppCheck::from_core(m.check_xmpp_server(address).await) })
     }
 
     /// Makes an XMPP account from an invitation link and signs in.
@@ -296,6 +298,7 @@ impl AppStore {
                 VerifyTarget::Incoming(peer) => {
                     matrix.incoming_verification(peer.user_id, peer.flow_id, listener).await
                 }
+                VerifyTarget::Person(user) => matrix.verify_person(user, listener).await,
             }
         });
         let state = verifying.state;
@@ -477,28 +480,16 @@ fn matrix(
 mod tests {
     use super::*;
 
-    #[derive(Debug)]
-    #[allow(dead_code)]
-    enum Mirror {
-        Ready { can_sign_up: bool },
-        InvalidAddress,
-        NotAServer,
-        CertificateInvalid,
-        Insecure,
-        Unreachable,
-    }
+    use xenia_core::XmppServerCheck as Mirror;
 
     #[test]
     fn reads_every_xmpp_check() {
-        assert_eq!(XmppCheck::from_core(&Mirror::Ready { can_sign_up: true }), XmppCheck::Ready { can_sign_up: true });
-        assert_eq!(
-            XmppCheck::from_core(&Mirror::Ready { can_sign_up: false }),
-            XmppCheck::Ready { can_sign_up: false }
-        );
-        assert_eq!(XmppCheck::from_core(&Mirror::NotAServer), XmppCheck::NotAServer);
-        assert_eq!(XmppCheck::from_core(&Mirror::CertificateInvalid), XmppCheck::CertificateInvalid);
-        assert_eq!(XmppCheck::from_core(&Mirror::Insecure), XmppCheck::Insecure);
-        assert_eq!(XmppCheck::from_core(&Mirror::InvalidAddress), XmppCheck::InvalidAddress);
-        assert_eq!(XmppCheck::from_core(&Mirror::Unreachable), XmppCheck::Unreachable);
+        assert_eq!(XmppCheck::from_core(Mirror::Ready { can_sign_up: true }), XmppCheck::Ready { can_sign_up: true });
+        assert_eq!(XmppCheck::from_core(Mirror::Ready { can_sign_up: false }), XmppCheck::Ready { can_sign_up: false });
+        assert_eq!(XmppCheck::from_core(Mirror::NotAServer), XmppCheck::NotAServer);
+        assert_eq!(XmppCheck::from_core(Mirror::CertificateInvalid), XmppCheck::CertificateInvalid);
+        assert_eq!(XmppCheck::from_core(Mirror::Insecure), XmppCheck::Insecure);
+        assert_eq!(XmppCheck::from_core(Mirror::InvalidAddress), XmppCheck::InvalidAddress);
+        assert_eq!(XmppCheck::from_core(Mirror::Unreachable), XmppCheck::Unreachable);
     }
 }

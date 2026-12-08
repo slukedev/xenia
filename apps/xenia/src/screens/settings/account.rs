@@ -98,10 +98,15 @@ pub fn account_page(id: AccountId, nav: SettingsNav) -> impl IntoElement {
     {
         let account = account.clone();
         let line = line.clone();
-        let art = dynamic({
-            let account = account.clone();
-            move || account_avatar(&account(), AvatarSize::Points(72.0))
-        });
+        let art = if caps.profile_photo {
+            super::extra::profile_photo(account.clone(), 72.0)
+        } else {
+            dynamic({
+                let account = account.clone();
+                move || account_avatar(&account(), AvatarSize::Points(72.0))
+            })
+            .into_element()
+        };
         groups.push(hero(art, move || account().title.into(), Some(Rc::new(move || line().0.into()))));
     }
 
@@ -208,6 +213,26 @@ pub fn account_page(id: AccountId, nav: SettingsNav) -> impl IntoElement {
     }
     if !security.is_empty() {
         groups.push(group(Some("Security".into()), None, security).into_element());
+    }
+
+    // Keywords and blocked people: what the server keeps, so only while signed in.
+    let signed_in = {
+        let account = account.clone();
+        move || account().state == AccountState::SignedIn
+    };
+    if caps.notification_keywords {
+        let id = id.clone();
+        groups.push(when(signed_in.clone(), move || super::extra::keywords_group(id.clone())).into_element());
+    }
+    if caps.blocking {
+        let id = id.clone();
+        let phone = crate::theme::platform().is_mobile();
+        groups.push(
+            when(signed_in, move || {
+                if phone { super::extra::blocked_row(id.clone(), nav) } else { super::extra::blocked_group(id.clone()) }
+            })
+            .into_element(),
+        );
     }
 
     // About.

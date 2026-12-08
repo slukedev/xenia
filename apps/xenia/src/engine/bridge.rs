@@ -67,6 +67,8 @@ pub struct Bridge {
     commands: mpsc::UnboundedSender<Command>,
     query: watch::Sender<Option<ListQuery>>,
     hub: Arc<Hub>,
+    /// What it started with, for the core's share and push sessions beside the Messenger.
+    options: EngineOptions,
 }
 
 impl Bridge {
@@ -83,13 +85,14 @@ impl Bridge {
         let (query, query_changes) = watch::channel(None);
         let hub = Arc::new(Hub::default());
         let thread_hub = Arc::clone(&hub);
+        let kept = options.clone();
         let spawned = std::thread::Builder::new()
             .name("xenia-engine".into())
             .spawn(move || drive(options, thread_hub, receiver, query_changes));
         if spawned.is_err() {
             hub.set_status(EngineStatus::Failed(StartError::Stopped));
         }
-        Arc::new(Bridge { commands, query, hub })
+        Arc::new(Bridge { commands, query, hub, options: kept })
     }
 
     /// Sends what the core reports to `events` from now on, starting with where things stand.
@@ -106,6 +109,10 @@ impl Bridge {
             // The engine's thread has ended: the job still learns why.
             drop(job(Err(ActionError::Unavailable(StartError::Stopped))));
         }
+    }
+
+    pub(crate) fn options(&self) -> EngineOptions {
+        self.options.clone()
     }
 
     /// The lists show `query`. Only the newest asked for is worked out.
@@ -136,7 +143,6 @@ fn drive(
             tokio::spawn(async move {
                 Arc::clone(&messenger).start().await;
                 hub.send(Event::Organize(messenger.organize_settings()));
-                hub.accounts_changed(messenger.accounts());
                 hub.set_status(EngineStatus::Ready);
             });
             tokio::spawn(async move {

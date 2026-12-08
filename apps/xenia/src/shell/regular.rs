@@ -1,7 +1,9 @@
 //! Wide windows: the dialect's columns. A sidebar of sources (Mac, GNOME and iPad sidebars,
 //! Windows' navigation pane, Android's rail), the list, and the open conversation.
 
+use nsh_core::keymap::Keystroke;
 use nsh_core::prelude::*;
+use xenia_core::OrganizeMode;
 
 use super::{Nav, mounts, sidebar};
 use crate::engine::AppStore;
@@ -11,15 +13,51 @@ use crate::ui::{Icon, icon_button, toolbar, window_title_bar, window_title_bar_o
 
 /// Where the pane collapses to icons on Windows.
 const PANE_COLLAPSES_BELOW: f32 = 1000.0;
+/// Where the Mac, GNOME and iPad sidebar steps aside, so the conversation keeps its width.
+const SIDEBAR_HIDES_BELOW: f32 = 1000.0;
+
+/// Whether the sidebar shows: as chosen while the window has room for it; below
+/// [`SIDEBAR_HIDES_BELOW`] only once Show Sidebar asks for it there.
+#[derive(Clone, Copy)]
+struct Sidebar {
+    nav: Nav,
+    roomy: Memo<bool>,
+    asked: Signal<bool>,
+}
+
+impl Sidebar {
+    fn new(nav: Nav) -> Self {
+        let roomy = computed(move || window().width.0 >= SIDEBAR_HIDES_BELOW);
+        let asked = signal(false);
+        effect(move || {
+            if roomy.get() {
+                asked.set(false);
+            }
+        });
+        Sidebar { nav, roomy, asked }
+    }
+
+    fn visible(&self) -> bool {
+        self.nav.sidebar_shown.get() && (self.roomy.get() || self.asked.get())
+    }
+
+    fn show(&self) {
+        if !self.roomy.get_untracked() {
+            self.asked.set(true);
+        }
+        self.nav.set_sidebar(true);
+    }
+}
 
 pub fn columns(store: AppStore, nav: Nav) -> impl IntoElement {
     let p = untracked(platform);
+    let sidebar = Sidebar::new(nav);
     let row = view()
         .flex_1()
         .flex_row()
         .min_h(px(0.0))
-        .child(sidebar_column(store, nav, p))
-        .child(list_column(store, nav, p))
+        .child(sidebar_column(store, nav, p, sidebar))
+        .child(list_column(store, nav, p, sidebar))
         .child(detail_column(nav));
     if p == Platform::Windows {
         // Windows: the app's title row spans the window over the pane, the list and the
@@ -37,13 +75,17 @@ pub fn columns(store: AppStore, nav: Nav) -> impl IntoElement {
     }
 }
 
-fn sidebar_column(store: AppStore, nav: Nav, p: Platform) -> impl IntoElement {
+fn sidebar_column(store: AppStore, nav: Nav, p: Platform, sidebar: Sidebar) -> impl IntoElement {
     let collapsed = move || match p {
         Platform::Android => true,
-        Platform::Windows => nav.pane_collapsed.get() || window().width.0 < PANE_COLLAPSES_BELOW,
+        // The pane folds to icons on narrow windows, and while the inspector takes the room.
+        Platform::Windows => nav.pane_collapsed.get() || window().width.0 < PANE_COLLAPSES_BELOW || nav.details.get(),
         _ => false,
     };
-    let shown = move || nav.sidebar_shown.get() || p == Platform::Windows || p == Platform::Android;
+    // By Account's pages take the sidebar's place, as on the Mac; the Windows pane and the
+    // Android rail stay.
+    let paging = computed(move || store.organize().mode == OrganizeMode::ByAccount && store.accounts().len() > 1);
+    let shown = move || (sidebar.visible() && !paging.get()) || p == Platform::Windows || p == Platform::Android;
     let width = move || -> f32 {
         if collapsed() {
             if p == Platform::Android { 80.0 } else { 52.0 }
@@ -92,15 +134,29 @@ fn sidebar_column(store: AppStore, nav: Nav, p: Platform) -> impl IntoElement {
     })
 }
 
-fn list_column(store: AppStore, nav: Nav, p: Platform) -> impl IntoElement {
+fn list_column(store: AppStore, nav: Nav, p: Platform, sidebar: Sidebar) -> impl IntoElement {
+    // By Account, as the Mac's account pages: the list column pages between accounts under a
+    // tab bar of them.
+    let by_account = computed(move || store.organize().mode == OrganizeMode::ByAccount && store.accounts().len() > 1);
+    // The sidebar names the source already: the column says it only when the sidebar is away
+    // (or the archive shows), as Mail's message list does.
     let title = move || -> SharedString {
         let page = nav.page.get();
-        list_title(store, &page, nav.archive.get()).into()
+        let archive = nav.archive.get();
+        let named_beside = sidebar.visible() || matches!(p, Platform::Windows | Platform::Android);
+        if named_beside && !archive && matches!(p, Platform::MacOs | Platform::Windows | Platform::Gnome) {
+            return SharedString::default();
+        }
+        list_title(store, &page, archive).into()
     };
     let leading = vec![
         when(
-            move || !nav.sidebar_shown.get() && matches!(p, Platform::MacOs | Platform::Gnome | Platform::Ios),
-            move || icon_button(Icon::Sidebar, "Show Sidebar").on_press(move || nav.set_sidebar(true)),
+            move || {
+                !sidebar.visible()
+                    && !by_account.get()
+                    && matches!(p, Platform::MacOs | Platform::Gnome | Platform::Ios)
+            },
+            move || icon_button(Icon::Sidebar, "Show Sidebar").on_press(move || sidebar.show()),
         )
         .into_element(),
         when(
@@ -120,8 +176,15 @@ fn list_column(store: AppStore, nav: Nav, p: Platform) -> impl IntoElement {
         }
         _ => crate::ui::page_header(title, leading, actions, false).into_element(),
     };
+    let list_width = if p == Platform::MacOs { 320.0 } else { 360.0 };
+    let list_ref = element_ref();
+    effect(move || {
+        if nav.list_focus.get() > 0 {
+            list_ref.focus();
+        }
+    });
     view()
-        .w(px(if p == Platform::MacOs { 320.0 } else { 360.0 }))
+        .w(px(list_width))
         .h_full()
         .bg(tone(Role::Background))
         .border_r_1()
@@ -129,14 +192,60 @@ fn list_column(store: AppStore, nav: Nav, p: Platform) -> impl IntoElement {
         .child(bar)
         .child(view().px(px(10.0)).pb_2().child(find_field()))
         .child(filter_chips(move || nav.page.get()))
-        .child(dynamic(move || {
-            let archive = nav.archive.get();
-            untracked(move || lists::conversation_list(move || nav.page.get(), archive, false, None).into_element())
-        }))
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .element_ref(&list_ref)
+                .focusable(true)
+                .on_key_down(move |e: &KeyEvent| list_key(store, nav, e))
+                .capture_keys(list_keys())
+                .child(dynamic(move || {
+                    let archive = nav.archive.get();
+                    let by_account = by_account.get();
+                    untracked(move || {
+                        if by_account && !archive {
+                            super::compact::pager(store, nav, false, move || Points(list_width)).into_element()
+                        } else {
+                            lists::conversation_list(move || nav.page.get(), archive, false, None).into_element()
+                        }
+                    })
+                })),
+        )
+}
+
+/// The keys the list takes while it has the focus: the arrows move the selection, Return opens.
+fn list_keys() -> KeyCapture {
+    let keys = ["up", "down", "enter"].into_iter().filter_map(|k| Keystroke::parse(k, os()).ok());
+    KeyCapture::keys(keys)
+}
+
+fn list_key(store: AppStore, nav: Nav, e: &KeyEvent) {
+    let m = e.modifiers;
+    if m.shift || m.alt || m.ctrl || m.cmd {
+        return;
+    }
+    let by = match e.key.as_ref() {
+        "ArrowUp" => -1,
+        "ArrowDown" => 1,
+        "Enter" => {
+            if let Some(open) = nav.selected.get_untracked() {
+                nav.open(open, false);
+            }
+            return;
+        }
+        _ => return,
+    };
+    let order = if nav.archive.get_untracked() {
+        lists::archive_order(store, &nav.page.get_untracked())
+    } else {
+        lists::order(store, &nav.page.get_untracked())
+    };
+    nav.move_selection(&order, by);
 }
 
 fn detail_column(nav: Nav) -> impl IntoElement {
-    view().flex_1().h_full().min_w(px(0.0)).bg(tone(Role::Background)).child(dynamic(move || {
+    view().flex_1().h_full().min_w(px(super::MIN_CONVERSATION)).bg(tone(Role::Background)).child(dynamic(move || {
         match nav.selected.get() {
             // The conversation's own title bar is the column's share of the title row.
             Some(conversation) => untracked(move || {
@@ -144,7 +253,7 @@ fn detail_column(nav: Nav) -> impl IntoElement {
                 view()
                     .flex_1()
                     .bind_motion(&arrive)
-                    .child(mounts::conversation(conversation, nav.details))
+                    .child(mounts::conversation(conversation, nav.details, nav.request))
                     .into_element()
             }),
             None => untracked(|| {

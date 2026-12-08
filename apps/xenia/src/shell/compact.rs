@@ -6,12 +6,16 @@ use nsh_core::prelude::*;
 use xenia_core::{AccountId, ConversationRef, OrganizeMode};
 
 use super::{Nav, Page, Route, mounts};
+use crate::engine::AvatarSource;
 use crate::engine::{AppStore, ListSource};
+use crate::screens::accounts::AccountRoute;
+use crate::screens::conversation::Request;
 use crate::screens::lists::{self, compose_button, filter_chips, filter_menu, list_title};
-use crate::screens::search::search_page;
+use crate::screens::search::search_parts;
 use crate::theme::{Platform, Role, platform, tone};
 use crate::ui::{
-    ButtonVariant, Icon, button, icon_button, page_header, page_header_titled, search_trigger, tab_bar, tab_item,
+    AvatarSize, ButtonVariant, Icon, MenuEntry, avatar, button, icon_button, menu, page_header, page_header_titled,
+    search_trigger, tab_bar, tab_item, tab_item_counted, toolbar_cluster, top_of_window,
 };
 
 pub fn stack(store: AppStore, nav: Nav) -> impl IntoElement {
@@ -28,7 +32,9 @@ pub fn stack(store: AppStore, nav: Nav) -> impl IntoElement {
         move |route, index| {
             let page = match route.get_untracked() {
                 Route::Conversation(c) => conversation_page(store, nav, p, c),
-                Route::Details(c) => pushed(nav, p, "Details".into(), mounts::details(c), Vec::new()),
+                Route::Details(c) => {
+                    pushed(nav, p, "Details".into(), mounts::details(c, move || nav.pop()), Vec::new())
+                }
                 Route::Archive(source) => pushed(
                     nav,
                     p,
@@ -37,7 +43,7 @@ pub fn stack(store: AppStore, nav: Nav) -> impl IntoElement {
                         .into_element(),
                     Vec::new(),
                 ),
-                Route::Search => pushed(nav, p, "Search".into(), search_page().into_element(), Vec::new()),
+                Route::Search => search_route(nav, p),
             };
             // Back natively (a swipe, Android's back): the routes follow. `index` counts the
             // list page under them.
@@ -61,13 +67,41 @@ fn conversation_page(store: AppStore, nav: Nav, p: Platform, conversation: Conve
             icon_button(Icon::Info, "Details").on_press(move || nav.push(Route::Details(c.clone()))).into_element()
         }
     };
+    let search = move || {
+        icon_button(Icon::Search, "Search in Conversation").on_press(move || nav.ask(Request::Find)).into_element()
+    };
     let back = icon_button(back_icon(p), "Back").on_press(move || nav.pop()).into_element();
-    nav_page()
-        .title(title)
-        .header_title(mounts::conversation_title(conversation.clone()))
-        .header_right(details())
-        .header(page_header_titled(mounts::conversation_title(conversation.clone()), vec![back], vec![details()]))
-        .child(view().flex_1().bg(tone(Role::Background)).child(mounts::conversation_body(conversation)))
+    let page = nav_page().title(title);
+    // Only one header is built: the system bar's items on phones, the drawn one on desktops.
+    let page = if p.is_mobile() {
+        page.header_title(mounts::conversation_title(conversation.clone()))
+            .header_right(view().flex_row().child(search()).child(details()).into_element())
+    } else {
+        page.header(top_of_window(
+            Role::Background,
+            page_header_titled(mounts::conversation_title(conversation.clone()), vec![back], vec![search(), details()]),
+        ))
+    };
+    page.child(view().flex_1().bg(tone(Role::Background)).child(mounts::conversation_body(conversation, nav.request)))
+}
+
+/// Search over the list: the field takes the header's title (no "Search" title over it), with
+/// Cancel at its end on iOS and back at its start elsewhere, as a SearchView opens on Android.
+fn search_route(nav: Nav, p: Platform) -> NavPage {
+    let (field, results) = search_parts();
+    let page = nav_page().title("Search").child(view().flex_1().bg(tone(Role::Background)).child(results));
+    let field = view().flex_1().min_w(px(0.0)).test_id("search-field").child(field);
+    if p.is_mobile() {
+        let page = page.header_title(field.w(px(window().width.0 - 120.0)).into_element());
+        if p == Platform::Ios {
+            let cancel = button().label("Cancel").variant(ButtonVariant::Plain).on_press(move || nav.pop());
+            return page.header_left(view().into_element()).header_right(cancel.into_element());
+        }
+        return page;
+    }
+    let back = icon_button(back_icon(p), "Back").on_press(move || nav.pop());
+    let row = view().flex_row().items_center().gap_2().px_2().min_h(px(48.0)).child(back).child(field);
+    page.header(top_of_window(Role::Background, row))
 }
 
 fn back_icon(p: Platform) -> Icon {
@@ -80,7 +114,7 @@ fn pushed(nav: Nav, p: Platform, title: SharedString, content: AnyElement, trail
     let back = icon_button(back_icon(p), "Back").on_press(move || nav.pop()).into_element();
     nav_page()
         .title(title)
-        .header(page_header(move || header_title.clone(), vec![back], trailing, false))
+        .header(top_of_window(Role::Background, page_header(move || header_title.clone(), vec![back], trailing, false)))
         .child(view().flex_1().bg(tone(Role::Background)).child(content))
 }
 
@@ -91,14 +125,23 @@ fn list_page(store: AppStore, nav: Nav, p: Platform) -> NavPage {
         let page = nav.page.get();
         list_title(store, &page, false).into()
     };
-    let settings = move || icon_button(Icon::Settings, "Settings").on_press(move || nav.settings.set(true));
-    let trailing = vec![
-        filter_menu(move || nav.page.get()).into_element(),
-        if p != Platform::Android { compose_button().into_element() } else { view().into_element() },
-    ];
+    // iPhone and Android lead with the account's photo, its menu holding Settings; GNOME ends
+    // the bar with its primary menu; the desktops' narrow windows keep the gear.
+    let leading: Vec<AnyElement> = match p {
+        Platform::Ios | Platform::Android => vec![account_menu(store, nav)],
+        Platform::Gnome => Vec::new(),
+        _ => vec![icon_button(Icon::Settings, "Settings").on_press(move || nav.settings.set(true)).into_element()],
+    };
+    let filter = filter_menu(move || nav.page.get()).into_element();
+    let trailing: Vec<AnyElement> = match p {
+        Platform::Ios => vec![toolbar_cluster(vec![filter, compose_button().into_element()]).into_element()],
+        Platform::Android => vec![filter],
+        Platform::Gnome => vec![filter, compose_button().into_element(), primary_menu(nav)],
+        _ => vec![filter, compose_button().into_element()],
+    };
     let header = view()
         .bg(tone(Role::Background))
-        .child(page_header(title, vec![settings().into_element()], trailing, true))
+        .child(top_of_window(Role::Background, page_header(title, leading, trailing, true)))
         .child(view().px_4().pb_2().child(search_trigger("Search", move || nav.push(Route::Search))))
         .child(filter_chips(move || nav.page.get()));
     nav_page().title(title).header_large_title(p == Platform::Ios).header(header).child(
@@ -107,7 +150,7 @@ fn list_page(store: AppStore, nav: Nav, p: Platform) -> NavPage {
             .bg(tone(Role::Background))
             .child(dynamic(move || {
                 if by_account.get() {
-                    untracked(|| pager(store, nav).into_element())
+                    untracked(|| pager(store, nav, true, || window().width).into_element())
                 } else {
                     untracked(|| {
                         if matches!(nav.page.get_untracked().source, ListSource::Account(_)) {
@@ -121,11 +164,52 @@ fn list_page(store: AppStore, nav: Nav, p: Platform) -> NavPage {
     )
 }
 
-/// By Account: a page per account side by side, swiped between, under a tab bar of accounts.
-fn pager(store: AppStore, nav: Nav) -> impl IntoElement {
+/// The app's own commands, for the account photo's menu and GNOME's primary menu.
+fn app_entries(nav: Nav) -> Vec<MenuEntry> {
+    vec![
+        MenuEntry::item(Some(Icon::Settings), "Settings", move || nav.settings.set(true)),
+        MenuEntry::item(Some(Icon::Plus), "Add Account", move || nav.add_account(AccountRoute::Choose)),
+        MenuEntry::item(Some(Icon::Globe), "Browse Rooms", move || nav.browse_rooms()),
+    ]
+}
+
+/// The account's photo at the header's start, opening the app's menu.
+fn account_menu(store: AppStore, nav: Nav) -> AnyElement {
+    let shown = move || match nav.page.get().source {
+        ListSource::Account(id) => store.account(&id),
+        _ => store.accounts().first().cloned(),
+    };
+    let trigger = dynamic(move || {
+        let account = shown();
+        untracked(move || {
+            let (name, source) = account.map_or((String::new(), None), |a| {
+                let source = AvatarSource::new(&a.id, a.avatar_url.as_deref());
+                (a.display_name.clone().unwrap_or(a.title), source)
+            });
+            avatar(name).size(AvatarSize::Points(30.0)).source(source).into_element()
+        })
+    });
+    let button =
+        nsh_base::button().accessibility_label("Account").size(px(44.0)).items_center().justify_center().child(trigger);
+    menu(button, app_entries(nav)).into_element()
+}
+
+/// GNOME's primary menu at the header bar's end.
+fn primary_menu(nav: Nav) -> AnyElement {
+    menu(icon_button(Icon::More, "Main Menu"), app_entries(nav)).into_element()
+}
+
+/// By Account: a page per account side by side, swiped between, under a tab bar of accounts
+/// with their unread counts (and Search, on phones). `compact` pushes what a row opens.
+pub(super) fn pager(
+    store: AppStore,
+    nav: Nav,
+    compact: bool,
+    page_width: impl Fn() -> Points + Copy + 'static,
+) -> impl IntoElement {
     let accounts = computed(move || store.accounts().iter().map(|a| a.id.clone()).collect::<Vec<AccountId>>());
     let scroller = element_ref();
-    let width = move || window().width;
+    let width = page_width;
     if !matches!(nav.page.get_untracked().source, ListSource::Account(_))
         && let Some(first) = accounts.get_untracked().first().cloned()
     {
@@ -162,7 +246,7 @@ fn pager(store: AppStore, nav: Nav) -> impl IntoElement {
                                     .child(lists::conversation_list(
                                         move || Page { source: source.clone(), kind: None },
                                         false,
-                                        true,
+                                        compact,
                                         None,
                                     ))
                                     .into_element()
@@ -174,7 +258,7 @@ fn pager(store: AppStore, nav: Nav) -> impl IntoElement {
         .child(dynamic(move || {
             let ids = accounts.get();
             untracked(move || {
-                let tabs = ids
+                let mut tabs = ids
                     .iter()
                     .enumerate()
                     .map(|(index, id)| {
@@ -182,15 +266,22 @@ fn pager(store: AppStore, nav: Nav) -> impl IntoElement {
                         let (name, glyph) =
                             account.map_or((String::new(), Icon::Chat), |a| (a.title, Icon::from_symbol(&a.symbol)));
                         let chosen = id.clone();
+                        let counted = ListSource::Account(id.clone());
+                        let unread = move || store.list(&counted).list.unread.total;
                         let selected = move || nav.page.with(|p| p.source == ListSource::Account(chosen.clone()));
-                        tab_item(glyph, name, selected, move || {
+                        tab_item_counted(glyph, name, unread, selected, move || {
                             scroller.scroll_to(point(px(width().0 * index as f32), px(0.0)), true);
                             go(index);
                         })
                         .into_element()
                     })
                     .collect::<Vec<_>>();
-                tab_bar(tabs).into_element()
+                if compact {
+                    tabs.push(
+                        tab_item(Icon::Search, "Search", || false, move || nav.push(Route::Search)).into_element(),
+                    );
+                }
+                view().test_id("account-tabs").child(tab_bar(tabs)).into_element()
             })
         }))
 }

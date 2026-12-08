@@ -186,12 +186,36 @@ fn theme_color(role: Role) -> AdaptiveColor {
     color(role)
 }
 
+/// What a key a search field hears does, given the key's name.
+pub type KeyHandler = std::rc::Rc<dyn Fn(&str)>;
+
+/// What a search field does with the keys beyond typing (a find bar's arrows and Return), and
+/// the ref that focuses it.
+#[derive(Clone, Default)]
+pub struct SearchKeys {
+    pub field: Option<ElementRef>,
+    /// Arrow Up, Arrow Down and Escape, as the input reports them.
+    pub on_key: Option<KeyHandler>,
+    /// Return; the field keeps the focus.
+    pub on_submit: Option<std::rc::Rc<dyn Fn()>>,
+}
+
 /// The search field: a capsule on Apple and Material, the dialect's field elsewhere, with a
 /// magnifier and a clear button while it has text.
 pub fn search_field(
     placeholder: impl Into<SharedString>,
     query: impl Fn() -> String + Clone + 'static,
     on_change: impl Fn(String) + Clone + 'static,
+) -> impl IntoElement {
+    search_field_with(placeholder, query, on_change, SearchKeys::default())
+}
+
+/// [`search_field`] with `keys`.
+pub fn search_field_with(
+    placeholder: impl Into<SharedString>,
+    query: impl Fn() -> String + Clone + 'static,
+    on_change: impl Fn(String) + Clone + 'static,
+    keys: SearchKeys,
 ) -> impl IntoElement {
     let p = untracked(platform);
     let capsule = matches!(p, Platform::Android);
@@ -225,8 +249,8 @@ pub fn search_field(
         .focus_within(|s| s.outline(px(2.0)).outline_color(tone(Role::FocusOuter)).outline_offset(px(1.0)))
         .role(AccessibilityRole::Search)
         .child(view().text_color(tone(Role::MutedForeground)).child(icon(Icon::Search, IconSize::Inline)))
-        .child(
-            input()
+        .child({
+            let mut field = input()
                 .value(query)
                 .on_change(move |text: &str| on_change(text.to_owned()))
                 .placeholder(placeholder.to_string())
@@ -236,8 +260,18 @@ pub fn search_field(
                 .flex_1()
                 .h_full()
                 .text_color(tone(Role::Foreground))
-                .typeset(TextRole::Body),
-        )
+                .typeset(TextRole::Body);
+            if let Some(field_ref) = keys.field.as_ref() {
+                field = field.element_ref(field_ref);
+            }
+            if let Some(on_key) = keys.on_key.clone() {
+                field = field.on_key_press(move |key: &str| on_key(key));
+            }
+            if let Some(on_submit) = keys.on_submit.clone() {
+                field = field.submit_behavior(SubmitBehavior::Submit).on_submit(move |_: &str| on_submit());
+            }
+            field
+        })
         .child(when(has_text, move || {
             let clear = clear.clone();
             view().text_color(tone(Role::MutedForeground)).child(

@@ -1,15 +1,13 @@
 //! Message bubbles in each dialect's shape: Apple's tail on the last of a run, Material's and
 //! Adwaita's tightened inner corners, Fluent's small radii.
 
-use std::cell::OnceCell;
 use std::rc::Rc;
 
-use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 
 use super::Icon;
 use crate::theme::{
-    MotionDuration, Platform, RadiusRole, Role, TextRole, Typeset, color, contrast, enter_motion, metrics,
+    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, color, contrast, enter_motion, metrics,
     motion_tokens, person_color, platform, radius, readable_fill, readable_ink, tone,
 };
 
@@ -78,10 +76,11 @@ pub struct MessageBubble {
     content: Option<AnyElement>,
     spoken: Option<SharedString>,
     bare: bool,
+    controls: bool,
     quote: Option<AnyElement>,
     attached: Option<AnyElement>,
     footer: Option<AnyElement>,
-    highlighted: bool,
+    highlighted: Option<Rc<dyn Fn() -> bool>>,
     edited: bool,
 }
 
@@ -102,10 +101,11 @@ pub fn message_bubble(text: impl Into<SharedString>, mine: bool) -> MessageBubbl
         content: None,
         spoken: None,
         bare: false,
+        controls: false,
         quote: None,
         attached: None,
         footer: None,
-        highlighted: false,
+        highlighted: None,
         edited: false,
     }
 }
@@ -167,6 +167,13 @@ impl MessageBubble {
         self
     }
 
+    /// Content with controls of its own (a player, a poll, a link card): screen readers reach
+    /// each instead of reading the row as one element.
+    pub fn controls(mut self, controls: bool) -> Self {
+        self.controls = controls;
+        self
+    }
+
     /// The quoted message this one replies to, at the top inside the bubble.
     pub fn quote(mut self, quote: Option<AnyElement>) -> Self {
         self.quote = quote;
@@ -185,9 +192,10 @@ impl MessageBubble {
         self
     }
 
-    /// The message a jump landed on: its row is washed briefly.
-    pub fn highlighted(mut self, highlighted: bool) -> Self {
-        self.highlighted = highlighted;
+    /// The message a jump landed on: its row is washed while `highlighted` holds (a binding, so a
+    /// row already on screen washes and clears).
+    pub fn highlighted(mut self, highlighted: impl Fn() -> bool + 'static) -> Self {
+        self.highlighted = Some(Rc::new(highlighted));
         self
     }
 
@@ -206,6 +214,11 @@ impl MessageBubble {
 
 /// The fill of my bubbles: the tint, darkened until white text reaches 4.5:1 (7:1 with
 /// Increase Contrast).
+/// A bubble's fill, mine or someone else's, for a part drawn beside one (a photo's caption).
+pub fn bubble_fill(mine: bool) -> AdaptiveColor {
+    if mine { mine_fill(None) } else { color(Role::BubbleIn) }
+}
+
 fn mine_fill(tint: Option<usize>) -> AdaptiveColor {
     let base = match tint {
         Some(i) => person_color(i),
@@ -237,19 +250,11 @@ fn radius_points(role: RadiusRole) -> f32 {
     }
 }
 
-const TAIL_MINE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 17" fill="currentColor"><path d="M0 0v12c0 2.8 2.2 5 5 5h7c-3.1-1-5.6-4.2-5.6-8V0z"/></svg>"#;
-const TAIL_THEIRS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 17" fill="currentColor"><path d="M12 0v12c0 2.8-2.2 5-5 5H0c3.1-1 5.6-4.2 5.6-8V0z"/></svg>"#;
-
-thread_local! {
-    static TAILS: OnceCell<(ImageSrc, ImageSrc)> = const { OnceCell::new() };
-}
-
-fn tail(mine: bool) -> ImageSrc {
-    TAILS.with(|t| {
-        let (m, o) = t.get_or_init(|| (ImageSrc::svg_markup(TAIL_MINE), ImageSrc::svg_markup(TAIL_THEIRS)));
-        if mine { m.clone() } else { o.clone() }
-    })
-}
+/// How far the tail reaches past the bubble, how tall it is, and the width of the page-colored
+/// piece that shapes it.
+const TAIL_W: f32 = 6.0;
+const TAIL_H: f32 = 20.0;
+const TAIL_CARVE: f32 = 8.0;
 
 impl IntoElement for MessageBubble {
     fn into_element(self) -> AnyElement {
@@ -327,20 +332,38 @@ impl IntoElement for MessageBubble {
             .when(!bare, |v| v.bg(fill))
             .text_color(ink)
             .when(p == Platform::Windows && !mine && !bare, |v| v.border_1().border_color(tone(Role::Border)))
-            .child(self.quote)
-            .child(body)
             .child((apple_tail && !bare).then(|| {
-                let side = 12.0;
-                let base = view()
+                // Messages' tail: a piece of the bubble's fill past its outer bottom corner,
+                // carved by a piece of the page's color with a rounded inner corner. Drawn with
+                // views, so it takes the fill's exact color in every appearance.
+                let piece = view()
                     .absolute()
                     .bottom(px(0.0))
-                    .w(px(side))
-                    .h(px(17.0))
-                    .text_color(fill)
-                    .accessibility_elements_hidden(true)
-                    .child(svg(tail(mine)).size_full());
-                if mine { base.right(px(-5.0)) } else { base.left(px(-5.0)) }
-            }));
+                    .w(px(TAIL_W + 12.0))
+                    .h(px(TAIL_H))
+                    .bg(fill)
+                    .accessibility_elements_hidden(true);
+                let carve = view()
+                    .absolute()
+                    .bottom(px(0.0))
+                    .w(px(TAIL_CARVE))
+                    .h(px(TAIL_H))
+                    .bg(tone(Role::Background))
+                    .accessibility_elements_hidden(true);
+                // Sized to the bubble and drawn first, so the text paints over the fill piece.
+                let around = view().absolute().top(px(0.0)).bottom(px(0.0)).left(px(0.0)).right(px(0.0));
+                if mine {
+                    around
+                        .child(piece.right(px(-TAIL_W)).rounded_es(px(14.0)))
+                        .child(carve.right(px(-TAIL_CARVE)).rounded_es(px(TAIL_CARVE)))
+                } else {
+                    around
+                        .child(piece.left(px(-TAIL_W)).rounded_ee(px(14.0)))
+                        .child(carve.left(px(-TAIL_CARVE)).rounded_ee(px(TAIL_CARVE)))
+                }
+            }))
+            .child(self.quote)
+            .child(body);
         let meta = position.ends().then(|| {
             let failed = self.delivery == Some(Delivery::Failed);
             let retry = self.on_retry.clone();
@@ -390,9 +413,11 @@ impl IntoElement for MessageBubble {
             .pt(px(gap))
             .px(px(m.margin))
             .when(mine, |v| v.justify_end())
-            .when(self.highlighted, |v| v.bg(tone(Role::Selection)))
-            .accessible(true)
-            .label(spoken)
+            .when_some(self.highlighted, |v, lit| {
+                v.style_when(move || lit(), |s| s.bg(tone(Role::Selection)))
+                    .moves_colors(MotionDuration::Base, Ease::Move)
+            })
+            .when(!self.controls, |v| v.accessible(true).label(spoken))
             .when_some(arrive, |v, motion| v.bind_motion(&motion))
             .child(avatar_slot)
             .child(column)

@@ -8,11 +8,13 @@ pub mod badge;
 pub mod links;
 pub mod login_item;
 pub mod notifications;
+pub mod push;
 mod requests;
+pub mod share;
 mod tray;
 pub mod window;
 
-pub use links::{open_link, prompts};
+pub use links::open_link;
 pub use requests::{Request, on_request};
 pub use window::main_window;
 
@@ -35,8 +37,14 @@ pub fn start(store: AppStore) {
     notifications::start(store);
     badge::start(store);
     links::start(store);
-    login_item::start();
     tray::start(store);
+    push::start(store);
+    share::start(store);
+}
+
+/// What the platform asks the person: a link's question, Send To for shared files.
+pub fn prompts() -> impl IntoElement {
+    view().child(links::prompts()).child(share::share_prompt())
 }
 
 /// Runs `work` under the root's owner, so a rerun effect or a closed dialog doesn't end it.

@@ -3,16 +3,23 @@
 //! prepared off the UI thread (`prep`), followed through `model`, drawn by `row`.
 
 mod actions;
+mod audio;
+mod blurhash;
 mod composer;
 mod details;
+mod files;
 #[cfg(debug_assertions)]
 pub mod fixtures;
+mod link_preview;
 mod links;
 mod media;
 pub mod model;
+pub mod panels;
+mod polls;
 pub mod prep;
 #[cfg(debug_assertions)]
 pub mod preview;
+mod report;
 mod rich;
 mod row;
 
@@ -24,8 +31,11 @@ use tokio::sync::mpsc;
 use xenia_core::{AccountCapabilities, ConversationRef, Reader};
 
 pub use composer::Composer;
-pub use details::conversation_details;
+pub use details::{conversation_details, conversation_details_then};
 pub use model::{Backend, CoreBackend, Feed, Timeline};
+pub use panels::{
+    HeldSend, hold_send, show_encryption, show_mentions, show_mentions_for, show_threads, show_threads_for,
+};
 
 use crate::engine::{AppStore, AvatarSource, app_store};
 use crate::theme::{
@@ -62,6 +72,20 @@ pub struct Ctx {
     pub receipts: Signal<Option<String>>,
     pub selecting: Signal<Option<String>>,
     pub viewing: Signal<Option<media::Viewing>>,
+    /// The voice message or audio file playing.
+    pub playback: audio::Playback,
+    /// The message whose time shows under it after a tap (Android, as Google Messages does).
+    pub shown_time: Signal<Option<String>>,
+    /// The message the emoji picker reacts to.
+    pub picking: Signal<Option<String>>,
+    /// The message being reported.
+    pub reporting: Signal<Option<Arc<prep::RowItem>>>,
+    /// The poll whose ending waits for confirmation.
+    pub ending_poll: Signal<Option<String>>,
+    /// The New Poll sheet shows.
+    pub creating_poll: Signal<bool>,
+    /// Rows that played their arrival: a cell recycled onto one doesn't play it again.
+    pub arrived: Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
     pub pending_link: Signal<Option<String>>,
     pub thread: Signal<Option<String>>,
     pub details: Signal<bool>,
@@ -70,6 +94,14 @@ pub struct Ctx {
     pub reveal: AnimatedValue,
     /// `reveal` held within its range, which message rows move by.
     pub shift: AnimatedNode,
+    /// Search in Conversation, where the host offers it.
+    pub find: Option<crate::screens::search::conversation::FindState>,
+    /// Shows a message that isn't loaded: the host opens the timeline around it.
+    pub refocus: Option<Rc<dyn Fn(String)>>,
+    /// The timeline is around a message, not live: Jump to Latest goes back to live.
+    pub to_live: Option<Rc<dyn Fn()>>,
+    /// Opens the conversation again after it couldn't open.
+    pub retry: Option<Rc<dyn Fn()>>,
 }
 
 /// How far the times and read faces wait past the trailing edge (the SwiftUI app's
@@ -110,11 +142,22 @@ impl Ctx {
             receipts: signal(None),
             selecting: signal(None),
             viewing: signal(None),
+            playback: audio::Playback::new(),
+            shown_time: signal(None),
+            picking: signal(None),
+            reporting: signal(None),
+            ending_poll: signal(None),
+            creating_poll: signal(false),
+            arrived: Rc::default(),
             pending_link: signal(None),
             thread: signal(None),
             details: signal(false),
             reveal,
             shift: reveal.interpolate(&[-REVEAL_WIDTH, 0.0], &[-REVEAL_WIDTH, 0.0]),
+            find: None,
+            refocus: None,
+            to_live: None,
+            retry: None,
         }
     }
 
@@ -124,14 +167,29 @@ impl Ctx {
     }
 
     pub fn scroll_to_latest(&self, animated: bool) {
+        if let Some(to_live) = &self.to_live
+            && !self.timeline.prepared.with_untracked(|p| p.0.is_at_end)
+        {
+            to_live();
+            return;
+        }
         self.unseen.set(0);
         self.list.scroll_to_end(animated && !untracked(reduce_motion));
+    }
+
+    /// The loaded row of the message `row_id`.
+    pub fn row_of(&self, row_id: &str) -> Option<Arc<prep::RowItem>> {
+        self.timeline.prepared.with_untracked(|p| p.0.rows.iter().find(|r| r.id == row_id).cloned())
     }
 
     /// Scrolls to the message `event_id` and washes it briefly, if it is loaded.
     pub fn jump_to_event(&self, event_id: &str) {
         let found = self.timeline.prepared.with(|p| p.0.index_of_event(event_id).map(|i| (i, p.0.rows[i].id.clone())));
         let Some((index, id)) = found else {
+            if let Some(refocus) = &self.refocus {
+                refocus(event_id.to_owned());
+                return;
+            }
             crate::ui::show_toast("The original message isn\u{2019}t loaded.", Some(Icon::Info), None);
             return;
         };
@@ -149,20 +207,177 @@ impl Ctx {
 /// windows. `details` says whether they show; the host owns it (the shell's Show Details, the
 /// header's button and the sheet all set the same signal).
 pub fn conversation_screen(conversation: ConversationRef, details: Signal<bool>) -> impl IntoElement {
-    screen(open_ctx(conversation, details), true)
+    retrying(move |retry| {
+        let mut ctx = open_ctx(conversation.clone(), details);
+        ctx.retry = Some(retry);
+        screen(ctx, true).into_element()
+    })
+}
+
+/// `build` again each time its retry is pressed, so a conversation that couldn't open opens anew.
+fn retrying(build: impl Fn(Rc<dyn Fn()>) -> AnyElement + 'static) -> impl IntoElement {
+    let attempt = signal(0_u32);
+    let retry: Rc<dyn Fn()> = Rc::new(move || attempt.update(|a| *a += 1));
+    dynamic(move || {
+        let _ = attempt.get();
+        let retry = retry.clone();
+        untracked(|| build(retry))
+    })
 }
 
 /// The conversation without its header, for a host that draws one with
 /// [`conversation_header_title`] (phones, where the stack's header carries Back and Details).
 pub fn conversation_body(conversation: ConversationRef) -> impl IntoElement {
-    screen(open_ctx(conversation, signal(false)), false)
+    retrying(move |retry| {
+        let mut ctx = open_ctx(conversation.clone(), signal(false));
+        ctx.retry = Some(retry);
+        screen(ctx, false).into_element()
+    })
+}
+
+/// What the host asks of the open conversation: its menu commands, a message to show, and
+/// files dropped on its row in the list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    /// Search in Conversation.
+    Find,
+    JumpToLatest,
+    Tapback,
+    /// Show the message `event_id` of `conversation`, loading the timeline around it when it
+    /// isn't loaded.
+    Show {
+        conversation: ConversationRef,
+        event_id: String,
+    },
+    /// Files dropped on `conversation`'s row: they wait in its composer to be sent.
+    Files {
+        conversation: ConversationRef,
+        drop: FileDropEvent,
+    },
+}
+
+/// [`conversation_screen`] that takes the host's `requests` and can show any message, opening the
+/// timeline around one that isn't loaded.
+pub fn conversation_screen_for(
+    conversation: ConversationRef,
+    details: Signal<bool>,
+    requests: Signal<Option<Request>>,
+) -> impl IntoElement {
+    hosted(conversation, details, requests, true)
+}
+
+/// [`conversation_body`] that takes the host's `requests`.
+pub fn conversation_body_for(conversation: ConversationRef, requests: Signal<Option<Request>>) -> impl IntoElement {
+    hosted(conversation, signal(false), requests, false)
+}
+
+fn hosted(
+    conversation: ConversationRef,
+    details: Signal<bool>,
+    requests: Signal<Option<Request>>,
+    header: bool,
+) -> impl IntoElement {
+    let store = app_store();
+    // The message the timeline is opened around; none is live. A message asked for before this
+    // opened opens it there at once.
+    let focus = signal(None::<String>);
+    if let Some(Request::Show { conversation: c, event_id }) = untracked(|| requests.get())
+        && c == conversation
+    {
+        requests.set(None);
+        focus.set(Some(event_id));
+    }
+    let find = crate::screens::search::conversation::FindState::new(store, conversation.clone());
+    let attempt = signal(0_u32);
+    dynamic(move || {
+        let at = focus.get();
+        let _ = attempt.get();
+        let conversation = conversation.clone();
+        untracked(move || {
+            let mut ctx = open_ctx_at(conversation.clone(), details, at.clone());
+            ctx.find = Some(find);
+            if at.is_some() {
+                ctx.to_live = Some(Rc::new(move || focus.set(None)));
+            }
+            ctx.refocus = Some(Rc::new(move |id| focus.set(Some(id))));
+            ctx.retry = Some(Rc::new(move || attempt.update(|a| *a += 1)));
+            if let Some(id) = at {
+                jump_when_ready(&ctx, id);
+            }
+            let handler = ctx.clone();
+            // The work a request starts (staging files, a search's people) belongs to this
+            // timeline, not to the effect run, which ends as soon as the request is taken.
+            let owner = Owner::current();
+            effect(move || {
+                let Some(request) = requests.get() else { return };
+                if let Request::Show { conversation: c, .. } | Request::Files { conversation: c, .. } = &request
+                    && *c != conversation
+                {
+                    return;
+                }
+                untracked(|| requests.set(None));
+                owner.run(|| match request {
+                    Request::Find => find.open_and_focus(),
+                    Request::JumpToLatest => handler.scroll_to_latest(true),
+                    Request::Tapback => tapback_latest(&handler),
+                    Request::Show { event_id, .. } => handler.jump_to_event(&event_id),
+                    Request::Files { drop, .. } => composer::dropped(&handler, &drop),
+                });
+            });
+            let arrive = motion().entering(enter_motion(MotionDuration::Base, 0.0, false));
+            view().flex_1().bind_motion(&arrive).child(screen(ctx, header)).into_element()
+        })
+    })
+}
+
+/// Scrolls to `event_id` once the timeline opened around it has it.
+fn jump_when_ready(ctx: &Ctx, event_id: String) {
+    let ctx = ctx.clone();
+    let done = stored(false);
+    effect(move || {
+        let found = ctx.timeline.prepared.with(|p| p.0.is_ready && p.0.index_of_event(&event_id).is_some());
+        let ready = ctx.timeline.prepared.with(|p| p.0.is_ready);
+        if !ready || done.replace(true) {
+            return;
+        }
+        if found {
+            untracked(|| ctx.jump_to_event(&event_id));
+        } else {
+            crate::ui::show_toast("The message isn\u{2019}t available.", Some(Icon::Info), None);
+        }
+    });
+}
+
+/// Tapback on the newest message someone else sent, as Messages' Command-T does: its reactions
+/// and actions lifted over the conversation.
+pub fn tapback_latest(ctx: &Ctx) {
+    // The message under the pointer first, as Messages acts on the one in view.
+    if let Some(row) = untracked(|| ctx.hovered.get()).and_then(|id| ctx.row_of(&id)) {
+        ctx.lifted.set(Some(row));
+        return;
+    }
+    let newest = ctx.timeline.prepared.with_untracked(|p| {
+        p.0.rows.iter().rev().find(|r| matches!(&r.kind, prep::RowKind::Message(m) if !m.message.is_own)).cloned()
+    });
+    if let Some(row) = newest {
+        ctx.lifted.set(Some(row));
+    }
 }
 
 fn open_ctx(conversation: ConversationRef, details: Signal<bool>) -> Ctx {
+    open_ctx_at(conversation, details, None)
+}
+
+fn open_ctx_at(conversation: ConversationRef, details: Signal<bool>, around: Option<String>) -> Ctx {
     let store = app_store();
     let (tx, rx) = mpsc::unbounded_channel();
     let timeline = Timeline::new();
-    let backend = CoreBackend::open(store, conversation.clone(), tx, move |error| timeline.failed.set(Some(error)));
+    let focus = match around {
+        Some(event_id) => xenia_core::TimelineFocus::Event { event_id },
+        None => xenia_core::TimelineFocus::Live,
+    };
+    let backend =
+        CoreBackend::open_focus(store, conversation.clone(), focus, tx, move |error| timeline.failed.set(Some(error)));
     timeline.follow(rx);
     let mut ctx = Ctx::new(store, conversation.clone(), backend, timeline, None);
     ctx.details = details;
@@ -181,6 +396,7 @@ fn open_ctx(conversation: ConversationRef, details: Signal<bool>) -> Ctx {
 pub fn conversation_header_title(conversation: ConversationRef) -> impl IntoElement {
     let store = app_store();
     let p = untracked(platform);
+    let lock_ref = conversation.clone();
     let summary = computed(move || store.conversation(&conversation));
     let name =
         move || -> SharedString { summary.with(|s| s.as_ref().map(|s| s.name.clone()).unwrap_or_default()).into() };
@@ -212,10 +428,13 @@ pub fn conversation_header_title(conversation: ConversationRef) -> impl IntoElem
     });
     let lock = dynamic(move || {
         summary.with(|s| s.as_ref().is_some_and(|s| s.encryption.is_encrypted())).then(|| {
-            view()
+            let target = lock_ref.clone();
+            nsh_base::button()
+                .accessibility_label("End-to-end encrypted")
+                .on_press(move || {
+                    panels::show_encryption(&target);
+                })
                 .text_color(tone(Role::MutedForeground))
-                .accessible(true)
-                .label("End-to-end encrypted")
                 .child(icon_points(Icon::Lock, 11.0, true))
         })
     });
@@ -274,7 +493,7 @@ pub fn screen(ctx: Ctx, header: bool) -> impl IntoElement {
     follow_reading(&ctx);
     let p = untracked(platform);
     let drop_ctx = ctx.clone();
-    let wide = move || window().width.0 >= 900.0 && !untracked(platform).is_mobile();
+    let wide = panels::roomy;
     let details_ctx = ctx.clone();
     let main = view()
         .flex_1()
@@ -283,13 +502,18 @@ pub fn screen(ctx: Ctx, header: bool) -> impl IntoElement {
         .text_color(tone(Role::Foreground))
         .on_file_drop(move |e: &FileDropEvent| composer::dropped(&drop_ctx, e))
         .child(header.then(|| title_bar(&ctx)))
-        .child(view().flex_1().relative().child(timeline_list(&ctx)).child(jump_button(&ctx)))
-        .child(typing_line(&ctx))
-        .child(bottom(&ctx));
+        .child(clamped(
+            p,
+            view().flex_1().relative().child(timeline_list(&ctx)).child(scroll_edge(p)).child(jump_button(&ctx)),
+        ))
+        .child(clamped(p, view().child(typing_line(&ctx))))
+        .child(clamped(p, view().child(bottom(&ctx))));
+    let find = crate::screens::search::conversation::panel(&ctx, wide);
     view()
         .flex_1()
         .flex_row()
         .child(main)
+        .child(find)
         .child(when(move || details_ctx.details.get() && wide(), {
             let ctx = ctx.clone();
             move || {
@@ -313,10 +537,40 @@ pub fn screen(ctx: Ctx, header: bool) -> impl IntoElement {
         .child(actions::select_sheet(&ctx))
         .child(actions::receipts_sheet(&ctx))
         .child(actions::forward_sheet(&ctx))
-        .child(media::viewer(ctx.viewing))
+        .child(actions::emoji_sheet(&ctx))
+        .child(polls::end_dialog(&ctx))
+        .child(polls::new_poll_sheet(&ctx))
+        .child(report::report_sheet(&ctx))
+        .child(media::viewer(ctx.viewing, ctx.timeline.prepared, ctx.conversation.account_id.clone()))
         .child(links::confirm_dialog(ctx.pending_link))
         .child(thread_overlay(&ctx))
         .child(failed_overlay(&ctx))
+        .child(panels::overlays(&ctx))
+}
+
+/// iOS's scroll edge over the composer: messages passing under it soften into a blur rather
+/// than meeting a hard line.
+fn scroll_edge(p: Platform) -> Option<View> {
+    (p == Platform::Ios).then(|| {
+        view()
+            .absolute()
+            .left(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .h(px(14.0))
+            .backdrop_blur(px(6.0))
+            .bg(tone(Role::Background))
+            .opacity(0.55)
+            .accessibility_elements_hidden(true)
+    })
+}
+
+/// The widest the timeline and the composer grow on GNOME, as an `AdwClamp` holds content.
+const GNOME_CLAMP: f32 = 800.0;
+
+/// `part` held to [`GNOME_CLAMP`] and centered on GNOME; as it is elsewhere.
+fn clamped(p: Platform, part: View) -> View {
+    if p == Platform::Gnome { part.w_full().max_w(px(GNOME_CLAMP)).self_center() } else { part }
 }
 
 fn details_sheet(ctx: &Ctx, wide: impl Fn() -> bool + Clone + 'static) -> impl IntoElement {
@@ -392,11 +646,13 @@ fn title_bar(ctx: &Ctx) -> AnyElement {
     let details = ctx.details;
     let info = icon_button(Icon::Info, "Details").on_press(move || details.update(|d| *d = !*d)).into_element();
     let encryption = ctx.timeline.prepared;
+    let lock_ref = ctx.conversation.clone();
     let lock = view()
         .text_color(tone(Role::MutedForeground))
         .child(dynamic(move || {
             encryption.with(|p| p.0.encryption.is_encrypted()).then(|| {
-                view().accessible(true).label("End-to-end encrypted").child(icon_points(Icon::Lock, 12.0, true))
+                let target = lock_ref.clone();
+                untracked(|| panels::encryption_lock(target, 12.0))
             })
         }))
         .into_element();
@@ -438,7 +694,7 @@ fn timeline_list(ctx: &Ctx) -> impl IntoElement {
         let item = computed(move || prepared.with(|p| p.0.rows.get(at.index()).cloned().map(RowRef)));
         dynamic(move || item.get().map(|r| untracked(|| row::row(&ctx, r.0))))
     })
-    .keys(move || prepared.with(|p| p.0.rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>()))
+    .keys(move || prepared.with(|p| p.0.ids.as_ref().clone()))
     .alignment(ListAlignment::Bottom)
     .follow_end(Points(120.0))
     .follow_end_animated(true)
@@ -503,17 +759,22 @@ fn timeline_list(ctx: &Ctx) -> impl IntoElement {
             }
         });
     };
+    // Apple platforms pull the times in sideways; Android shows one on a tap, Windows and GNOME
+    // while the pointer rests on a message (`row::time_shown`).
+    let pulls = row::time_shown(p) == row::TimeShown::Pulled;
     view()
         .flex_1()
-        .pan_values(Some(&reveal), None)
-        .pan_activation(PanActivation {
-            active_offset_x: Some(px(12.0)),
-            fail_offset_y: Some(px(10.0)),
-            direction: Some(PanDirection::Left),
-            ..PanActivation::default()
+        .when(pulls, |v| {
+            v.pan_values(Some(&reveal), None)
+                .pan_activation(PanActivation {
+                    active_offset_x: Some(px(12.0)),
+                    fail_offset_y: Some(px(10.0)),
+                    direction: Some(PanDirection::Left),
+                    ..PanActivation::default()
+                })
+                .on_pan_end(move |_: &PanEvent| settle())
+                .on_wheel(on_wheel)
         })
-        .on_pan_end(move |_: &PanEvent| settle())
-        .on_wheel(on_wheel)
         .child(when(move || !ready(), || view().flex_1().items_center().justify_center().child(spinner(IconSize::Bar))))
         .child(when(ready, move || list.clone()))
 }
@@ -615,13 +876,20 @@ fn typing_line(ctx: &Ctx) -> impl IntoElement {
             let arrive = motion().entering(enter_motion(MotionDuration::Base, m.distance(0), false));
             let dots = (0..3).map(|i| {
                 let pulse = animated_value(0.35);
-                if !untracked(reduce_motion) {
-                    let frame = Keyframe::new;
-                    pulse.keyframes(
-                        [frame(0.35), frame(1.0), frame(0.35)],
-                        KeyframeTiming::new(1200.0).delay(i as f32 * 200.0).infinite(),
-                    );
-                }
+                // They pulse only while the window shows: a hidden app runs no endless animation.
+                effect(move || {
+                    let active = lifecycle() == nsh_core::platform::Lifecycle::Active;
+                    if active && !untracked(reduce_motion) {
+                        let frame = Keyframe::new;
+                        pulse.keyframes(
+                            [frame(0.35), frame(1.0), frame(0.35)],
+                            KeyframeTiming::new(1200.0).delay(i as f32 * 200.0).infinite(),
+                        );
+                    } else {
+                        pulse.stop();
+                        pulse.set(0.6);
+                    }
+                });
                 view().w(px(6.0)).h(px(6.0)).rounded_full().bg(tone(Role::MutedForeground)).bind_opacity(&pulse)
             });
             view()
@@ -655,45 +923,49 @@ fn typing_text(people: &[Reader]) -> String {
     }
 }
 
-/// The composer, or the invitation's answer in its place.
+/// The composer, or the invitation's answer in its place. Only whether it is an invitation is
+/// followed: the composer is built once, so a change elsewhere in the directory (a new message,
+/// a name) never rebuilds it and drops its sends, draft, timers or focus.
 fn bottom(ctx: &Ctx) -> impl IntoElement {
     let store = ctx.store;
     let conversation = ctx.conversation.clone();
-    let invite = move || store.conversation(&conversation).is_some_and(|s| s.is_invite);
+    let invite = computed(move || store.conversation(&conversation).is_some_and(|s| s.is_invite));
     let c = ctx.clone();
     let reference = ctx.conversation.clone();
-    dynamic(move || {
-        if invite() {
+    when(
+        move || invite.get(),
+        move || {
             let accept = reference.clone();
+            let decline = reference.clone();
             view()
                 .flex_row()
                 .gap_3()
                 .justify_center()
                 .p_4()
                 .pb_safe_area()
-                .child(button().label("Decline").variant(ButtonVariant::Secondary).on_press({
-                    let r = reference.clone();
-                    move || {
-                        let r = r.clone();
-                        drop(store.call(move |m| async move { m.decline_invite(r).await }));
-                    }
+                .child(button().label("Decline").variant(ButtonVariant::Secondary).on_press(move || {
+                    let r = decline.clone();
+                    drop(store.call(move |m| async move { m.decline_invite(r).await }));
                 }))
                 .child(button().label("Join").variant(ButtonVariant::Primary).on_press(move || {
                     let r = accept.clone();
                     drop(store.call(move |m| async move { m.accept_invite(r).await }));
                 }))
                 .into_element()
-        } else {
-            untracked(|| composer::composer(&c).into_element())
-        }
-    })
+        },
+    )
+    .otherwise(move || composer::composer(&c).into_element())
 }
 
 fn failed_overlay(ctx: &Ctx) -> impl IntoElement {
     let failed = ctx.timeline.failed;
+    let retry = ctx.retry.clone();
     when(
         move || failed.with(Option::is_some),
         move || {
+            let action = retry.clone().map(|retry| {
+                button().label("Try Again").variant(ButtonVariant::Secondary).on_press(move || retry()).into_element()
+            });
             view()
                 .absolute()
                 .inset_0()
@@ -702,7 +974,7 @@ fn failed_overlay(ctx: &Ctx) -> impl IntoElement {
                     Icon::WarningCircle,
                     "Couldn\u{2019}t Open the Conversation",
                     Some("Check your connection, then try again.".into()),
-                    None,
+                    action,
                 ))
                 .into_element()
         },

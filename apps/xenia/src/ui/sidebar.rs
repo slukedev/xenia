@@ -307,6 +307,20 @@ pub fn tab_item(
     selected: impl Fn() -> bool + Clone + 'static,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    tab_item_counted(glyph, label, || 0, selected, on_press)
+}
+
+/// A tab with its unread count on the glyph's corner, as the system tab bars badge.
+pub fn tab_item_counted(
+    glyph: Icon,
+    label: impl Into<SharedString>,
+    count: impl Fn() -> u32 + Clone + 'static,
+    selected: impl Fn() -> bool + Clone + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let label = label.into();
+    let named = label.clone();
+    let counted = count.clone();
     let ink = selected.clone();
     nsh_base::tab()
         .selected(selected)
@@ -324,6 +338,16 @@ pub fn tab_item(
         .moves_colors(MotionDuration::Base, Ease::Move)
         .text_color(move || if ink() { color(Role::Primary) } else { color(Role::MutedForeground) })
         .focus_visible(focus_ring)
-        .child(icon(glyph, IconSize::Bar))
-        .child(text(label.into()).typeset(TextRole::Caption).number_of_lines(1))
+        .accessibility_label(move || {
+            Some(match counted() {
+                0 => named.clone(),
+                n => SharedString::from(format!("{named}, {n} unread")),
+            })
+        })
+        .child(
+            view()
+                .child(icon(glyph, IconSize::Bar))
+                .child(view().absolute().top(px(-6.0)).left(px(14.0)).child(super::count_badge(count, false))),
+        )
+        .child(text(label).typeset(TextRole::Caption).number_of_lines(1))
 }

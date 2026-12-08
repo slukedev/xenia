@@ -14,12 +14,12 @@ use super::services::Services;
 use super::{Opening, copy};
 use crate::engine::{ActionError, AvatarSource};
 use crate::theme::{
-    MotionDuration, Platform, RadiusRole, Role, TextRole, Typeset, corner, enter_motion, metrics, motion_tokens,
-    platform, tone,
+    Ease, MotionDuration, Moves, Platform, RadiusRole, Role, TextRole, Typeset, cased, corner, enter_motion, metrics,
+    motion_tokens, platform, tone, type_spec,
 };
 use crate::ui::{
     AvatarSize, ButtonVariant, Icon, IconSize, Size, avatar, bare_input, button, divider, empty_state, header_margin,
-    header_row, icon_button, list_row, message_input, select, spinner, token,
+    icon_button, list_row, message_input, select, spinner, token,
 };
 
 /// Typing settles this long before the directory is asked, and the To line before an existing
@@ -137,12 +137,12 @@ fn shake() -> MotionSpec {
 pub(super) fn screen(
     services: Services,
     accounts: Rc<dyn Fn() -> Vec<AccountInfo>>,
-    known: Vec<Recipient>,
+    known: Signal<Vec<Recipient>>,
     opening: Opening,
     done: Done,
 ) -> AnyElement {
     let mut start = Compose::new(untracked(|| accounts()), opening.from.as_ref(), opening.as_group);
-    start.known = known;
+    start.known = known.get_untracked();
     for address in &opening.to {
         start.set_query(&format!("{address},"));
     }
@@ -159,6 +159,7 @@ pub(super) fn screen(
         shake: motion(),
     };
     follow_accounts(&ctx, accounts);
+    follow_known(&ctx, known);
     search_directory(&ctx);
     find_existing(&ctx);
     name_typed(&ctx);
@@ -175,8 +176,8 @@ pub(super) fn screen(
             escape.cancel();
         }
     });
-    let title: &'static str = if opening.as_group { copy::NEW_GROUP } else { copy::NEW_MESSAGE };
-    present(&ctx, title, body(&ctx, title))
+    let title = SharedString::from(cased(if opening.as_group { copy::NEW_GROUP } else { copy::NEW_MESSAGE }));
+    present(&ctx, title.clone(), body(&ctx, title))
 }
 
 // MARK: Work off the screen
@@ -186,6 +187,20 @@ fn follow_accounts(ctx: &Ctx, accounts: Rc<dyn Fn() -> Vec<AccountInfo>>) {
     effect(move || {
         let now = accounts();
         state.update(|c| c.update_accounts(now));
+    });
+}
+
+/// The people already chatted with, when the sorting off the UI thread hands them over. Rows
+/// keep their identity: the suggestions are keyed by person.
+fn follow_known(ctx: &Ctx, known: Signal<Vec<Recipient>>) {
+    let state = ctx.state;
+    let first = stored(true);
+    effect(move || {
+        let people = known.get();
+        if first.replace(false) {
+            return;
+        }
+        state.update(|c| c.known = people);
     });
 }
 
@@ -270,7 +285,7 @@ fn name_typed(ctx: &Ctx) {
 // MARK: Presentation
 
 /// The screen in its platform's presentation. Escape, back and Cancel all end it with nothing.
-fn present(ctx: &Ctx, title: &'static str, body: AnyElement) -> AnyElement {
+fn present(ctx: &Ctx, title: SharedString, body: AnyElement) -> AnyElement {
     let p = untracked(platform);
     let m = untracked(motion_tokens);
     let cancel = ctx.clone();
@@ -343,7 +358,7 @@ fn present(ctx: &Ctx, title: &'static str, body: AnyElement) -> AnyElement {
 
 // MARK: The page
 
-fn body(ctx: &Ctx, title: &'static str) -> AnyElement {
+fn body(ctx: &Ctx, title: SharedString) -> AnyElement {
     let state = ctx.state;
     let p = untracked(platform);
     let none = computed(move || state.with(|c| c.accounts.is_empty()));
@@ -357,7 +372,7 @@ fn body(ctx: &Ctx, title: &'static str) -> AnyElement {
                 let add = use_context::<crate::shell::Nav>().map(|nav| {
                     let ctx = page_ctx.clone();
                     button()
-                        .label(copy::ADD_ACCOUNT)
+                        .label(cased(copy::ADD_ACCOUNT))
                         .variant(ButtonVariant::Primary)
                         .on_press(move || {
                             ctx.cancel();
@@ -365,8 +380,13 @@ fn body(ctx: &Ctx, title: &'static str) -> AnyElement {
                         })
                         .into_element()
                 });
-                return empty_state(Icon::PersonAdd, copy::NO_ACCOUNTS, Some(copy::NO_ACCOUNTS_BODY.into()), add)
-                    .into_element();
+                return empty_state(
+                    Icon::PersonAdd,
+                    cased(copy::NO_ACCOUNTS),
+                    Some(copy::NO_ACCOUNTS_BODY.into()),
+                    add,
+                )
+                .into_element();
             }
             let ctx = page_ctx.clone();
             view()
@@ -381,30 +401,30 @@ fn body(ctx: &Ctx, title: &'static str) -> AnyElement {
         .into_element()
 }
 
-/// The bar: Cancel, the title and the action on the phones and GNOME; the Mac and Windows put
-/// the action by the message, as their compose windows do.
-fn bar(ctx: &Ctx, title: &'static str) -> AnyElement {
+/// The bar: Cancel, the title and Create on the phones and GNOME; the Mac puts Create by the
+/// message, in the Send arrow's place, and Windows in its dialog's footer.
+fn bar(ctx: &Ctx, title: SharedString) -> AnyElement {
     let p = untracked(platform);
     let cancel = ctx.clone();
     let close = ctx.clone();
-    let action_in_bar = matches!(p, Platform::Ios | Platform::Android | Platform::Gnome);
+    let create_in_bar = matches!(p, Platform::Ios | Platform::Android | Platform::Gnome);
     let leading = match p {
         Platform::Android => icon_button(Icon::Close, copy::CLOSE).on_press(move || cancel.cancel()).into_element(),
         Platform::Ios | Platform::Gnome => button()
-            .label(copy::CANCEL)
+            .label(cased(copy::CANCEL))
             .variant(if p == Platform::Gnome { ButtonVariant::Secondary } else { ButtonVariant::Plain })
             .control_size(if p == Platform::Gnome { Size::Small } else { Size::Regular })
             .on_press(move || cancel.cancel())
             .into_element(),
         _ => view().into_element(),
     };
-    let trailing = if action_in_bar {
-        action_button(ctx, p).into_element()
+    let trailing = if create_in_bar {
+        create_button(ctx, p)
     } else if p == Platform::Windows {
         view().into_element()
     } else {
         button()
-            .label(copy::CANCEL)
+            .label(cased(copy::CANCEL))
             .variant(ButtonVariant::Secondary)
             .control_size(Size::Small)
             .on_press(move || close.cancel())
@@ -441,10 +461,12 @@ fn bar(ctx: &Ctx, title: &'static str) -> AnyElement {
         .into_element()
 }
 
-/// Windows' content dialog ends in a band of buttons: the action, then Cancel, sharing the
-/// width.
+/// Windows' content dialog ends in a band of buttons: Create for a new group, then Cancel,
+/// sharing the width.
 fn dialog_footer(ctx: &Ctx) -> AnyElement {
     let cancel = ctx.clone();
+    let state = ctx.state;
+    let create = ctx.clone();
     view()
         .flex_row()
         .gap_2()
@@ -452,29 +474,77 @@ fn dialog_footer(ctx: &Ctx) -> AnyElement {
         .bg(tone(Role::Layer))
         .border_t_1()
         .border_color(tone(Role::Border))
-        .child(view().flex_1().child(action_button(ctx, Platform::Windows)))
-        .child(view().flex_1().child(
-            button().label(copy::CANCEL).variant(ButtonVariant::Secondary).on_press(move || cancel.cancel()).w_full(),
+        .child(when(
+            move || state.with(|c| c.start_title().is_some()),
+            move || view().flex_1().child(create_button(&create, Platform::Windows)),
         ))
+        .child(
+            view().flex_1().child(
+                button()
+                    .label(cased(copy::CANCEL))
+                    .variant(ButtonVariant::Secondary)
+                    .on_press(move || cancel.cancel())
+                    .w_full(),
+            ),
+        )
         .into_element()
 }
 
-/// Send with a message, else Create (a group) or Open (a chat): instant press feedback, a
-/// spinner while it goes, disabled while nothing could.
-fn action_button(ctx: &Ctx, p: Platform) -> impl IntoElement {
+/// Create, while it would make a new group and nothing is written: instant press feedback, a
+/// spinner while it goes. Unavailable, it drops its fill rather than dimming the accent, which
+/// reads poorly in dark.
+fn create_button(ctx: &Ctx, p: Platform) -> AnyElement {
     let state = ctx.state;
-    let send = ctx.clone();
-    let variant = match p {
-        Platform::Ios | Platform::Android => ButtonVariant::Plain,
-        _ => ButtonVariant::Primary,
-    };
-    button()
-        .label(move || SharedString::from(state.with(Compose::action_title)))
-        .variant(variant)
-        .control_size(if p.is_mobile() || p == Platform::Windows { Size::Regular } else { Size::Small })
-        .disabled(move || !state.with(Compose::can_send))
-        .loading(move || state.with(|c| c.sending))
-        .on_press(move || send.send())
+    let create = ctx.clone();
+    let filled = !p.is_mobile();
+    when(
+        move || state.with(|c| c.start_title().is_some()),
+        move || {
+            let create = create.clone();
+            let fade = motion().entering(enter_motion(MotionDuration::Fast, 0.0, false));
+            view().bind_motion(&fade).child(
+                button()
+                    .label(cased(copy::CREATE))
+                    .variant(move || match (filled, state.with(Compose::can_send)) {
+                        (false, _) => ButtonVariant::Plain,
+                        (true, true) => ButtonVariant::Primary,
+                        (true, false) => ButtonVariant::Secondary,
+                    })
+                    .control_size(if p.is_mobile() || p == Platform::Windows { Size::Regular } else { Size::Small })
+                    .disabled(move || !state.with(Compose::can_send))
+                    .loading(move || state.with(|c| c.sending))
+                    .on_press(move || create.send())
+                    .when(p == Platform::Windows, |b| b.w_full()),
+            )
+        },
+    )
+    .into_element()
+}
+
+/// A header line as Mail lays it out: the label in a fixed column (right-aligned on the
+/// desktops), its text on the same baseline as the first line of what it labels, and every
+/// field starting on one spine.
+fn header_line(label: &'static str, content: impl IntoElement) -> View {
+    let p = untracked(platform);
+    let line = if p.is_mobile() { 44.0 } else { 40.0 };
+    // The widest label, "Name:", fits in three and a half body ems.
+    let column = (type_spec(p, TextRole::Body).size * 3.5).round();
+    view()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .px(px(header_margin()))
+        .min_h(px(line))
+        .child(
+            view()
+                .w(px(column))
+                .h(px(line))
+                .flex_shrink_0()
+                .justify_center()
+                .when(!p.is_mobile(), |v| v.items_end())
+                .child(text(label).typeset(TextRole::Body).text_color(tone(Role::MutedForeground)).number_of_lines(1)),
+        )
+        .child(view().flex_1().min_h(px(line)).justify_center().child(content))
 }
 
 /// From, To and a group's name, as Mail lays out its header: labels in one column, each row
@@ -484,9 +554,9 @@ fn header(ctx: &Ctx) -> AnyElement {
     let shows_from = state.with_untracked(Compose::shows_from);
     view()
         .child(shows_from.then(|| {
-            view().child(header_row(copy::FROM, from_chooser(ctx))).child(divider(header_margin())).into_element()
+            view().child(header_line(copy::FROM, from_chooser(ctx))).child(divider(header_margin())).into_element()
         }))
-        .child(header_row(copy::TO, to_line(ctx)))
+        .child(header_line(copy::TO, to_line(ctx)))
         .child(when(move || state.with(Compose::shows_group_name), {
             let ctx = ctx.clone();
             move || {
@@ -494,7 +564,7 @@ fn header(ctx: &Ctx) -> AnyElement {
                 view()
                     .bind_motion(&fade)
                     .child(divider(header_margin()))
-                    .child(header_row(copy::NAME, name_field(&ctx)))
+                    .child(header_line(copy::NAME, name_field(&ctx)))
             }
         }))
         .into_element()
@@ -729,8 +799,10 @@ fn suggestion_row(ctx: &Ctx, person: Recipient, at: Position, desktop: bool, sev
 
 // MARK: The message
 
-/// The first message, and on the Mac and Windows the action beside it. The error line above it
-/// nudges each time a send fails.
+/// The first message, in the conversation's composer: its capsule and its Send arrow, which
+/// starts the chat (with or without a message). On the Mac, Create stands in the arrow's place
+/// while a new group has nothing written. The error line above it nudges each time a send
+/// fails.
 fn composer(ctx: &Ctx, p: Platform) -> AnyElement {
     let state = ctx.state;
     let send = ctx.clone();
@@ -743,18 +815,17 @@ fn composer(ctx: &Ctx, p: Platform) -> AnyElement {
         .value(move || state.with(|c| c.text.clone()))
         .on_change(move |text: &str| state.update(|c| c.text = text.to_owned()))
         .on_submit(move |_: &str| send.send())
-        .rounded(corner(RadiusRole::Field))
-        .bg(tone(Role::Background))
-        .border_1()
-        .border_color(tone(Role::Input))
         .element_ref(&ctx.message_field);
-    let action_by_field = p == Platform::MacOs;
+    let create_by_field = p == Platform::MacOs;
+    let arrow_ctx = ctx.clone();
+    let arrow =
+        when(move || !create_by_field || state.with(|c| c.start_title().is_none()), move || send_arrow(&arrow_ctx));
     let shake = ctx.shake;
     view()
         .gap_2()
-        .px(px(if p.is_mobile() { 12.0 } else { 16.0 }))
-        .pt_2()
-        .pb(px(if p.is_mobile() { 8.0 } else { 16.0 }))
+        .px(px(untracked(metrics).margin.min(12.0)))
+        .pt_1()
+        .pb_2()
         .when(p.is_mobile(), |v| v.pb_safe_area())
         .child(when(
             move || state.with(|c| c.error.is_some()),
@@ -775,8 +846,48 @@ fn composer(ctx: &Ctx, p: Platform) -> AnyElement {
                 .flex_row()
                 .items_end()
                 .gap_2()
-                .child(field)
-                .child(action_by_field.then(|| action_button(ctx, p).into_element())),
+                .child(capsule(p).child(field))
+                .child(create_by_field.then(|| create_button(ctx, p)))
+                .child(arrow),
         )
+        .into_element()
+}
+
+/// The conversation composer's capsule: Liquid Glass on iOS, Material's filled pill on Android,
+/// a bordered field on the Mac and Windows, Adwaita's filled entry on GNOME.
+fn capsule(p: Platform) -> View {
+    view()
+        .flex_1()
+        .flex_row()
+        .items_end()
+        .rounded(
+            move || if p.is_apple() || p == Platform::Android { px(22.0).into() } else { corner(RadiusRole::Field)() },
+        )
+        .bg(tone(match p {
+            Platform::Ios => Role::GlassTint,
+            Platform::Android => Role::Layer,
+            Platform::Windows | Platform::MacOs => Role::Background,
+            Platform::Gnome => Role::Secondary,
+        }))
+        .when(p == Platform::Ios, |v| v.glass_effect(nsh_core::GlassEffect::Regular))
+        .when(matches!(p, Platform::Windows | Platform::MacOs | Platform::Ios), |v| {
+            v.border_1().border_color(tone(Role::Input))
+        })
+        .moves_colors(MotionDuration::Instant, Ease::Move)
+}
+
+/// The conversation's Send arrow: filled once it can go, plainly unavailable until then, and a
+/// spinner while it goes.
+fn send_arrow(ctx: &Ctx) -> AnyElement {
+    let state = ctx.state;
+    let send = ctx.clone();
+    let can = move || state.with(Compose::can_send);
+    button()
+        .icon(Icon::ArrowUp)
+        .variant(move || if can() { ButtonVariant::Primary } else { ButtonVariant::Secondary })
+        .accessibility_label(copy::SEND)
+        .disabled(move || !can())
+        .loading(move || state.with(|c| c.sending))
+        .on_press(move || send.send())
         .into_element()
 }

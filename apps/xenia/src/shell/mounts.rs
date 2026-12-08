@@ -2,11 +2,12 @@
 //! place.
 //!
 //! - `welcome`: `screens::accounts::welcome_screen()`
-//! - `conversation`: `screens::conversation::conversation_screen` in the detail column, which
+//! - `conversation`: `screens::conversation::conversation_screen_for` in the detail column, which
 //!   draws its own title bar and shows its details while `Nav::details` holds;
 //!   `conversation_body` in the phone stack, under the stack's one header (Back, the
 //!   conversation's `conversation_header_title`, Details)
-//! - `details`: `screens::conversation::conversation_details`
+//! - `details`: `screens::conversation::conversation_details_then`, which pops the page (`back`)
+//!   before Search, Threads or Mentions opens over the conversation
 //! - `settings`: `screens::settings::settings_screen()`, in its own window on the desktops and a
 //!   page over the app on phones
 //! - `sign_in_again`: `screens::accounts::sign_in_again_flow`, where Settings would open
@@ -19,6 +20,7 @@ use nsh_core::prelude::*;
 use xenia_core::{AccountId, ConversationRef};
 
 use crate::engine::VerificationRequest;
+use crate::screens::conversation::Request;
 use crate::screens::{accounts, conversation as chat, security, settings as prefs};
 
 /// No accounts on this device: the first-run welcome.
@@ -28,8 +30,16 @@ pub fn welcome() -> AnyElement {
 
 /// The open conversation with its own title bar (the detail column); `details` shows its details
 /// beside it.
-pub fn conversation(conversation: ConversationRef, details: Signal<bool>) -> AnyElement {
-    view().flex_1().test_id("conversation").child(chat::conversation_screen(conversation, details)).into_element()
+pub fn conversation(
+    conversation: ConversationRef,
+    details: Signal<bool>,
+    requests: Signal<Option<Request>>,
+) -> AnyElement {
+    view()
+        .flex_1()
+        .test_id("conversation")
+        .child(chat::conversation_screen_for(conversation, details, requests))
+        .into_element()
 }
 
 /// The open conversation's face and name, for the phone stack's header.
@@ -38,13 +48,14 @@ pub fn conversation_title(conversation: ConversationRef) -> AnyElement {
 }
 
 /// The open conversation under a header the stack draws (phones).
-pub fn conversation_body(conversation: ConversationRef) -> AnyElement {
-    view().flex_1().test_id("conversation").child(chat::conversation_body(conversation)).into_element()
+pub fn conversation_body(conversation: ConversationRef, requests: Signal<Option<Request>>) -> AnyElement {
+    view().flex_1().test_id("conversation").child(chat::conversation_body_for(conversation, requests)).into_element()
 }
 
-/// The open conversation's details, pushed (phones).
-pub fn details(conversation: ConversationRef) -> AnyElement {
-    chat::conversation_details(conversation).into_element()
+/// The open conversation's details, pushed (phones); `back` pops them first when a quick action
+/// opens over the conversation.
+pub fn details(conversation: ConversationRef, back: impl Fn() + 'static) -> AnyElement {
+    chat::conversation_details_then(conversation, std::rc::Rc::new(back)).into_element()
 }
 
 /// Settings, inside the surface each dialect gives them.

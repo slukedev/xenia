@@ -18,6 +18,7 @@ use crate::engine::{AppStore, Bridge};
 /// The app's UI set (`nsh.json` `"rust"`).
 #[native_module("xenia/native")]
 fn native(registry: &mut Registry) {
+    integrations::push::observe();
     registry.register::<App>();
 }
 

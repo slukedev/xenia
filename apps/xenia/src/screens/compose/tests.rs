@@ -123,13 +123,18 @@ fn ComposeHarness(props: HarnessProps) -> impl IntoElement {
     theme::set_platform(Platform::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(&look)));
     let calls = signal(Vec::new());
     let ended = signal(String::from("open"));
-    let known = vec![
-        Recipient::new(account_id(), "@maya:example.org".into(), Some("Maya Chen"), None),
-        Recipient::new(account_id(), "@sam:example.org".into(), Some("Sam Ortiz"), None),
-    ];
+    // The people arrive a moment after the sheet shows, as the store's sorting hands them over.
+    let known = signal(Vec::new());
+    spawn(async move {
+        timer(Duration::from_millis(5)).await;
+        known.set(vec![
+            Recipient::new(account_id(), "@maya:example.org".into(), Some("Maya Chen"), None),
+            Recipient::new(account_id(), "@sam:example.org".into(), Some("Sam Ortiz"), None),
+        ]);
+    });
     let fake = Rc::new(Fake { calls });
     nsh_core::element::desktop::window().id("main").content(move || {
-        let (fake, known) = (fake.clone(), known.clone());
+        let fake = fake.clone();
         view()
             .flex_1()
             .child(text(move || format!("ended:{}", ended.get())))
@@ -140,7 +145,7 @@ fn ComposeHarness(props: HarnessProps) -> impl IntoElement {
                     let on_done = move |done: Option<ConversationRef>| {
                         ended.set(done.map_or_else(|| "cancelled".to_owned(), |c| c.id))
                     };
-                    new_message_with(fake.clone(), || vec![account()], known.clone(), Opening::default(), on_done)
+                    new_message_with(fake.clone(), || vec![account()], known, Opening::default(), on_done)
                 },
             ))
     })
@@ -159,7 +164,8 @@ fn start(look: Platform) -> Result<Headless, String> {
     }
     config.clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let mut app = Headless::start(config).map_err(|e| e.to_string())?;
-    app.wait_for("text:New Message")?;
+    app.wait_for(&format!("text:{}", theme::cased_for(look, "New Message")))?;
+    app.run_for(Duration::from_millis(20))?;
     Ok(app)
 }
 
@@ -168,6 +174,7 @@ fn calls(app: &mut Headless) -> Result<String, String> {
 }
 
 const TO: &str = "label:To";
+const SEND: &str = "label:Send";
 
 #[test]
 fn a_full_address_becomes_a_token_and_is_named() -> Result<(), String> {
@@ -177,7 +184,7 @@ fn a_full_address_becomes_a_token_and_is_named() -> Result<(), String> {
     app.run_for(Duration::from_millis(100))?;
     app.wait_for("label:Zoe Park")?;
     assert_eq!(app.screen().input_text(TO)?.unwrap_or_default(), "");
-    app.wait_for("text:Open")?;
+    assert!(!app.screen().shows("Open"), "no Open button: the Send arrow starts the chat");
     Ok(())
 }
 
@@ -253,8 +260,7 @@ fn a_message_turns_the_action_into_send() -> Result<(), String> {
     let mut app = start(Platform::Ios)?;
     app.type_text(TO, "maya,")?;
     app.type_text("label:Message", "Hello")?;
-    app.wait_for("text:Send")?;
-    app.press("text:Send")?;
+    app.press(SEND)?;
     app.run_for(Duration::from_millis(200))?;
     app.wait_for("text:ended:!new:example.org")?;
     let asked = calls(&mut app)?;
@@ -270,5 +276,50 @@ fn mod_return_starts_it_from_any_field() -> Result<(), String> {
     app.press_key("mod+enter")?;
     app.run_for(Duration::from_millis(200))?;
     app.wait_for("text:ended:!new:example.org")?;
+    Ok(())
+}
+
+#[test]
+fn the_send_arrow_opens_a_chat_without_a_message() -> Result<(), String> {
+    for look in [Platform::Ios, Platform::MacOs, Platform::Android] {
+        let mut app = start(look)?;
+        app.type_text(TO, "maya,")?;
+        app.wait_for("label:Maya Chen")?;
+        assert!(!app.screen().shows("Create"), "{look:?}: Create is only for groups");
+        app.press(SEND)?;
+        app.run_for(Duration::from_millis(200))?;
+        app.wait_for("text:ended:!new:example.org")?;
+        let asked = calls(&mut app)?;
+        assert!(asked.contains("start @maya:example.org name=- message=-"), "{look:?} {asked}");
+    }
+    Ok(())
+}
+
+#[test]
+fn create_shows_for_a_new_group_and_gives_way_to_send() -> Result<(), String> {
+    for look in [Platform::Ios, Platform::MacOs, Platform::Gnome, Platform::Windows] {
+        let mut app = start(look)?;
+        app.type_text(TO, "maya,")?;
+        app.type_text(TO, "sam,")?;
+        app.wait_for("text:Create")?;
+        app.type_text("label:Message", "Hi all")?;
+        app.wait_for_gone("text:Create", Duration::from_secs(2))?;
+        app.wait_for(SEND)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn the_sheet_shows_before_the_people_arrive() -> Result<(), String> {
+    let name = Platform::Ios.name().to_owned();
+    let root = Root::new::<ComposeHarness>(move || HarnessProps { look: Prop::from(name.clone()) });
+    let mut config = EngineConfig::new(root);
+    config.viewport = Size::new(Points(390.0), Points(844.0));
+    config.clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let mut app = Headless::start(config).map_err(|e| e.to_string())?;
+    app.wait_for("text:New Message")?;
+    app.type_text(TO, "may")?;
+    app.run_for(Duration::from_millis(50))?;
+    app.wait_for("text:Maya Chen")?;
     Ok(())
 }

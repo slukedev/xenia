@@ -184,7 +184,8 @@ started=$(date +%s)
 target="${CARGO_TARGET_DIR:-$repo/target}"
 exec 9> "$state/.lock"
 flock 9
-prepare_servers
+# The servers outlive this script, so they must not inherit the lock.
+prepare_servers 9>&-
 [ -n "$servers_only" ] && { echo "Servers ready ($(($(date +%s) - started))s)"; exit 0; }
 cargo build --quiet -p xenia-app --bin xenia-app --example demo_sign_in --manifest-path "$repo/Cargo.toml"
 prepare_template

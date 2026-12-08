@@ -1,14 +1,12 @@
 //! Open at Login: macOS's login items (`SMAppService`), Windows' Run key and Linux's XDG
 //! autostart entry, through NSH. Only a packaged desktop app has one; `nsh run`, the phones and
-//! an embedded view answer that it isn't available.
+//! an embedded view answer that it isn't available. It starts off everywhere: only the person
+//! turns it on, in Settings.
 
 use nsh_core::desktop::LaunchAtLoginError;
 use nsh_core::element::Os;
 use nsh_core::element::desktop::{launch_at_login, set_launch_at_login};
 use nsh_core::prelude::*;
-use nsh_core::storage::Storage;
-
-const OFFERED_KEY: &str = "xenia.open-at-login.offered";
 
 /// Why the switch couldn't change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -42,34 +40,4 @@ pub async fn set_enabled(on: bool) -> Result<(), LoginItemError> {
             LoginItemError::Refused
         }
     })
-}
-
-/// The Mac app opens at login unless turned off, since it words its banners only while it runs:
-/// the first launch of an installed copy turns it on, once. After that the switch is the
-/// person's. Development builds never add themselves.
-pub(crate) fn start() {
-    if cfg!(debug_assertions) || os() != Os::MacOs || Storage::get_item(OFFERED_KEY).is_some() {
-        return;
-    }
-    spawn(async move {
-        if launch_at_login().await {
-            remember_offered();
-            return;
-        }
-        match set_launch_at_login(true).await {
-            Ok(()) => remember_offered(),
-            // A development run: ask again from the installed copy.
-            Err(LaunchAtLoginError::Unavailable) => {}
-            Err(error) => {
-                log::warn!("open at login: {error}");
-                remember_offered();
-            }
-        }
-    });
-}
-
-fn remember_offered() {
-    if let Err(error) = Storage::set_item(OFFERED_KEY, "1") {
-        log::warn!("a setting wasn't saved: {error}");
-    }
 }

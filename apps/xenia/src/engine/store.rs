@@ -78,6 +78,8 @@ pub struct AppStore {
     query: Signal<ListQuery>,
     requested_query: Stored<Option<ListQuery>>,
     pending: Signal<Shared<HashMap<ConversationRef, PendingChange>>>,
+    /// The changes `pending` merges, one per action, so a failed one goes back alone.
+    pending_parts: Stored<HashMap<ConversationRef, Vec<PendingPart>>>,
     settling: Stored<HashMap<ConversationRef, nsh_core::time::Instant>>,
     encryption: Signal<Shared<HashMap<AccountId, EncryptionStatus>>>,
     notices: Signal<Shared<HashMap<AccountId, ConnectionState>>>,
@@ -86,9 +88,24 @@ pub struct AppStore {
     incoming: Signal<Shared<Vec<Numbered<IncomingMessage>>>>,
     error: Signal<Option<Numbered<ActionError>>>,
     seq: Stored<u64>,
+    /// The newest organize change asked for; older answers don't replace what it shows.
+    organize_request: Stored<u64>,
     open_conversation: Signal<Option<ConversationRef>>,
     is_active: Signal<bool>,
     rooms_notify_for_all: Signal<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPart {
+    id: u64,
+    change: PendingChange,
+    answered: bool,
+}
+
+impl PendingPart {
+    fn merged(parts: &[PendingPart]) -> PendingChange {
+        parts.iter().fold(PendingChange::default(), |merged, part| merged.merged(&part.change))
+    }
 }
 
 /// The store the root provided. Call while building (in a component body), never in a listener
@@ -113,6 +130,7 @@ impl AppStore {
             query: signal(plain_query()),
             requested_query: stored(None),
             pending: signal(Shared::new(HashMap::new())),
+            pending_parts: stored(HashMap::new()),
             settling: stored(HashMap::new()),
             encryption: signal(Shared::new(HashMap::new())),
             notices: signal(Shared::new(HashMap::new())),
@@ -121,6 +139,7 @@ impl AppStore {
             incoming: signal(Shared::new(Vec::new())),
             error: signal(None),
             seq: stored(0),
+            organize_request: stored(0),
             open_conversation: signal(None),
             is_active: signal(true),
             rooms_notify_for_all: signal(false),
@@ -297,6 +316,10 @@ impl AppStore {
     }
 
     // MARK: Talking to the engine
+
+    pub(crate) fn engine_options(&self) -> super::EngineOptions {
+        self.bridge.with(|bridge| bridge.options())
+    }
 
     /// Runs `work` with the Messenger on the engine's thread and answers with what it returns.
     /// For reads the store doesn't keep (members, a profile, search results). Pair it with
@@ -497,18 +520,23 @@ impl AppStore {
         F: FnOnce(Arc<Messenger>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<OrganizeSettings, XeniaError>> + Send + 'static,
     {
-        let reply = self.call(move |m| async move {
-            let settings = work(Arc::clone(&m)).await?;
-            Ok((settings, m.accounts()))
+        // Accounts whose category went come back through the core's own report, in order.
+        let request = self.organize_request.with(|r| {
+            *r += 1;
+            *r
         });
-        self.then(reply, move |store, answer| match answer {
-            Ok((settings, accounts)) => {
-                store.organize.set(settings);
-                store.apply_accounts(Arc::new(accounts));
-            }
-            Err(error) => {
-                store.organize.set(before);
-                store.present(error);
+        let reply = self.call(work);
+        self.then(reply, move |store, answer| {
+            let newest = store.organize_request.with(|r| *r == request);
+            match answer {
+                Ok(settings) if newest => store.organize.set(settings),
+                Ok(_) => {}
+                Err(error) => {
+                    if newest {
+                        store.organize.set(before);
+                    }
+                    store.present(error);
+                }
             }
         });
     }
@@ -603,23 +631,60 @@ impl AppStore {
         F: FnOnce(Arc<Messenger>) -> Fut + Send + 'static,
         Fut: Future<Output = Result<(), XeniaError>> + Send + 'static,
     {
-        self.begin(&conversation, &change);
+        let id = self.begin(&conversation, change);
         let reply = self.call_for(conversation.account_id.clone(), work);
         self.then(reply, move |store, answer| match answer {
-            Ok(()) => store.settle(&conversation),
+            Ok(()) => {
+                store.pending_parts.with(|parts| {
+                    if let Some(part) = parts.get_mut(&conversation).and_then(|p| p.iter_mut().find(|p| p.id == id)) {
+                        part.answered = true;
+                    }
+                });
+                store.settle(&conversation);
+            }
             Err(error) => {
-                store.revert(&conversation);
+                store.revert_part(&conversation, id);
                 store.present(error);
             }
         });
     }
 
-    fn begin(&self, conversation: &ConversationRef, change: &PendingChange) {
+    fn begin(&self, conversation: &ConversationRef, change: PendingChange) -> u64 {
+        let id = self.next_seq();
         let mut pending = self.pending.with_untracked(|p| (**p).clone());
-        let merged = pending.remove(conversation).unwrap_or_default().merged(change);
+        let merged = pending.remove(conversation).unwrap_or_default().merged(&change);
         pending.insert(conversation.clone(), merged);
         self.pending.set(Shared::new(pending));
+        self.pending_parts.with(|parts| {
+            parts.entry(conversation.clone()).or_default().push(PendingPart { id, change, answered: false });
+        });
         self.settling.with(|s| s.remove(conversation));
+        id
+    }
+
+    /// Takes back one failed change, keeping the others on the same conversation.
+    fn revert_part(&self, conversation: &ConversationRef, id: u64) {
+        let rest = self.pending_parts.with(|parts| {
+            let list = parts.get_mut(conversation)?;
+            list.retain(|p| p.id != id);
+            if list.is_empty() {
+                parts.remove(conversation);
+                None
+            } else {
+                Some(list.clone())
+            }
+        });
+        let Some(rest) = rest else {
+            self.revert(conversation);
+            return;
+        };
+        let merged = PendingPart::merged(&rest);
+        let mut pending = self.pending.with_untracked(|p| (**p).clone());
+        pending.insert(conversation.clone(), merged);
+        self.pending.set(Shared::new(pending));
+        if rest.iter().all(|p| p.answered) {
+            self.settle(conversation);
+        }
     }
 
     fn settle(&self, conversation: &ConversationRef) {
@@ -641,6 +706,7 @@ impl AppStore {
             pending.remove(conversation);
             self.pending.set(Shared::new(pending));
         }
+        self.pending_parts.with(|parts| parts.remove(conversation));
         self.settling.with(|s| s.remove(conversation));
     }
 
@@ -801,6 +867,7 @@ impl AppStore {
             }
         }
         pending.retain(|r, _| !removed.contains(&r.account_id));
+        self.pending_parts.with(|parts| parts.retain(|r, _| !removed.contains(&r.account_id)));
         self.encryption.set(Shared::new(encryption));
         self.notices.set(Shared::new(notices));
         self.pending.set(Shared::new(pending));
@@ -911,5 +978,30 @@ fn with_appearance(account: &AccountInfo, appearance: &AccountAppearance) -> Acc
         color: appearance.color,
         symbol: appearance.symbol.clone(),
         ..account.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(id: u64, change: PendingChange) -> PendingPart {
+        PendingPart { id, change, answered: false }
+    }
+
+    #[test]
+    fn a_failed_change_leaves_the_others_shown() {
+        let pin = part(1, PendingChange { is_pinned: Some(true), ..Default::default() });
+        let mute = part(2, PendingChange { is_muted: Some(true), ..Default::default() });
+        let unpin = part(3, PendingChange { is_pinned: Some(false), ..Default::default() });
+        let mut parts = vec![pin, mute, unpin];
+        parts.retain(|p| p.id != 1);
+        let shown = PendingPart::merged(&parts);
+        assert_eq!(shown.is_pinned, Some(false), "the later unpin still shows");
+        assert_eq!(shown.is_muted, Some(true));
+        parts.retain(|p| p.id != 3);
+        let shown = PendingPart::merged(&parts);
+        assert_eq!(shown.is_pinned, None);
+        assert_eq!(shown.is_muted, Some(true));
     }
 }

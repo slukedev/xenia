@@ -66,7 +66,9 @@ targets (`rustup target add aarch64-linux-android x86_64-linux-android`) and a d
 | Banners for new messages | UserNotifications | Toasts | freedesktop notifications | UserNotifications | Notifications |
 | Unread count on the icon | Dock tile | Taskbar overlay | Unity launcher API (Ubuntu dock, Plasma, Dash to Dock) | Home screen badge | Launchers mark it themselves |
 | Tray | None (stays in the Dock) | Notification area: New Message, pins, Quit | None (GNOME has no tray) | | |
-| Open at Login | Login Items | Run key | XDG autostart | | |
+| Open at Login (off until turned on) | Login Items | Run key | XDG autostart | | |
+| Pushes while closed | | | | APNs, given a gateway at build time | None |
+| Share into Xenia | Open With | Open With | Open With | | Share sheet |
 | `matrix:` and `xmpp:` links | Yes | Yes | Yes (single instance) | Yes | Yes |
 
 - **Banners.** The core decides what deserves one (each conversation's mode, the Rooms setting, the conversation
@@ -81,11 +83,21 @@ targets (`rustup target add aarch64-linux-android x86_64-linux-android`) and a d
   what is already here, and ask before starting a chat, joining or adding anyone.
 - **Lifecycle.** iOS and Android stop syncing in the background and resume on return (`engine::follow_lifecycle`);
   a network change or a wake from sleep reconnects.
-- **Quiet runs.** `XENIA_QUIET_NOTIFICATIONS=1` never asks, banners or badges (screenshots, CI). Debug builds open
-  `XENIA_OPEN_LINK` at launch.
+- **Pushes (iOS only).** A build given `XENIA_PUSH_GATEWAY` at compile time (an https Matrix push gateway's notify
+  URL) asks for an APNs token once notifications are allowed and registers it with every account's server
+  (`Messenger::register_push`). A push that wakes Xenia in the background is fetched and decrypted by the core and
+  shown as a banner. There is no Notification Service Extension, so a push the gateway sends without
+  `content-available` doesn't wake the app, and iOS shows the gateway's own "New Message" text. The gateway must
+  also accept this app's ids (`dev.xenia.app.ios`, `dev.xenia.app.ios.dev`). Without a gateway, and on every other
+  platform, banners come only while Xenia runs. NSH has no push path on Android (no FCM) and no background fetch.
+- **Sharing in.** `nsh.json` `fileTypes` offers Xenia for photos, videos, audio and documents: Android's share sheet
+  and Open With on the desktops. Xenia opens Send To, where you pick a conversation, add a message and send, through
+  the core's share session.
+- **Quiet runs.** Debug builds only: `XENIA_QUIET_NOTIFICATIONS=1` never asks, banners or badges (screenshots, CI),
+  and `XENIA_OPEN_LINK` opens at launch.
 
-NSH 0.8.1 has no Dock menu, notification actions (Reply, Mark as Read), Time Sensitive interruption levels, pictures
-in banners, push registration or background fetch, so the Apple app's versions of those have no counterpart here yet.
+NSH 0.8.1 has no Dock menu, notification actions (Reply, Mark as Read), Time Sensitive interruption levels or pictures
+in banners, so the Apple app's versions of those have no counterpart here yet.
 
 ## Packaging
 

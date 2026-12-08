@@ -299,7 +299,8 @@ impl Compose {
         !self.text.trim().is_empty()
     }
 
-    /// Send, Create or Open can go. The message is never required.
+    /// Send (or Create) can go: the message is never required, so Send with one person and no
+    /// message opens their chat.
     pub fn can_send(&self) -> bool {
         if self.sending || self.from.is_none() {
             return false;
@@ -311,14 +312,12 @@ impl Compose {
         }
     }
 
-    /// The header button: Send with a message, else Create (a group) or Open (a chat).
-    pub fn action_title(&self) -> &'static str {
-        if self.has_text() {
-            return copy::SEND;
-        }
+    /// The word that starts it in place of the Send arrow: Create, for a group that doesn't
+    /// exist yet while nothing is written. Everything else starts from the arrow.
+    pub fn start_title(&self) -> Option<&'static str> {
         match self.target() {
-            Target::Group(_) if self.existing.is_none() => copy::CREATE,
-            _ => copy::OPEN,
+            Target::Group(_) if self.existing.is_none() && !self.has_text() => Some(copy::CREATE),
+            _ => None,
         }
     }
 
@@ -656,13 +655,14 @@ mod tests {
         c.set_query("maya,");
         assert_eq!(c.target(), Target::Direct("@maya:example.org".into()));
         assert!(!c.shows_group_name());
-        assert_eq!(c.action_title(), copy::OPEN);
+        assert_eq!(c.start_title(), None);
+        assert!(c.can_send());
         c.set_query("sam,");
         assert!(c.target().is_group());
         assert!(c.shows_group_name());
-        assert_eq!(c.action_title(), copy::CREATE);
+        assert_eq!(c.start_title(), Some(copy::CREATE));
         c.text = "Hello".into();
-        assert_eq!(c.action_title(), copy::SEND);
+        assert_eq!(c.start_title(), None);
     }
 
     #[test]
@@ -672,7 +672,8 @@ mod tests {
         let asked = c.lookup().unwrap_or_else(|| unreachable!());
         c.found(Some(ConversationRef { account_id: account_id(1), id: "!g:example.org".into() }), &asked);
         assert!(!c.shows_group_name());
-        assert_eq!(c.action_title(), copy::OPEN);
+        assert_eq!(c.start_title(), None);
+        assert!(c.can_send());
     }
 
     #[test]

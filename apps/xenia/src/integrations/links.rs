@@ -6,8 +6,13 @@
 //! anything that would start, join or add something new asks. With several accounts that could
 //! answer, the one already there answers; otherwise Xenia asks which. As in the Apple app.
 
+use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use nsh_core::prelude::*;
 use xenia_core::{
@@ -18,7 +23,7 @@ use xenia_xmpp::{XmppUri, parse_uri};
 
 use super::requests::{self, Request};
 use crate::engine::{AppStore, Phase};
-use crate::ui::{ButtonVariant, dialog_action, dialog_card};
+use crate::ui::{ButtonVariant, button, dialog_action, dialog_card};
 
 /// The longest link looked at, as the core's XMPP parser and NSH's own limit for scheme links.
 pub const MAX_LINK: usize = 2048;
@@ -193,8 +198,72 @@ struct Prompt {
 #[derive(Default, Clone)]
 struct Asking(Option<Prompt>);
 
+/// When the question on screen appeared.
+#[derive(Default, Clone)]
+struct AskedAt(Option<Instant>);
+
+/// How long after a question appears another link is ignored, so a burst of links can't swap
+/// the question under a press.
+const SETTLE_INCOMING: Duration = Duration::from_secs(1);
+
+/// How long a question's main button waits after its words change, so a press meant for what
+/// was there doesn't answer what replaced it.
+const ARM_PRIMARY: Duration = Duration::from_millis(500);
+
+thread_local! {
+    /// The newest link taken; work for an older one asks nothing.
+    static LATEST: Cell<u64> = const { Cell::new(0) };
+    /// The link whose work is running now, if any.
+    static OPENING: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+fn next_generation() -> u64 {
+    LATEST.with(|latest| {
+        latest.set(latest.get() + 1);
+        latest.get()
+    })
+}
+
+/// Whether the work running now is for a link a newer one replaced.
+fn is_stale() -> bool {
+    OPENING.with(Cell::get).is_some_and(|generation| generation != LATEST.with(Cell::get))
+}
+
+fn within<T>(generation: u64, work: impl FnOnce() -> T) -> T {
+    let before = OPENING.with(|opening| opening.replace(Some(generation)));
+    let out = work();
+    OPENING.with(|opening| opening.set(before));
+    out
+}
+
+/// A link's awaited work, run as that link's: a question it asks after a newer link came is
+/// dropped.
+struct ForLink<F> {
+    generation: u64,
+    work: Pin<Box<F>>,
+}
+
+impl<F: Future<Output = ()>> Future for ForLink<F> {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        within(this.generation, || this.work.as_mut().poll(cx))
+    }
+}
+
 fn ask(prompt: Prompt) {
+    if is_stale() {
+        log::info!("a newer link came first; its question stays");
+        return;
+    }
+    global::<AskedAt>().set(AskedAt(Some(Instant::now())));
     global::<Asking>().set(Asking(Some(prompt)));
+}
+
+/// Whether a question appeared too recently for another link to replace it.
+fn just_asked() -> bool {
+    global::<Asking>().with_untracked(|a| a.0.is_some())
+        && global::<AskedAt>().with_untracked(|at| at.0.is_some_and(|at| at.elapsed() < SETTLE_INCOMING))
 }
 
 fn dismiss() {
@@ -222,19 +291,30 @@ pub fn prompts() -> impl IntoElement {
         let Some(prompt) = asking.with(|a| a.0.clone()) else {
             return view().into_element();
         };
+        // Main buttons wait a moment after the words change.
+        let armed = signal(false);
+        spawn(async move {
+            timer(ARM_PRIMARY).await;
+            armed.set(true);
+        });
+        let action = move |c: &Choice| {
+            let run = c.run.clone();
+            if matches!(c.variant, ButtonVariant::Primary | ButtonVariant::Destructive) {
+                button()
+                    .label(SharedString::from(c.label.clone()))
+                    .variant(c.variant)
+                    .disabled(move || !armed.get())
+                    .on_press(move || run())
+                    .into_element()
+            } else {
+                dialog_action(c.label.clone(), c.variant, move || run())
+            }
+        };
         let body = view()
             .gap_3()
             .children(prompt.message.clone().map(|m| text(m).select_text().into_element()))
             .children(if prompt.stacked {
-                prompt
-                    .choices
-                    .iter()
-                    .filter(|c| c.variant != ButtonVariant::Plain)
-                    .map(|c| {
-                        let run = c.run.clone();
-                        dialog_action(c.label.clone(), c.variant, move || run())
-                    })
-                    .collect()
+                prompt.choices.iter().filter(|c| c.variant != ButtonVariant::Plain).map(action).collect()
             } else {
                 Vec::new()
             });
@@ -242,10 +322,7 @@ pub fn prompts() -> impl IntoElement {
             .choices
             .iter()
             .filter(|c| !prompt.stacked || c.variant == ButtonVariant::Plain)
-            .map(|c| {
-                let run = c.run.clone();
-                dialog_action(c.label.clone(), c.variant, move || run())
-            })
+            .map(action)
             .collect();
         dialog_card(prompt.title, body, actions, dismiss).into_element()
     })
@@ -258,6 +335,10 @@ pub(crate) fn start(store: AppStore) {
     spawn(async move {
         loop {
             let url = next_url_scheme_open().await;
+            if just_asked() {
+                log::info!("a link came just after a question appeared; ignored");
+                continue;
+            }
             if !open_link(&url) {
                 log::info!("a link of another kind was refused");
                 cannot_open("Xenia can’t open this link. Check it and try again.");
@@ -277,13 +358,18 @@ pub(crate) fn start(store: AppStore) {
         let Some(link) = untracked(|| pending.with(|p| p.0.clone())) else { return };
         untracked(|| {
             pending.set(PendingLink(None));
+            if just_asked() {
+                log::info!("a link came just after a question appeared; ignored");
+                return;
+            }
             dismiss();
-            match link {
+            let generation = next_generation();
+            within(generation, || match link {
                 AppLink::Matrix(link) => {
-                    super::run_task(open_matrix(store, link));
+                    super::run_task(ForLink { generation, work: Box::pin(open_matrix(store, link)) });
                 }
                 AppLink::Xmpp { raw, uri } => open_xmpp(store, &raw, &uri),
-            }
+            });
         });
     });
 }
@@ -599,6 +685,51 @@ fn fill_draft(store: AppStore, conversation: ConversationRef, body: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_for_an_older_link_asks_nothing() {
+        let first = next_generation();
+        let second = next_generation();
+        assert!(within(first, is_stale), "a newer link replaced the first");
+        assert!(!within(second, is_stale));
+        assert!(!is_stale(), "what a person presses is never stale");
+    }
+
+    #[component]
+    fn PromptHarness() -> impl IntoElement {
+        crate::theme::install();
+        view()
+            .flex_1()
+            .child(button().label(SharedString::from("Ask")).on_press(|| {
+                ask(Prompt {
+                    title: "Join #room?".into(),
+                    message: None,
+                    choices: vec![
+                        choice("Cancel", ButtonVariant::Secondary, dismiss),
+                        choice("Join", ButtonVariant::Primary, dismiss),
+                    ],
+                    stacked: false,
+                })
+            }))
+            .child(prompts())
+    }
+
+    #[test]
+    fn a_new_question_waits_before_its_main_button_answers() -> Result<(), String> {
+        let config = nsh_engine::EngineConfig::new(nsh_engine::Root::of::<PromptHarness>());
+        let mut app = nsh_testing::Headless::start(config).map_err(|e| e.to_string())?;
+        app.wait_for("role:button[Ask]")?;
+        app.press("role:button[Ask]")?;
+        app.wait_for("text:Join #room?")?;
+        assert!(!app.screen().enabled("role:button[Join]")?, "Join waits a moment");
+        assert!(app.screen().enabled("role:button[Cancel]")?);
+        std::thread::sleep(ARM_PRIMARY + Duration::from_millis(200));
+        app.wait_for("text:Join #room?")?;
+        assert!(app.screen().enabled("role:button[Join]")?, "then Join answers");
+        app.press("role:button[Join]")?;
+        app.wait_for_gone("text:Join #room?", Duration::from_secs(2))?;
+        Ok(())
+    }
 
     fn account(n: u8) -> AccountId {
         serde_json::from_value(serde_json::json!(format!("6f9619ff-8b86-d011-b42d-00c04fc964f{n}")))
