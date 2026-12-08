@@ -13,4 +13,13 @@ struct PushRegistrarTests {
         #expect(!registration.covers("abc", now: start.advanced(by: .seconds(60 * 60))))
         #expect(!registration.covers("def", now: start))
     }
+
+    @Test("A registration whose refresh failed is sent again at once")
+    func failedRefreshIsRetried() {
+        let start = ContinuousClock.now
+        let registration = PushRegistrar.Registration(key: "abc", at: nil)
+
+        #expect(!registration.covers("abc", now: start))
+        #expect(!registration.covers("def", now: start))
+    }
 }

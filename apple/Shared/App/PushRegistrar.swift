@@ -18,10 +18,13 @@ import AppKit
 final class PushRegistrar {
     @ObservationIgnored weak var model: AppModel?
     /// The last registration the servers took. The core registers each account signed in later
-    /// with the same token by itself. Any failure clears it, so the next try goes ahead.
+    /// with the same token by itself. A failed refresh keeps it, since the servers still hold the
+    /// pusher, but lets the next try go ahead.
     @ObservationIgnored private var registered: Registration?
     /// The token being registered now, so quick returns to the front don't send it twice.
     @ObservationIgnored private var registering: String?
+    /// Bumped by `reset()`, so a registration still in flight from before it isn't kept.
+    @ObservationIgnored private var generation = 0
 
     /// A token the servers took, and when. Servers drop a pusher when the gateway rejects its
     /// token, so it's sent again on each return to the front, at most every ten minutes.
@@ -29,10 +32,12 @@ final class PushRegistrar {
         static let freshFor = Duration.seconds(10 * 60)
 
         var key: String
-        var at: ContinuousClock.Instant
+        /// Nil once a refresh failed, so the next return to the front sends it again.
+        var at: ContinuousClock.Instant?
 
         func covers(_ key: String, now: ContinuousClock.Instant) -> Bool {
-            self.key == key && at.duration(to: now) < Self.freshFor
+            guard self.key == key, let at else { return false }
+            return at.duration(to: now) < Self.freshFor
         }
     }
 
@@ -134,15 +139,18 @@ final class PushRegistrar {
 
     /// The last account went: the next one registers afresh.
     func reset() {
+        generation += 1
         registered = nil
+        registering = nil
         problem = nil
     }
 
     private func registerPusher(key: String) async {
         guard let model, let gateway = AppEnvironment.pushGateway, registering != key,
               registered?.covers(key, now: .now) != true else { return }
+        let started = generation
         registering = key
-        defer { if registering == key { registering = nil } }
+        defer { if generation == started, registering == key { registering = nil } }
         do {
             try await model.messenger.registerPush(registration: PushRegistration(
                 pushKey: key,
@@ -152,13 +160,20 @@ final class PushRegistrar {
                 deviceName: AppEnvironment.deviceName,
                 lang: Locale.current.language.languageCode?.identifier ?? "en"
             ))
-            registered = Registration(key: key, at: .now)
+            guard generation == started else { return }
+            registered = Registration(key: key, at: ContinuousClock.now)
             problem = nil
             Self.log.info("Pushes go to this device through \(gateway, privacy: .public)")
         } catch {
             Self.log.error("Registering the pusher failed: \(String(describing: error), privacy: .private)")
-            registered = nil
-            problem = .serverRefused
+            guard generation == started else { return }
+            if registered?.key == key {
+                // The servers kept the pusher they took before; only the refresh failed.
+                registered?.at = nil
+            } else {
+                registered = nil
+                problem = .serverRefused
+            }
         }
     }
 }
