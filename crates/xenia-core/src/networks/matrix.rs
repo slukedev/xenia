@@ -11,7 +11,7 @@ use crate::{
     media::LinkPreview,
     mentions::MentionHit,
     messenger::AccountCredentials,
-    models::{ConversationSummary, EncryptionProtocol, Member, NotificationMode, Person},
+    models::{ConversationSummary, EncryptionProtocol, Member, NotificationMode, Person, RoomPowers},
     network::{AccountCapabilities, NetworkAccount, PushTarget, SearchArea, SearchEngine, TimelineEngine},
     search::SearchFilters,
     text::ComposedMessage,
@@ -197,6 +197,10 @@ impl NetworkAccount for MatrixNetwork {
 
     async fn known_members(&self, id: String) -> Option<Vec<Member>> {
         self.account.known_members(id).await
+    }
+
+    async fn my_powers(&self, id: String) -> Option<RoomPowers> {
+        self.account.my_powers(id).await.ok()
     }
 
     async fn load_draft(&self, id: String, thread_root: Option<String>) -> Option<String> {

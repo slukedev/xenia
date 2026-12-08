@@ -1,0 +1,162 @@
+{
+  "name": "Xenia",
+  "id": "dev.xenia.app",
+  "version": "1.0.0",
+  "build": 1,
+  "rust": ".",
+  "root": "App",
+  "appearance": "system",
+  "icon": {
+    "ios": "icons/icon.png",
+    "macos": "icons/icon-macos.png",
+    "windows": "icons/icon-desktop.png",
+    "linux": "icons/icon-desktop.png",
+    "web": "icons/icon.png",
+    "android": {
+      "foreground": "icons/android-foreground.png",
+      "background": "icons/android-background.png",
+      "monochrome": "icons/android-monochrome.png"
+    }
+  },
+  "schemes": [
+    "matrix",
+    "xmpp"
+  ],
+  "singleInstance": true,
+  "fileTypes": [
+    {
+      "name": "Image",
+      "role": "viewer",
+      "extensions": [
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "webp",
+        "heic"
+      ],
+      "mimeTypes": [
+        "image/*"
+      ],
+      "contentTypes": [
+        "public.image"
+      ]
+    },
+    {
+      "name": "Video",
+      "role": "viewer",
+      "extensions": [
+        "mp4",
+        "mov",
+        "m4v",
+        "webm"
+      ],
+      "mimeTypes": [
+        "video/*"
+      ],
+      "contentTypes": [
+        "public.movie"
+      ]
+    },
+    {
+      "name": "Audio",
+      "role": "viewer",
+      "extensions": [
+        "m4a",
+        "mp3",
+        "aac",
+        "ogg",
+        "opus",
+        "wav"
+      ],
+      "mimeTypes": [
+        "audio/*"
+      ],
+      "contentTypes": [
+        "public.audio"
+      ]
+    },
+    {
+      "name": "PDF Document",
+      "role": "viewer",
+      "extensions": [
+        "pdf"
+      ],
+      "mimeTypes": [
+        "application/pdf"
+      ],
+      "contentTypes": [
+        "com.adobe.pdf"
+      ]
+    },
+    {
+      "name": "Document",
+      "role": "viewer",
+      "extensions": [
+        "txt",
+        "rtf",
+        "doc",
+        "docx",
+        "xls",
+        "xlsx",
+        "ppt",
+        "pptx",
+        "odt",
+        "ods",
+        "odp",
+        "csv",
+        "zip"
+      ],
+      "mimeTypes": [
+        "text/plain",
+        "application/*"
+      ],
+      "contentTypes": [
+        "public.text",
+        "public.data"
+      ]
+    }
+  ],
+  "ios": {
+    "infoPlist": {
+      "ITSAppUsesNonExemptEncryption": false,
+      "LSApplicationCategoryType": "public.app-category.social-networking",
+      "NSPhotoLibraryUsageDescription": "Xenia lets you choose photos and videos to send in conversations.",
+      "NSPhotoLibraryAddUsageDescription": "Xenia saves photos and videos from conversations to your library when you ask it to.",
+      "NSLocalNetworkUsageDescription": "Xenia connects to Matrix servers on your local network, like one running on your Mac.",
+      "UIBackgroundModes": [
+        "remote-notification"
+      ]
+    },
+    "entitlements": {
+      "aps-environment": "development"
+    }
+  },
+  "macos": {
+    "infoPlist": {
+      "ITSAppUsesNonExemptEncryption": false,
+      "LSApplicationCategoryType": "public.app-category.social-networking",
+      "NSHumanReadableCopyright": "© 2026 Xenia"
+    }
+  },
+  "store": {
+    "locales": {
+      "en-US": {
+        "name": "Xenia",
+        "subtitle": "Matrix and XMPP in one app",
+        "description": "Add your Matrix and XMPP accounts, as many as you have, and read them as one list or one account at a time.\n\nEnd-to-end encryption on both networks, replies, reactions, threads, photos and files, and notifications for the conversations you choose.",
+        "keywords": "matrix,xmpp,jabber,chat,messenger,encryption",
+        "marketingUrl": "https://github.com/slukedev/xenia"
+      }
+    },
+    "linux": {
+      "license": "GPL-3.0-or-later",
+      "developer": "Xenia",
+      "categories": [
+        "Network",
+        "InstantMessaging",
+        "Chat"
+      ]
+    }
+  }
+}

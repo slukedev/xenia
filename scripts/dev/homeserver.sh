@@ -117,13 +117,19 @@ fi
 # Link previews, made by the server so the apps never contact the sites themselves. Private
 # addresses stay off limits.
 if [ -f "$CONFIG" ] && grep -q '^url_preview_enabled: false' "$CONFIG"; then
-  sed -i '' 's/^url_preview_enabled: false/url_preview_enabled: true/' "$CONFIG"
+  sed -i.bak 's/^url_preview_enabled: false/url_preview_enabled: true/' "$CONFIG" && rm -f "$CONFIG.bak"
   printf '\n# Added by scripts/dev/homeserver.sh: link previews.\nurl_preview_ip_range_blacklist:\n  - 127.0.0.0/8\n  - 10.0.0.0/8\n  - 172.16.0.0/12\n  - 192.168.0.0/16\n  - 100.64.0.0/10\n  - 169.254.0.0/16\n  - "::1/128"\n  - "fe80::/10"\n  - "fc00::/7"\n' >> "$CONFIG"
   if curl -sf -m 2 http://localhost:8008/_matrix/client/versions >/dev/null; then
     echo "Restarting the homeserver to turn on link previews"
     pkill -f "synapse.app.homeserver -c homeserver.yaml" || true
     sleep 2
   fi
+fi
+# Machines without IPv6 (some Linux containers) can't listen on ::1, so Synapse listens on
+# 127.0.0.1 alone there.
+if [ -f "$CONFIG" ] && grep -q '^    - ::1$' "$CONFIG" && \
+  ! "$ROOT/.venv/bin/python" -c 'import socket; socket.socket(socket.AF_INET6).bind(("::1", 0))' 2>/dev/null; then
+  sed -i.bak '/^    - ::1$/d' "$CONFIG" && rm -f "$CONFIG.bak"
 fi
 # Synapse reads pages for previews with lxml, which its plain install leaves out.
 if [ -f "$CONFIG" ] && grep -q '^url_preview_enabled: true' "$CONFIG" && ! "$ROOT/.venv/bin/python" -c 'import lxml' 2>/dev/null; then

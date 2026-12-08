@@ -21,9 +21,10 @@ jid = "0.12"
 xso = { version = "0.4", features = ["macros", "minidom"] }
 sasl = "0.5"
 
-# Transport: our own TLS so certificates are checked against the OS trust store.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# Transport: our own TLS so certificates are checked against the OS trust store. aws-lc-rs, the
+# provider matrix-sdk's HTTP client already links, for hybrid post-quantum key exchange.
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-platform-verifier = "0.7"
 hickory-resolver = "0.26"
 # HTTP upload (XEP-0363); the same reqwest matrix-sdk uses, with our rustls config.

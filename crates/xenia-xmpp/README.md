@@ -20,7 +20,7 @@ let page = account.messages(&bob, None, 50).await?;
 - **Connection.** SRV for `_xmpps-client` and `_xmpp-client` (direct TLS preferred) through
   hickory, or an `SrvResolver` the host supplies (on iOS one backed by dnssd, since there's no
   resolv.conf); without records, direct TLS on 5223 then STARTTLS on 5222 (XEP-0368 order).
-  TLS 1.2+ with rustls (ring) and the OS trust store through rustls-platform-verifier, or a
+  TLS 1.2+ with rustls (aws-lc-rs) and the OS trust store through rustls-platform-verifier, or a
   verifier the host injects. SCRAM-SHA-256-PLUS (tls-exporter, TLS 1.3) first, PLAIN only
   inside TLS. Plaintext only to loopback when a test asks. Stream management with resumption,
   reconnects with jittered exponential backoff, and `pause()`, `resume()`, `network_changed()`

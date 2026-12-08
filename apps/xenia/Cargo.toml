@@ -1,0 +1,70 @@
+[package]
+name = "xenia-app"
+description = "Xenia's app on Native Shell: one Rust UI for iOS, Android, macOS, Windows and Linux."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lib]
+name = "xenia_app"
+
+[dependencies]
+nsh-core = "0.8.1"
+# The emoji picker on every platform (the desktop platform crates turn it on too; phones need it here).
+nsh-base = { version = "0.8.1", features = ["emoji-picker"] }
+env_logger = "0.11"
+log = "0.4.29"
+xenia-core = { path = "../../crates/xenia-core" }
+# Parses `xmpp:` links from other apps strictly, as the core does for invitations.
+xenia-xmpp = { path = "../../crates/xenia-xmpp" }
+tokio = { version = "1.54.1", features = ["rt", "sync", "time"] }
+thiserror = "2.0.21"
+keyring-core = "1.1.0"
+# Thumbnails and avatars are decoded off the UI thread; times are shown in the device's zone.
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+serde = "1.0.228"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# Link hosts and dropped `file:` lists are parsed strictly.
+url = "2.5.9"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+directories = "6.0.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.8.1", default-features = false, features = ["emoji-picker", "highlight", "rich-editor", "svg", "sound"] }
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+# The Secret Service (GNOME Keyring, KWallet) over D-Bus, in pure Rust: no libsecret or libdbus.
+zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.8.1", default-features = false, features = ["emoji-picker", "highlight", "rich-editor", "svg"] }
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["protected"] }
+# The application delegate's push callbacks, and asking UIKit for a push token.
+nsh-platform-ios = { version = "0.8.1", default-features = false }
+objc2 = "0.6.5"
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "UIApplication", "UIResponder"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.8.1", default-features = false, features = ["emoji-picker", "highlight", "rich-editor", "svg"] }
+windows-native-keyring-store = "1.1.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Secrets encrypted with a key in the Android Keystore. NSH sets the process's `ndk-context`.
+android-native-keyring-store = "2.0.0"
+
+[dev-dependencies]
+nsh-engine = { version = "0.8.1", default-features = false }
+nsh-testing = { version = "0.8.1", default-features = false }
+tempfile = "3.27.0"
+serde_json = "1.0.154"
+
+[lints.clippy]
+unwrap_used = "warn"

@@ -1,7 +1,7 @@
 # Vendored libsignal
 
 The Signal protocol implementation behind `crates/xenia-omemo`, copied from Signal's
-repositories with three small patches. It is vendored because the patch below is needed
+repositories with four small patches. It is vendored because the patch below is needed
 for OMEMO 0.3 and there is no fork to depend on. OMEMO 2 uses only its identity key pair and
 XEdDSA signatures (its own ratchet is in `crates/xenia-omemo/src/v2`, see
 `docs/ARCHITECTURE.md`) and needed no patch.
@@ -52,10 +52,30 @@ The same changes as `.patch` files, relative to this directory, are in `patches/
    switch every `sha2` user in Xenia's build to it; sha2's portable code with its CPU
    intrinsics is used instead.
 
+4. **`0004-rustsec-dependency-bumps.patch`.** Newer versions of three dependencies than
+   upstream v0.74.1 pins, for RustSec advisories:
+   - `libcrux-ml-kem` 0.0.2 to 0.0.10 (in `protocol/` and `spqr/`), which brings
+     `libcrux-sha3` 0.0.2 to 0.0.10 for RUSTSEC-2026-0074, -0207 and -0208. None of them
+     reach ML-KEM's own use of SHA-3, but 0.0.2 pins `libcrux-sha3` exactly. Its default
+     features are turned off: they only add the `rand`-taking wrappers, whose code does
+     not build against rand 0.10.4, and libsignal calls only the seeded functions
+     (`generate_key_pair(seed)`, `encapsulate(pk, seed)`, the incremental `from_seed`).
+     The API libsignal uses is otherwise unchanged and needed no source edits.
+   - `curve25519-dalek` 4.1.3 to 5.1.0, `x25519-dalek` 2.0 to 3.0 and `sha2` 0.10 to 0.11
+     in `core/`, for RUSTSEC-2026-0620 (incorrect scalar multiplication in the AVX-512
+     backend; 4.1.3 selects that backend at runtime only when built with nightly, so
+     Xenia's stable builds were not exposed). `core/src/curve/curve25519.rs` (XEdDSA and
+     X25519) compiles unchanged against them, and its unit tests, including the fixed
+     signature and agreement vectors, pass. `sha2` moves with it because
+     `Scalar::from_hash` takes a `digest` 0.11 hash.
+   - `spqr/` no longer depends on `curve25519-dalek`: only its `#[cfg(test)]` code in
+     `src/test/` uses it, and that code does not build here anyway (its dev dependencies
+     were removed by patch 3).
+
 Upstream's workspace swaps in Signal's fork of `curve25519-dalek`
 (`signal-curve25519-4.1.3`) through `[patch.crates-io]`. That does not carry over to a
-path dependency; these crates build against the crates.io release of
-`curve25519-dalek` 4.1.3, which provides everything they use, and pass Xenia's tests and
+path dependency; these crates build against the crates.io release of `curve25519-dalek`
+(5.1.0 since patch 4), which provides everything they use, and pass Xenia's tests and
 the Gajim interop test with it.
 
 No dependency was dropped from libsignal-protocol: the post-quantum code (`spqr`,
@@ -76,7 +96,8 @@ here in Xenia's public repository.
 ## Updating
 
 Copy the same set of directories from a newer tag over these, keeping the manifests'
-standalone form, reapply the patches in `patches/` (`git apply --directory=third_party/libsignal`),
-run `regenerate-protos.sh`, and run `cargo test -p xenia-omemo` with the Gajim interop
-test enabled (see `crates/xenia-omemo/README.md`). Note that any tag from v0.75.0 on drops
+standalone form and patch 4's dependency versions (unless the new tag pins newer ones),
+reapply the patches in `patches/` (`git apply --directory=third_party/libsignal`), run
+`regenerate-protos.sh`, and run `cargo test -p xenia-omemo` with the Gajim interop test
+enabled (see `crates/xenia-omemo/README.md`). Note that any tag from v0.75.0 on drops
 protocol version 3 and cannot be used for OMEMO 0.3.
