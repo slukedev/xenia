@@ -453,10 +453,9 @@ impl Messenger {
         let engines = self.signed_in_engines();
         run(async move {
             let mut first = Ok(());
+            // Every account, including one whose server had no push: it may have registered
+            // since, and knows best whether it has anything to remove.
             for (_, engine) in engines {
-                if !engine.capabilities().push {
-                    continue;
-                }
                 if let Err(error) = engine.unregister_push(push_key.clone(), app_id.clone()).await {
                     warn!("Couldn't stop an account's pushes: {error}");
                     if first.is_ok() {
@@ -501,18 +500,24 @@ impl Messenger {
 
 impl Messenger {
     pub(crate) async fn register_all(&self, registration: PushRegistration) -> Result<()> {
-        let engines: Vec<_> =
-            self.signed_in_engines().into_iter().filter(|(_, engine)| engine.capabilities().push).collect();
-        // The badge counts one account's unread conversations: right only while it's the only one.
-        let sets_badge = engines.len() == 1;
-        let mut first = Ok(());
-        for (account_id, engine) in engines {
+        // Every account learns the token, even one whose server had no push so far: each
+        // engine finds out itself whether its server can push now.
+        let engines = self.signed_in_engines();
+        // The badge counts one account's unread conversations: right only while it's the only
+        // one that pushes.
+        let sets_badge = engines.iter().filter(|(_, engine)| engine.capabilities().push).count() == 1;
+        // Together, so a slow server (an XMPP one searching for its app server) holds up no
+        // other account.
+        let results = futures_util::future::join_all(engines.into_iter().map(|(account_id, engine)| {
             let target = PushTarget { registration: registration.clone(), account_id, sets_badge };
-            if let Err(error) = engine.register_push(target).await {
-                warn!("Couldn't register an account for push: {error}");
-                if first.is_ok() {
-                    first = Err(error);
-                }
+            async move { engine.register_push(target).await }
+        }))
+        .await;
+        let mut first = Ok(());
+        for error in results.into_iter().filter_map(Result::err) {
+            warn!("Couldn't register an account for push: {error}");
+            if first.is_ok() {
+                first = Err(error);
             }
         }
         first

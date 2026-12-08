@@ -49,10 +49,22 @@ pub(crate) struct Saved {
     pub send_receipts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<PushState>,
-    /// The app server looked for and not found, so launches don't ask every time: the server's
-    /// address it was looked for on.
+    /// The app server looked for and not found, so launches don't ask every time. Older
+    /// versions kept only the domain (`no_push_on`, now ignored): those servers are asked again
+    /// once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_push_on: Option<String>,
+    pub no_push: Option<NoPush>,
+}
+
+/// A server found to have no push app server, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NoPush {
+    /// The server's domain.
+    pub domain: String,
+    /// Unix seconds.
+    pub checked_at: i64,
+    /// The device token of that time: a new one asks again.
+    pub token: String,
 }
 
 /// The state, in memory and on disk.
@@ -145,5 +157,13 @@ mod tests {
         assert_eq!(again.modes.get("room@x.org"), Some(&NotificationMode::Mute));
         std::fs::write(dir.path().join(FILE), b"{not json").expect("damage");
         assert_eq!(LocalState::open(dir.path()).await.get(), Saved::default());
+    }
+
+    #[test]
+    fn an_older_no_push_entry_is_dropped_and_the_rest_kept() {
+        let old = br#"{"modes":{},"drafts":{"a@x.org":"hi"},"no_push_on":"x.org"}"#;
+        let saved: Saved = serde_json::from_slice(old).expect("reads");
+        assert_eq!(saved.no_push, None, "asked again once");
+        assert_eq!(saved.drafts.get("a@x.org").map(String::as_str), Some("hi"));
     }
 }

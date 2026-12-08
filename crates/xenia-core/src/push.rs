@@ -7,7 +7,7 @@
 //! ID (`account_id` in the pusher's data, which the gateway copies into the push), so the
 //! extension opens that account and no other.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 pub use crate::networks::xmpp::extension::FetchedMessages;
 use crate::{
@@ -30,7 +30,7 @@ use matrix_sdk::{
     room::MessagesOptions,
     ruma::{
         EventId, MilliSecondsSinceUnixEpoch, OwnedUserId, RoomId, UInt,
-        api::client::push::{Pusher, PusherIds, PusherInit, PusherKind},
+        api::client::push::{Pusher, PusherIds, PusherInit, PusherKind, set_pusher},
         events::room::message::RoomMessageEventContent,
         push::{HttpPusherData, PushFormat},
     },
@@ -84,6 +84,30 @@ fn pusher_data(target: &PushTarget) -> serde_json::Map<String, serde_json::Value
     }
 }
 
+/// The request that sets this account's pusher. It appends: without that the homeserver drops
+/// the pushers other users have with the same key and app ID, which are this device's other
+/// accounts on the same server.
+fn pusher_request(target: &PushTarget) -> set_pusher::v3::Request {
+    let registration = target.registration.clone();
+    let mut data = HttpPusherData::new(registration.gateway_url.clone());
+    data.format = Some(PushFormat::EventIdOnly);
+    data.data = pusher_data(target).into_iter().collect();
+    let pusher: Pusher = PusherInit {
+        ids: PusherIds::new(registration.push_key, registration.app_id),
+        kind: PusherKind::Http(data),
+        app_display_name: registration.app_name,
+        device_display_name: registration.device_name,
+        profile_tag: None,
+        lang: registration.lang,
+    }
+    .into();
+    let mut request = set_pusher::v3::Request::post(pusher);
+    if let set_pusher::v3::PusherAction::Post(post) = &mut request.action {
+        post.append = true;
+    }
+    request
+}
+
 /// A pushed message, described for the notification extension.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PushedMessage {
@@ -95,24 +119,11 @@ pub struct PushedMessage {
 
 impl MatrixAccount {
     /// Registers (or refreshes) this device's pusher. Safe to call on every launch: the server
-    /// replaces a pusher with the same key and app ID.
+    /// replaces this account's pusher with the same key and app ID.
     pub(crate) async fn register_pusher(&self, target: PushTarget) -> Result<()> {
         let core = self.core().await?;
         run(async move {
-            let registration = target.registration.clone();
-            let mut data = HttpPusherData::new(registration.gateway_url.clone());
-            data.format = Some(PushFormat::EventIdOnly);
-            data.data = pusher_data(&target).into_iter().collect();
-            let pusher: Pusher = PusherInit {
-                ids: PusherIds::new(registration.push_key, registration.app_id),
-                kind: PusherKind::Http(data),
-                app_display_name: registration.app_name,
-                device_display_name: registration.device_name,
-                profile_tag: None,
-                lang: registration.lang,
-            }
-            .into();
-            core.client.pusher().set(pusher, false).await?;
+            core.client.send(pusher_request(&target)).await?;
             Ok(())
         })
         .await
@@ -176,6 +187,19 @@ impl PushDecoder {
     }
 }
 
+/// How long the extension waits to open a session or describe a push. iOS ends a Notification
+/// Service Extension after about 30 seconds and then shows Apple's bare fallback; giving up
+/// sooner leaves time to show the extension's own.
+const EXTENSION_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Gives up on `work` with `ServerUnreachable` once the extension's deadline passes.
+async fn within_deadline<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(EXTENSION_DEADLINE, work).await.unwrap_or_else(|_| {
+        tracing::warn!("A push took too long to open or describe");
+        Err(XeniaError::ServerUnreachable)
+    })
+}
+
 /// Which notification extension is opening the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NotificationExtension {
@@ -212,7 +236,7 @@ pub async fn open_push_decoder(
         NotificationExtension::Service => Process::NotificationExtension,
         NotificationExtension::Content => Process::NotificationContent,
     };
-    run(async move {
+    run(within_deadline(async move {
         let Some(account) = push_account(Arc::clone(&secrets), account_id.map(|id| id.to_string())) else {
             return Ok(None);
         };
@@ -244,7 +268,7 @@ pub async fn open_push_decoder(
             account,
             backend: Backend::Matrix(MatrixDecoder { client, notifications, me }),
         })))
-    })
+    }))
     .await
 }
 
@@ -278,7 +302,7 @@ impl PushDecoder {
         rooms_notify_for_all: bool,
     ) -> Result<Option<PushedMessage>> {
         let this = Arc::clone(&self);
-        run(async move {
+        run(within_deadline(async move {
             let room_id = RoomId::parse(&room_id)?;
             let event_id = EventId::parse(&event_id)?;
             let m = this.matrix()?;
@@ -359,7 +383,7 @@ impl PushDecoder {
                 event_id: Some(event_id.to_string()),
             };
             Ok(Some(PushedMessage { message, is_quiet }))
-        })
+        }))
         .await
     }
 
@@ -551,4 +575,47 @@ pub(crate) fn is_edit(raw: &matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::event
         .and_then(|c| c.relates_to)
         .and_then(|r| r.rel_type)
         .is_some_and(|t| t == "m.replace")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> PushTarget {
+        PushTarget {
+            registration: PushRegistration {
+                push_key: "ab12".into(),
+                app_id: "dev.xenia.matrix.ios".into(),
+                gateway_url: "https://gateway/_matrix/push/v1/notify".into(),
+                app_name: "Xenia".into(),
+                device_name: "iPhone".into(),
+                lang: "en".into(),
+            },
+            account_id: AccountId::new_random(),
+            sets_badge: false,
+        }
+    }
+
+    #[test]
+    fn the_pusher_is_appended_so_other_accounts_keep_theirs() {
+        let target = target();
+        let request = pusher_request(&target);
+        // The request's body, as the homeserver gets it.
+        let json = serde_json::to_value(&request.action).expect("serializes");
+        assert_eq!(json["append"], true, "append false removes other users' pushers with the same key");
+        assert_eq!(json["pushkey"], "ab12");
+        assert_eq!(json["app_id"], "dev.xenia.matrix.ios");
+        assert_eq!(json["data"]["format"], "event_id_only");
+        assert_eq!(json["data"]["account_id"], target.account_id.as_str());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_push_that_takes_too_long_gives_up() {
+        let slow = within_deadline(async {
+            tokio::time::sleep(EXTENSION_DEADLINE * 2).await;
+            Ok(())
+        });
+        assert!(matches!(slow.await, Err(XeniaError::ServerUnreachable)));
+        assert!(within_deadline(async { Ok(1) }).await.is_ok());
+    }
 }

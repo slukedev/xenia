@@ -77,31 +77,45 @@ impl XmppAccount {
 
     /// Finds an app server among the account's server's components (disco#items) that takes
     /// Apple devices: a `pubsub/push` identity offering the `register-push-apns` command.
-    /// `None` when the server has none, which is no error: pushes are then unavailable.
+    /// `None` only when every component answered and none is one, which is no error: pushes
+    /// are then unavailable. A component that couldn't be asked (a timeout, a dropped
+    /// connection) makes it an error instead, so a passing failure isn't taken for "no push".
     pub async fn find_push_app_server(&self) -> Result<Option<BareJid>> {
         let domain = Jid::from(BareJid::from_parts(None, self.jid().domain()));
         let items = crate::disco::items(&self.inner, domain, None).await?;
+        let mut failure = None;
         for item in items.items.iter().take(MAX_COMPONENTS) {
             // Only components: a node or a resource is something else (a room, a user).
             if item.jid.node().is_some() || item.jid.resource().is_some() || item.node.is_some() {
                 continue;
             }
-            if self.is_apns_app_server(&item.jid.to_bare()).await {
-                return Ok(Some(item.jid.to_bare()));
+            match self.is_apns_app_server(&item.jid.to_bare()).await {
+                Ok(true) => return Ok(Some(item.jid.to_bare())),
+                Ok(false) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
             }
         }
-        Ok(None)
+        failure.map_or(Ok(None), Err)
     }
 
-    /// Whether `jid` is an app server Apple devices can register with.
-    pub async fn is_apns_app_server(&self, jid: &BareJid) -> bool {
-        let Ok(info) = crate::disco::info(&self.inner, Jid::from(jid.clone()), None).await else { return false };
+    /// Whether `jid` is an app server Apple devices can register with. An error when it
+    /// couldn't be asked; a component that refuses or doesn't know disco is simply not one.
+    pub async fn is_apns_app_server(&self, jid: &BareJid) -> Result<bool> {
+        let info = match crate::disco::info(&self.inner, Jid::from(jid.clone()), None).await {
+            Ok(info) => info,
+            Err(error) if means_not_here(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
         if !info.identities.iter().any(|i| i.category == "pubsub" && i.type_ == "push") {
-            return false;
+            return Ok(false);
         }
-        crate::disco::items(&self.inner, Jid::from(jid.clone()), Some(NS_COMMANDS))
-            .await
-            .is_ok_and(|commands| commands.items.iter().any(|i| i.node.as_deref() == Some(NODE_REGISTER_APNS)))
+        match crate::disco::items(&self.inner, Jid::from(jid.clone()), Some(NS_COMMANDS)).await {
+            Ok(commands) => Ok(commands.items.iter().any(|i| i.node.as_deref() == Some(NODE_REGISTER_APNS))),
+            Err(error) if means_not_here(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Registers this device with `app_server`. Registering again with the same device id keeps
@@ -179,6 +193,18 @@ impl XmppAccount {
     }
 }
 
+/// An error answer that settles the question: the entity isn't there, doesn't do this, or won't
+/// tell us. Anything else (a timeout, a lost connection, a server error) may pass.
+fn means_not_here(error: &XmppError) -> bool {
+    matches!(
+        error,
+        XmppError::NotFound
+            | XmppError::Unsupported { .. }
+            | XmppError::Forbidden { .. }
+            | XmppError::InvalidInput { .. }
+    )
+}
+
 /// A value for a registration field: short, one line, no spaces.
 fn checked_value(value: &str) -> Result<&str> {
     let ok = !value.is_empty() && value.len() <= 128 && !value.chars().any(|c| c.is_whitespace() || c.is_control());
@@ -196,5 +222,17 @@ mod tests {
         assert!(checked_value("two words").is_err());
         assert!(checked_value("line\nbreak").is_err());
         assert!(checked_value(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn only_settled_answers_mean_no_app_server() {
+        assert!(means_not_here(&XmppError::NotFound));
+        assert!(means_not_here(&XmppError::Unsupported { feature: String::new() }));
+        assert!(means_not_here(&XmppError::Forbidden { message: String::new() }));
+        assert!(!means_not_here(&XmppError::Timeout));
+        assert!(!means_not_here(&XmppError::NotConnected));
+        assert!(!means_not_here(&XmppError::RateLimited));
+        assert!(!means_not_here(&XmppError::ServerUnreachable { message: String::new() }));
+        assert!(!means_not_here(&XmppError::other("internal-server-error")));
     }
 }

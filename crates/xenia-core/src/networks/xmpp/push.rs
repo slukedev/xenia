@@ -6,13 +6,17 @@
 //! which the gateway forwards as `account_id` like a Matrix push, so the notification extension
 //! opens the right account. Registering again on every launch is cheap: the app server keeps
 //! the node for the same device id and issues a new secret, which is enabled again. A server
-//! without an app server simply has no push; that's looked up once per server, not on every
-//! launch.
+//! without an app server simply has no push; that's looked up again a day later or when the
+//! device token changes, not on every launch, and only an answer counts (a server that couldn't
+//! be asked is asked again next time).
 
-use xenia_xmpp::{ApnsRegistration, BareJid, XmppAccount};
+use xenia_xmpp::{ApnsRegistration, BareJid, XmppAccount, XmppError};
 
-use super::state::{LocalState, PushState};
-use crate::{ids::AccountId, network::PushTarget};
+use super::{
+    convert,
+    state::{LocalState, NoPush, PushState},
+};
+use crate::{error::Result, ids::AccountId, network::PushTarget};
 
 /// The APNs topic (the app's bundle ID) and environment for a pusher app ID like
 /// "dev.xenia.matrix.ios.dev": builds from Xcode are sandbox, the others production.
@@ -25,39 +29,121 @@ pub(crate) fn apns_topic_and_environment(app_id: &str) -> (String, &'static str)
     (topic.to_owned(), environment)
 }
 
-/// Registers this device for the account's pushes. Returns whether the account has push.
+/// How long a server found without an app server is taken at its word before asking again.
+const NO_PUSH_RECHECK_SECS: i64 = 24 * 60 * 60;
+
+/// What a registration attempt learned.
+pub(crate) struct Registered {
+    /// Whether the server has an app server, when that was found out.
+    pub available: Option<bool>,
+    pub result: Result<()>,
+}
+
+/// Lets one registration or unregistration run at a time for an account. After every connect,
+/// after a refresh and when the app hands over its token, a registration starts; each one
+/// makes the app server issue a new secret, so two at once could leave the server enabled with
+/// the older secret, and wake-ups signed with the newer one would be refused.
+#[derive(Default)]
+pub(crate) struct Registrar {
+    /// What the current connection has registered.
+    done: tokio::sync::Mutex<Option<Done>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Done {
+    connection: u64,
+    token: String,
+    app_id: String,
+}
+
+impl Registrar {
+    /// Registers the newest target, read once it's this call's turn so a call that waited
+    /// doesn't register an older one. Skips it (`None`) when there's none, or when this
+    /// connection has registered the same token for the same app already.
+    pub(crate) async fn register<Fut>(
+        &self,
+        current: impl FnOnce() -> Option<(u64, PushTarget)>,
+        register: impl FnOnce(PushTarget) -> Fut,
+    ) -> Option<Registered>
+    where
+        Fut: Future<Output = Registered>,
+    {
+        let mut done = self.done.lock().await;
+        let (connection, target) = current()?;
+        let key = Done {
+            connection,
+            token: target.registration.push_key.to_ascii_lowercase(),
+            app_id: target.registration.app_id.clone(),
+        };
+        if done.as_ref() == Some(&key) {
+            return None;
+        }
+        let outcome = register(target).await;
+        *done = outcome.result.is_ok().then_some(key);
+        Some(outcome)
+    }
+
+    /// Unregisters, in turn with registrations.
+    pub(crate) async fn unregister(&self, unregister: impl Future<Output = ()>) {
+        let mut done = self.done.lock().await;
+        *done = None;
+        unregister.await;
+    }
+}
+
+/// Whether a server remembered without an app server should be asked again.
+fn should_look_again(no_push: Option<&NoPush>, domain: &str, token: &str, now: i64) -> bool {
+    let Some(no_push) = no_push else { return true };
+    no_push.domain != domain
+        || no_push.token != token
+        // A clock set back counts as expired too.
+        || !(0..NO_PUSH_RECHECK_SECS).contains(&now.saturating_sub(no_push.checked_at))
+}
+
+/// Registers this device for the account's pushes.
 pub(crate) async fn register(
     account: &XmppAccount,
     state: &LocalState,
     account_id: &AccountId,
     target: &PushTarget,
-) -> bool {
+) -> Registered {
     let domain = account.jid().domain().to_string();
+    let token = target.registration.push_key.to_ascii_lowercase();
     let saved = state.get();
     let known = saved.push.as_ref().and_then(|p| BareJid::new(&p.app_server).ok());
-    let app_server = match known {
-        Some(server) if account.is_apns_app_server(&server).await => Some(server),
-        _ if saved.no_push_on.as_deref() == Some(domain.as_str()) && saved.push.is_none() => None,
-        _ => match account.find_push_app_server().await {
-            Ok(found) => found,
-            Err(error) => {
-                tracing::info!("Couldn't look for an XMPP push server: {error}");
-                return saved.push.is_some();
-            }
+    let still_there = match known {
+        Some(server) => match account.is_apns_app_server(&server).await {
+            Ok(yes) => yes.then_some(server),
+            Err(error) => return failed(None, "Couldn't reach the XMPP push server", error),
         },
+        None => None,
     };
-    let Some(app_server) = app_server else {
-        state
-            .change(|s| {
-                s.push = None;
-                s.no_push_on = Some(domain);
-            })
-            .await;
-        return false;
+    let app_server = match still_there {
+        Some(server) => server,
+        None => {
+            let now = chrono::Utc::now().timestamp();
+            if saved.push.is_none() && !should_look_again(saved.no_push.as_ref(), &domain, &token, now) {
+                return Registered { available: Some(false), result: Ok(()) };
+            }
+            match account.find_push_app_server().await {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    let no_push = NoPush { domain, checked_at: now, token };
+                    state
+                        .change(|s| {
+                            s.push = None;
+                            s.no_push = Some(no_push);
+                        })
+                        .await;
+                    return Registered { available: Some(false), result: Ok(()) };
+                }
+                Err(error) => return failed(None, "Couldn't look for an XMPP push server", error),
+            }
+        }
     };
     let (topic, environment) = apns_topic_and_environment(&target.registration.app_id);
     let registration = ApnsRegistration {
-        token: target.registration.push_key.to_ascii_lowercase(),
+        token,
         // Already a random ID per account on this device.
         device_id: account_id.to_string(),
         topic: Some(topic),
@@ -66,18 +152,14 @@ pub(crate) async fn register(
     };
     let node = match account.register_apns(&app_server, &registration).await {
         Ok(node) => node,
-        Err(error) => {
-            tracing::warn!("The XMPP push server refused this device: {error}");
-            return true;
-        }
+        Err(error) => return failed(Some(true), "The XMPP push server refused this device", error),
     };
     if let Err(error) = account.enable_push(&node.jid, &node.node, node.secret.as_deref()).await {
-        tracing::warn!("The XMPP server didn't enable pushes: {error}");
-        return true;
+        return failed(Some(true), "The XMPP server didn't enable pushes", error);
     }
     state
         .change(|s| {
-            s.no_push_on = None;
+            s.no_push = None;
             s.push = Some(PushState {
                 app_server: app_server.to_string(),
                 service: node.jid.to_string(),
@@ -87,11 +169,17 @@ pub(crate) async fn register(
             });
         })
         .await;
-    true
+    Registered { available: Some(true), result: Ok(()) }
+}
+
+fn failed(available: Option<bool>, what: &str, error: XmppError) -> Registered {
+    // The caller warns with the error; this says which step it was.
+    tracing::info!("{what}: {error}");
+    Registered { available, result: Err(convert::error(error)) }
 }
 
 /// Stops this device's pushes: on the account's server, and at the app server.
-pub(crate) async fn unregister(account: &XmppAccount, state: &LocalState, _push_key: &str) {
+pub(crate) async fn unregister(account: &XmppAccount, state: &LocalState) {
     let Some(push) = state.get().push else { return };
     if let Ok(service) = BareJid::new(&push.service)
         && let Err(error) = account.disable_push(&service, Some(&push.node)).await
@@ -115,5 +203,101 @@ mod tests {
         assert_eq!(apns_topic_and_environment("dev.xenia.matrix.ios"), ("dev.xenia.matrix".into(), "production"));
         assert_eq!(apns_topic_and_environment("dev.xenia.matrix.ios.dev"), ("dev.xenia.matrix".into(), "sandbox"));
         assert_eq!(apns_topic_and_environment("dev.xenia.matrix.mac.dev"), ("dev.xenia.matrix".into(), "sandbox"));
+    }
+
+    #[test]
+    fn a_server_without_push_is_asked_again_after_a_day_or_a_new_token() {
+        let at = 1_700_000_000;
+        let no_push = NoPush { domain: "x.org".into(), checked_at: at, token: "aa".into() };
+        assert!(should_look_again(None, "x.org", "aa", at));
+        assert!(!should_look_again(Some(&no_push), "x.org", "aa", at));
+        assert!(!should_look_again(Some(&no_push), "x.org", "aa", at + NO_PUSH_RECHECK_SECS - 1));
+        assert!(should_look_again(Some(&no_push), "x.org", "aa", at + NO_PUSH_RECHECK_SECS));
+        assert!(should_look_again(Some(&no_push), "x.org", "bb", at), "a new token");
+        assert!(should_look_again(Some(&no_push), "y.org", "aa", at), "another server");
+        assert!(should_look_again(Some(&no_push), "x.org", "aa", at - 60), "the clock went back");
+    }
+
+    fn target(token: &str) -> PushTarget {
+        PushTarget {
+            registration: crate::push::PushRegistration {
+                push_key: token.into(),
+                app_id: "dev.xenia.matrix.ios".into(),
+                gateway_url: String::new(),
+                app_name: String::new(),
+                device_name: String::new(),
+                lang: String::new(),
+            },
+            account_id: AccountId::new_random(),
+            sets_badge: false,
+        }
+    }
+
+    /// Registrations started together (after a connect, on a refresh, from the app) run one
+    /// at a time, the last one registers the newest token, and nothing registers twice on the
+    /// same connection.
+    #[tokio::test(start_paused = true)]
+    async fn registrations_take_turns_and_end_with_the_newest_token() {
+        use std::sync::{Arc, Mutex};
+        use tokio::time::{Duration, sleep};
+
+        let registrar = Arc::new(Registrar::default());
+        let newest = Arc::new(Mutex::new(Some(target("aa"))));
+        let running = Arc::new(Mutex::new(0usize));
+        let registered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let attempt = || {
+            let (registrar, newest, running, registered) =
+                (Arc::clone(&registrar), Arc::clone(&newest), Arc::clone(&running), Arc::clone(&registered));
+            tokio::spawn(async move {
+                registrar
+                    .register(
+                        || Some((1, newest.lock().unwrap().clone()?)),
+                        |target| async move {
+                            *running.lock().unwrap() += 1;
+                            assert_eq!(*running.lock().unwrap(), 1, "two registrations at once");
+                            sleep(Duration::from_secs(1)).await;
+                            registered.lock().unwrap().push(target.registration.push_key);
+                            *running.lock().unwrap() -= 1;
+                            Registered { available: Some(true), result: Ok(()) }
+                        },
+                    )
+                    .await
+                    .is_some()
+            })
+        };
+        let first = attempt();
+        sleep(Duration::from_millis(10)).await;
+        // The app hands over a new token while the first registration runs; two more start.
+        *newest.lock().unwrap() = Some(target("bb"));
+        let (second, third) = (attempt(), attempt());
+        assert!(first.await.unwrap());
+        let ran = [second.await.unwrap(), third.await.unwrap()];
+        assert_eq!(ran.iter().filter(|r| **r).count(), 1, "the newest token registers once");
+        assert_eq!(*registered.lock().unwrap(), ["aa", "bb"]);
+
+        // Unregistering forgets it, so the same token registers again.
+        registrar.unregister(async {}).await;
+        assert!(attempt().await.unwrap());
+        // A new connection registers again too.
+        let again = registrar
+            .register(|| Some((2, target("bb"))), |_| async { Registered { available: Some(true), result: Ok(()) } })
+            .await;
+        assert!(again.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_registration_is_tried_again() {
+        let registrar = Registrar::default();
+        let failing = registrar
+            .register(
+                || Some((1, target("aa"))),
+                |_| async { Registered { available: None, result: Err(crate::error::XeniaError::ServerUnreachable) } },
+            )
+            .await;
+        assert!(failing.is_some_and(|r| r.result.is_err()));
+        let retried = registrar
+            .register(|| Some((1, target("aa"))), |_| async { Registered { available: Some(true), result: Ok(()) } })
+            .await;
+        assert!(retried.is_some());
     }
 }

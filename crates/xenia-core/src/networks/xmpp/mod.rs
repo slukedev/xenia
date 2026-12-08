@@ -43,7 +43,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -168,6 +168,9 @@ pub(crate) struct XmppNetwork {
     rooms_service: Arc<AtomicBool>,
     /// Where pushes go, once the app has said; registered after every connect.
     push_target: Arc<Mutex<Option<PushTarget>>>,
+    push_registrar: push::Registrar,
+    /// Counts connects, so a registration is known to be this connection's.
+    connects: AtomicU64,
     paused: AtomicBool,
 }
 
@@ -186,6 +189,8 @@ impl XmppNetwork {
             uploads: Arc::new(AtomicBool::new(true)),
             rooms_service: Arc::new(AtomicBool::new(true)),
             push_target: Arc::default(),
+            push_registrar: push::Registrar::default(),
+            connects: AtomicU64::new(0),
             paused: AtomicBool::new(false),
         })
     }
@@ -261,6 +266,7 @@ impl XmppNetwork {
                 network.events.on_connection_changed(connection_state(&current));
                 let connected = current.is_connected();
                 if connected && !was_connected {
+                    network.connects.fetch_add(1, Ordering::AcqRel);
                     let (network, account, state) = (Arc::clone(&network), account.clone(), Arc::clone(&state));
                     crate::runtime::spawn(async move { network.after_connect(&account, &state).await });
                 }
@@ -351,21 +357,39 @@ impl XmppNetwork {
         let name = account.fetch_nickname(&me).await.ok().flatten();
         let avatar = account.avatar(&me).await.ok().flatten().map(|a| a.hash);
         self.events.on_account_changed(Self::profile_of(account, name, avatar.as_deref()));
-        let target = self.push_target.locked().clone();
-        if let Some(target) = target {
-            self.register_push_now(account, state, &target).await;
+        if let Err(error) = self.register_push_now(account, state).await {
+            warn!("Couldn't register an XMPP account for push: {error}");
         }
     }
 
-    async fn register_push_now(&self, account: &XmppAccount, state: &LocalState, target: &PushTarget) {
-        let available = push::register(account, state, &self.id, target).await;
-        if self.push_available.swap(available, Ordering::AcqRel) != available {
+    /// Registers the app's push target, if it has given one, once per connection and token.
+    async fn register_push_now(&self, account: &XmppAccount, state: &LocalState) -> Result<()> {
+        let outcome = self
+            .push_registrar
+            .register(
+                || {
+                    let target = self.push_target.locked().clone()?;
+                    Some((self.connects.load(Ordering::Acquire), target))
+                },
+                |target| async move { push::register(account, state, &self.id, &target).await },
+            )
+            .await;
+        let Some(outcome) = outcome else { return Ok(()) };
+        if let Some(available) = outcome.available
+            && self.push_available.swap(available, Ordering::AcqRel) != available
+        {
             // The account's capabilities changed: the app hears it with the account.
             let me = account.jid().clone();
             let name = account.fetch_nickname(&me).await.ok().flatten();
             let avatar = account.avatar(&me).await.ok().flatten().map(|a| a.hash);
             self.events.on_account_changed(Self::profile_of(account, name, avatar.as_deref()));
         }
+        outcome.result
+    }
+
+    /// Stops this device's pushes for the account, in turn with registrations.
+    async fn unregister_push_now(&self, live: &Live) {
+        self.push_registrar.unregister(push::unregister(&live.account, &live.state)).await;
     }
 
     /// Opens the engine for an address in the account's folder.
@@ -513,10 +537,7 @@ impl NetworkAccount for Arc<XmppNetwork> {
     async fn sign_out(&self) {
         let live = self.live.write().await.take();
         if let Some(live) = live {
-            let target = self.push_target.locked().clone();
-            if let Some(target) = target {
-                push::unregister(&live.account, &live.state, &target.registration.push_key).await;
-            }
+            self.unregister_push_now(&live).await;
             live.lists.stop();
             if let Err(error) = live.account.clone().sign_out().await {
                 warn!("Couldn't remove an XMPP account's data: {error}");
@@ -1140,19 +1161,19 @@ impl NetworkAccount for Arc<XmppNetwork> {
     }
 
     async fn register_push(&self, target: PushTarget) -> Result<()> {
-        *self.push_target.locked() = Some(target.clone());
+        *self.push_target.locked() = Some(target);
         let live = self.live().await?;
         if live.account.connection_state().is_connected() {
-            self.register_push_now(&live.account, &live.state, &target).await;
+            return self.register_push_now(&live.account, &live.state).await;
         }
         // Otherwise it registers after the next connect.
         Ok(())
     }
 
-    async fn unregister_push(&self, push_key: String, _app_id: String) -> Result<()> {
+    async fn unregister_push(&self, _push_key: String, _app_id: String) -> Result<()> {
         *self.push_target.locked() = None;
         let live = self.live().await?;
-        push::unregister(&live.account, &live.state, &push_key).await;
+        self.unregister_push_now(&live).await;
         Ok(())
     }
 }

@@ -386,7 +386,7 @@ command (the APNs token in hex, a device id that's the account's ID, the bundle 
 secret the app server answered. The app server signs wake-ups for the same gateway's
 `/api/xmpp`, which forwards the label as `account_id`, exactly as a Matrix push names its
 account. Removing the account sends `unregister-push-apns`. A server without an app server has
-no push for that account (`capabilities.push` is false), and it's looked up once per server,
+no push for that account (`capabilities.push` is false), and it's looked up again a day after it was last missing, or when the device token changes,
 not on every launch.
 
 An XMPP push names no message. The extension's `fetch_new_messages` takes the account's session
