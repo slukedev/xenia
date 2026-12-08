@@ -2,7 +2,9 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use matrix_sdk::deserialized_responses::{DeviceLinkProblem, VerificationLevel, VerificationState};
 use matrix_sdk::ruma::{
+    OwnedUserId,
     events::{
         AnySyncTimelineEvent,
         poll::start::PollKind,
@@ -16,8 +18,8 @@ use matrix_sdk_ui::timeline::{
 };
 
 use super::{
-    MediaInfo, MessageContent, NoteLine, PollAnswer, Reaction, Reader, ReplyPreview, ReplyState, RunPosition, TextKind,
-    ThreadSummary, TimelineMessage, layout::Raw,
+    MediaInfo, MessageContent, NoteLine, PollAnswer, Reaction, Reader, ReplyPreview, ReplyState, RunPosition,
+    SenderTrust, TextKind, ThreadSummary, TimelineMessage, layout::Raw,
 };
 use crate::{
     content::{Actor, Summary, html_of, mentions_me, summarize, summarize_msg_like},
@@ -25,6 +27,16 @@ use crate::{
     models::SendState,
     text::{is_jumbo_emoji, mentions_in, parse_html, plain_blocks, plain_text},
 };
+
+/// The longest name shown for a person; longer ones are someone filling the screen.
+const MAX_NAME_CHARS: usize = 64;
+
+/// A sender's name as shown: no control, reordering or invisible characters, and their user ID
+/// beside it when someone else in the room goes by the same name.
+pub(crate) fn shown_name(profile: &matrix_sdk_ui::timeline::Profile, user_id: &str) -> Option<String> {
+    let name = profile.display_name.as_deref().and_then(|n| xenia_xmpp::limits::clean_line(n, MAX_NAME_CHARS))?;
+    Some(if profile.display_name_ambiguous { format!("{name} ({user_id})") } else { name })
+}
 
 /// Who's who in this room, for read receipts, reactions and typing.
 #[derive(Default, Clone)]
@@ -48,7 +60,7 @@ impl People {
         for item in items {
             if let Some(event) = item.as_event()
                 && let TimelineDetails::Ready(profile) = event.sender_profile()
-                && let Some(name) = profile.display_name.clone().filter(|n| !n.trim().is_empty())
+                && let Some(name) = shown_name(profile, event.sender().as_str())
             {
                 self.names
                     .insert(event.sender().to_string(), (name, profile.avatar_url.as_ref().map(|a| a.to_string())));
@@ -64,6 +76,8 @@ pub(crate) struct Context<'a> {
     pub people: &'a People,
     pub pinned: &'a [String],
     pub can_redact_others: bool,
+    /// The room is end-to-end encrypted: someone's unencrypted message there stands out.
+    pub room_encrypted: bool,
 }
 
 /// The row an item becomes, before layout. `None` for items that aren't shown (date dividers,
@@ -81,7 +95,7 @@ pub(crate) fn raw_row(item: &TimelineItem, cx: &Context<'_>) -> Option<Raw> {
 fn sender_profile(event: &EventTimelineItem) -> (String, Option<String>) {
     match event.sender_profile() {
         TimelineDetails::Ready(p) => (
-            p.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| event.sender().to_string()),
+            shown_name(p, event.sender().as_str()).unwrap_or_else(|| event.sender().to_string()),
             p.avatar_url.as_ref().map(|a| a.to_string()),
         ),
         _ => (event.sender().to_string(), None),
@@ -119,8 +133,8 @@ fn event_row(id: String, event: &EventTimelineItem, cx: &Context<'_>) -> Option<
             || mentions_me(content, cx.me, cx.my_name)
             || matches!(&content_row, MessageContent::Text { blocks, .. } if mentions_in(blocks).iter().any(|u| u == cx.me)));
 
-    let reactions = msg
-        .reactions
+    let reactions = event
+        .reactions()
         .iter()
         .map(|(key, senders)| Reaction {
             key: key.clone(),
@@ -158,6 +172,11 @@ fn event_row(id: String, event: &EventTimelineItem, cx: &Context<'_>) -> Option<
         is_edited,
         mentions_me,
         send_state,
+        sender_trust: match event.encryption_info() {
+            _ if content.is_unable_to_decrypt() => SenderTrust::NotApplicable,
+            None if cx.room_encrypted && !event.is_own() => SenderTrust::NotEncrypted,
+            info => sender_trust(info.map(|info| &info.verification_state)),
+        },
         reactions,
         reply: msg.in_reply_to.as_ref().map(|r| reply_preview(r, cx)),
         thread: thread_summary(msg, event.event_id().map(|e| e.as_str()), cx),
@@ -168,6 +187,23 @@ fn event_row(id: String, event: &EventTimelineItem, cx: &Context<'_>) -> Option<
         seen: None,
         is_highlighted: false,
     })))
+}
+
+/// How far the device that sent an event is trusted, from what the SDK recorded when decrypting
+/// it. Unencrypted events and local echoes have no encryption info.
+pub(crate) fn sender_trust(state: Option<&VerificationState>) -> SenderTrust {
+    match state {
+        None => SenderTrust::NotApplicable,
+        Some(VerificationState::Verified) => SenderTrust::Verified,
+        Some(VerificationState::Unverified(level)) => match level {
+            VerificationLevel::UnverifiedIdentity | VerificationLevel::None(DeviceLinkProblem::InsecureSource) => {
+                SenderTrust::Trusted
+            }
+            VerificationLevel::UnsignedDevice => SenderTrust::Unverified,
+            VerificationLevel::VerificationViolation | VerificationLevel::MismatchedSender => SenderTrust::Untrusted,
+            VerificationLevel::None(DeviceLinkProblem::MissingDevice) => SenderTrust::Unknown,
+        },
+    }
 }
 
 fn event_plays_as_gif(raw: &RawJson<AnySyncTimelineEvent>) -> bool {
@@ -317,7 +353,7 @@ struct PollTally<'a> {
     is_disclosed: bool,
     max_selections: u64,
     answers: &'a [(&'a str, &'a str)],
-    votes: &'a HashMap<String, Vec<String>>,
+    votes: &'a HashMap<String, Vec<OwnedUserId>>,
     is_ended: bool,
 }
 
@@ -325,7 +361,7 @@ impl PollTally<'_> {
     fn content(&self, me: &str, is_own: bool, people: &People) -> MessageContent {
         let count = |id: &str| self.votes.get(id).map_or(0, Vec::len) as u32;
         let most = self.answers.iter().map(|(id, _)| count(id)).max().unwrap_or(0);
-        let mut voters: Vec<&String> = self.votes.values().flatten().collect();
+        let mut voters: Vec<&OwnedUserId> = self.votes.values().flatten().collect();
         voters.sort_unstable();
         voters.dedup();
         MessageContent::Poll {
@@ -337,11 +373,11 @@ impl PollTally<'_> {
                     id: (*id).to_owned(),
                     text: (*text).to_owned(),
                     votes: count(id),
-                    is_mine: self.votes.get(*id).is_some_and(|v| v.iter().any(|u| u == me)),
+                    is_mine: self.votes.get(*id).is_some_and(|v| v.iter().any(|u| u.as_str() == me)),
                     voters: self
                         .votes
                         .get(*id)
-                        .map(|v| v.iter().map(|u| people.reader(u)).collect())
+                        .map(|v| v.iter().map(|u| people.reader(u.as_str())).collect())
                         .unwrap_or_default(),
                     is_winner: self.is_ended && most > 0 && count(id) == most,
                 })
@@ -376,7 +412,7 @@ fn reply_preview(reply: &InReplyToDetails, cx: &Context<'_>) -> ReplyPreview {
     match &reply.event {
         TimelineDetails::Ready(embedded) => {
             let name = match &embedded.sender_profile {
-                TimelineDetails::Ready(p) => p.display_name.clone().filter(|n| !n.trim().is_empty()),
+                TimelineDetails::Ready(p) => shown_name(p, embedded.sender.as_str()),
                 _ => None,
             }
             .unwrap_or_else(|| cx.people.name(embedded.sender.as_str()));
@@ -423,9 +459,7 @@ fn thread_summary(msg: &MsgLikeContent, root: Option<&str>, cx: &Context<'_>) ->
         _ => None,
     };
     let latest_name = latest.map(|e| match &e.sender_profile {
-        TimelineDetails::Ready(p) => {
-            p.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| e.sender.to_string())
-        }
+        TimelineDetails::Ready(p) => shown_name(p, e.sender.as_str()).unwrap_or_else(|| e.sender.to_string()),
         _ => cx.people.name(e.sender.as_str()),
     });
     let latest_body = latest.and_then(|e| {
@@ -460,6 +494,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn profile(name: &str, ambiguous: bool) -> matrix_sdk_ui::timeline::Profile {
+        matrix_sdk_ui::timeline::Profile {
+            display_name: Some(name.to_owned()),
+            display_name_ambiguous: ambiguous,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_name_loses_its_reordering_and_invisible_characters() {
+        assert_eq!(shown_name(&profile("Al\u{202E}ice\u{200B}", false), "@a:x").as_deref(), Some("Alice"));
+        assert_eq!(shown_name(&profile("\u{200B} ", false), "@a:x"), None);
+    }
+
+    #[test]
+    fn a_name_someone_else_shares_shows_the_user_id() {
+        assert_eq!(
+            shown_name(&profile("Alice", true), "@alice:evil.example").as_deref(),
+            Some("Alice (@alice:evil.example)")
+        );
+    }
 
     #[test]
     fn bridged_gifs_play_as_gifs_and_other_videos_do_not() {
@@ -498,10 +554,23 @@ mod tests {
         assert!(!event_plays_as_gif(&event(json!({ "msgtype": "m.video", "body": "", "url": "mxc://x/y" }))));
     }
 
+    #[test]
+    fn matrix_trust_warns_where_element_does() {
+        let unverified = |level| sender_trust(Some(&VerificationState::Unverified(level)));
+        assert_eq!(sender_trust(None), SenderTrust::NotApplicable);
+        assert_eq!(sender_trust(Some(&VerificationState::Verified)), SenderTrust::Verified);
+        assert_eq!(unverified(VerificationLevel::UnverifiedIdentity), SenderTrust::Trusted);
+        assert_eq!(unverified(VerificationLevel::None(DeviceLinkProblem::InsecureSource)), SenderTrust::Trusted);
+        assert_eq!(unverified(VerificationLevel::UnsignedDevice), SenderTrust::Unverified);
+        assert_eq!(unverified(VerificationLevel::VerificationViolation), SenderTrust::Untrusted);
+        assert_eq!(unverified(VerificationLevel::MismatchedSender), SenderTrust::Untrusted);
+        assert_eq!(unverified(VerificationLevel::None(DeviceLinkProblem::MissingDevice)), SenderTrust::Unknown);
+    }
+
     fn poll(votes: &[(&str, &[&str])], is_ended: bool, is_own: bool) -> (Vec<PollAnswer>, u32, bool) {
-        let votes: HashMap<String, Vec<String>> = votes
+        let votes: HashMap<String, Vec<OwnedUserId>> = votes
             .iter()
-            .map(|(id, users)| ((*id).to_owned(), users.iter().map(|u| (*u).to_owned()).collect()))
+            .map(|(id, users)| ((*id).to_owned(), users.iter().map(|u| u.parse().unwrap()).collect()))
             .collect();
         let tally = PollTally {
             question: "Lunch?",

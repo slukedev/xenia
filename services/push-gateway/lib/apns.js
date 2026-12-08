@@ -2,7 +2,7 @@
 import { connect } from 'node:http2';
 import { createPrivateKey, sign } from 'node:crypto';
 
-const HOSTS = {
+export const HOSTS = {
   production: 'https://api.push.apple.com',
   sandbox: 'https://api.sandbox.push.apple.com',
 };
@@ -14,11 +14,18 @@ const DEFAULT_TEAM_ID = 'W3Y3Z7CJH2';
  *  Pinning `iat` to the start of a 30-minute window gives every warm instance the same lifetime. */
 const TOKEN_WINDOW_SECONDS = 30 * 60;
 
+/** How long one push may take. A push Apple calls a bad token is tried once more in the other
+ *  environment, within each endpoint's DELIVERY_BUDGET_MS, so a Matrix push answers well within
+ *  its function's 15 seconds and an XMPP wake-up within Quark's 10. */
+export const TIMEOUT_MS = 4_500;
+
 const base64url = (value) => Buffer.from(value).toString('base64url');
+
+const windowStart = (now) => Math.floor(now / 1000 / TOKEN_WINDOW_SECONDS) * TOKEN_WINDOW_SECONDS;
 
 /** A provider token (ES256 JWT) for the key, issued at the start of the current window. */
 export function providerToken({ keyID, teamID, key }, now = Date.now()) {
-  const iat = Math.floor(now / 1000 / TOKEN_WINDOW_SECONDS) * TOKEN_WINDOW_SECONDS;
+  const iat = windowStart(now);
   const header = base64url(JSON.stringify({ alg: 'ES256', kid: keyID }));
   const claims = base64url(JSON.stringify({ iss: teamID, iat }));
   const signature = sign('sha256', Buffer.from(`${header}.${claims}`), { key, dsaEncoding: 'ieee-p1363' });
@@ -37,6 +44,20 @@ export function credentialsFromEnvironment(env = process.env) {
 }
 
 let cachedToken;
+
+/** The provider token for now, signed once per window rather than once per push. */
+export function currentToken(credentials, now = Date.now()) {
+  if (cachedToken?.credentials !== credentials || cachedToken.iat !== windowStart(now)) {
+    cachedToken = { credentials, ...providerToken(credentials, now) };
+  }
+  return cachedToken.token;
+}
+
+/** The `apns-expiration` header for a push worth delivering for `seconds` from now. */
+export function expiresIn(seconds, now = Date.now()) {
+  return String(Math.floor(now / 1000) + seconds);
+}
+
 const sessions = new Map();
 
 function session(environment) {
@@ -62,10 +83,8 @@ function discard(environment, connection) {
 }
 
 /** Sends one request from `apnsRequest`. Resolves to APNs's status and its reason, if any. */
-export function send(request, credentials, timeoutMs = 10_000) {
-  if (!cachedToken || cachedToken.iat !== providerToken(credentials).iat) {
-    cachedToken = providerToken(credentials);
-  }
+export function send(request, credentials, timeoutMs = TIMEOUT_MS) {
+  const token = currentToken(credentials);
   const connection = session(request.environment);
   // A warm function instance keeps the connection open between pushes, but only a push in
   // flight should keep the process alive.
@@ -82,7 +101,7 @@ export function send(request, credentials, timeoutMs = 10_000) {
     const stream = connection.request({
       ':method': 'POST',
       ':path': `/3/device/${request.token}`,
-      authorization: `bearer ${cachedToken.token}`,
+      authorization: `bearer ${token}`,
       'content-type': 'application/json',
       ...request.headers,
     });
@@ -91,7 +110,8 @@ export function send(request, credentials, timeoutMs = 10_000) {
     let timedOut = false;
     const startedAt = Date.now();
     stream.setEncoding('utf8');
-    stream.setTimeout(timeoutMs, () => { timedOut = true; stream.close(); });
+    // Destroyed rather than closed: a stream still waiting for its connection never closes.
+    stream.setTimeout(timeoutMs, () => { timedOut = true; stream.destroy(); });
     stream.on('response', (headers) => {
       status = headers[':status'];
       connection.lastAnswerAt = Date.now();

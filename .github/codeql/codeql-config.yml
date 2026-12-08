@@ -1,0 +1,13 @@
+# What CodeQL reviews: the code we ship. Vendored crates are reviewed upstream, and tests,
+# examples and dev scripts never reach the apps or the push gateway.
+name: Xenia CodeQL config
+
+paths-ignore:
+  - third_party/**
+  - '**/tests/**'
+  # Test modules kept in their own file next to the code (`mod tests;`).
+  - crates/**/tests.rs
+  # Starts Quark servers for tests; only built with the `testkit` feature, never in the apps.
+  - crates/xenia-xmpp/src/testkit.rs
+  - crates/*/examples/**
+  - scripts/dev/**

@@ -3,38 +3,45 @@ import SwiftUI
 
 /// Details: who or what this is, how it notifies, the people in it, and leaving.
 struct ConversationInfoView: View {
-    let roomID: String
+    let ref: ConversationRef
     var openThreads: () -> Void = {}
     /// Opens search within this conversation.
     var openSearch: () -> Void = {}
+    /// Lists my mentions here, when the conversation's own Mentions button is turned off.
+    var openMentions: () -> Void = {}
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var members: [Member] = []
     @State private var loadingMembers = true
-    @State private var leaving: RoomSummary?
+    @State private var leaving: ConversationSummary?
     @State private var showingAllMembers = false
     @State private var addingPeople = false
     @State private var trust: PersonTrust?
     @State private var isBlocked = false
     @State private var confirmingBlock = false
+    @State private var renaming = false
+    @State private var newName = ""
     @State private var error: String?
 
     var body: some View {
-        if let room = model.room(roomID) {
+        if let room = model.conversation(ref) {
             content(room)
         } else {
             ContentUnavailableView("Conversation Unavailable", systemImage: "bubble.left.and.exclamationmark.bubble.right")
         }
     }
 
-    private func content(_ room: RoomSummary) -> some View {
+    private func content(_ room: ConversationSummary) -> some View {
         let actions = RoomActions(model: model)
+        let account = model.account(ref.accountId)
+        let can = account?.capabilities
+        let encryption = model.encryptionState(ref) ?? room.encryption
         let shownMembers = showingAllMembers ? members : Array(members.prefix(8))
         return Form {
             Section {
                 VStack(spacing: Theme.Spacing.s) {
-                    AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: Theme.Metrics.detailAvatar, isRoom: room.isRoom)
+                    AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: Theme.Metrics.detailAvatar, isRoom: room.isRoom, account: ref.accountId)
                     Text(room.name)
                         .font(.title2.bold())
                         .multilineTextAlignment(.center)
@@ -43,7 +50,7 @@ struct ConversationInfoView: View {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .textSelection(.enabled)
-                    QuickActions(room: room, search: openSearch, threads: openThreads)
+                    QuickActions(room: room, search: openSearch, threads: openThreads, mentions: openMentions)
                         .padding(.top, Theme.Spacing.s)
                 }
                 .frame(maxWidth: .infinity)
@@ -59,31 +66,49 @@ struct ConversationInfoView: View {
                 }
             }
 
-            Section {
-                Picker(selection: Binding(get: { actions.notificationMode(room) }, set: { actions.setMode(room, $0) })) {
-                    Text("All Messages").tag(NotificationMode.allMessages)
-                    Text("Mentions Only").tag(NotificationMode.mentionsOnly)
-                    Text("Mute").tag(NotificationMode.mute)
-                } label: {
-                    Label("Notifications", systemImage: room.isMuted ? "bell.slash" : "bell")
-                        .contentTransition(.symbolEffect(.replace))
+            if can?.groupSettings == true, !room.isInvite, !room.isDm || room.renamesOnlyForMe {
+                Section {
+                    Button {
+                        newName = room.name
+                        renaming = true
+                    } label: {
+                        Label(Copy.renameEllipsis, systemImage: "pencil")
+                    }
+                } footer: {
+                    if room.renamesOnlyForMe { Text(Copy.renamesOnlyForYou) }
                 }
-            } footer: {
-                Text(notificationFooter(room, mode: actions.notificationMode(room)))
+                .infoRowButtons()
+            }
+
+            if can?.notificationModes == true {
+                Section {
+                    Picker(selection: Binding(get: { actions.notificationMode(room) }, set: { actions.setMode(room, $0) })) {
+                        Text("All Messages").tag(NotificationMode.allMessages)
+                        Text("Mentions Only").tag(NotificationMode.mentionsOnly)
+                        Text("Mute").tag(NotificationMode.mute)
+                    } label: {
+                        Label("Notifications", systemImage: model.shown(room).isMuted ? "bell.slash" : "bell")
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                } footer: {
+                    Text(notificationFooter(room, mode: actions.notificationMode(room)))
+                }
             }
 
             if !room.isDm {
                 Section {
-                    Button {
-                        #if os(macOS)
-                        // A sheet belongs to the window, not to the Details popover.
-                        dismiss()
-                        model.navigation.sheet = .addPeople(roomID: roomID)
-                        #else
-                        addingPeople = true
-                        #endif
-                    } label: {
-                        Label("Add People…", systemImage: "person.badge.plus")
+                    if can?.invites == true {
+                        Button {
+                            #if os(macOS)
+                            // A sheet belongs to the window, not to the Details popover.
+                            dismiss()
+                            model.navigation.sheet = .addPeople(ref)
+                            #else
+                            addingPeople = true
+                            #endif
+                        } label: {
+                            Label("Add People…", systemImage: "person.badge.plus")
+                        }
                     }
                     ForEach(shownMembers, id: \.userId) { member in
                         MemberRow(member: member)
@@ -103,31 +128,41 @@ struct ConversationInfoView: View {
             }
 
             Section {
-                if room.isEncrypted {
-                    Label("End-to-end encrypted", systemImage: "lock.fill")
-                        .foregroundStyle(.secondary)
+                if case .encrypted(let method) = encryption {
+                    LabeledContent {
+                        Text(EncryptionCopy.protocolName(method))
+                    } label: {
+                        Label(AccountsCopy.encrypted, systemImage: "lock.fill")
+                    }
+                    .foregroundStyle(.secondary)
                     if room.isDm, let userID = room.dmUserId, let trust, trust != .unknown {
                         TrustRow(name: room.name, trust: trust) {
                             #if os(macOS)
                             dismiss()
                             #endif
-                            model.verify(.person(userID: userID, name: firstName(name: room.name)))
+                            model.verify(.person(userID: userID, name: firstName(name: room.name)), account: ref.accountId)
                         }
                     }
                 } else {
-                    Label("Not end-to-end encrypted", systemImage: "lock.open")
-                        .foregroundStyle(.secondary)
+                    Label(AccountsCopy.notEncrypted, systemImage: EncryptionLock.notEncryptedSymbol)
+                        .foregroundStyle(.orange)
                 }
                 if let alias = room.alias {
                     LabeledContent("Address") {
                         Text(alias).textSelection(.enabled)
                     }
                 }
+                if model.hasSeveralAccounts, let account {
+                    LabeledContent(AccountsCopy.sentFrom) {
+                        Label(account.displayTitle, systemImage: account.symbolName)
+                            .foregroundStyle(account.tint)
+                    }
+                }
             }
             .infoRowButtons()
 
             Section {
-                if room.isDm, let userID = room.dmUserId {
+                if room.isDm, can?.blocking == true, let userID = room.dmUserId {
                     if isBlocked {
                         Button {
                             setBlocked(false, userID: userID)
@@ -158,27 +193,35 @@ struct ConversationInfoView: View {
             .infoRowButtons()
         }
         .formStyle(.grouped)
+        .environment(\.accountID, ref.accountId)
         .navigationTitle(room.isDm ? "Details" : "Room Details")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .task(id: roomID) {
+        .task(id: ref) {
             if room.isDm, let userID = room.dmUserId {
-                isBlocked = await model.client.blockedUserIds().contains(userID)
-                if room.isEncrypted { trust = await model.client.personTrust(userId: userID) }
+                if can?.blocking == true { isBlocked = await model.messenger.blockedUserIds(accountId: ref.accountId).contains(userID) }
+                if room.isEncrypted, let matrix = model.matrix(ref.accountId) { trust = await matrix.personTrust(userId: userID) }
             }
-            members = (try? await model.client.members(roomId: roomID)) ?? []
+            members = (try? await model.messenger.members(conversation: ref)) ?? []
             loadingMembers = false
         }
         .onChange(of: model.verification?.state) { _, state in
             // A verification with this person just finished: show it here.
             if case .done = state, room.isDm, let userID = room.dmUserId {
-                Task { trust = await model.client.personTrust(userId: userID) }
+                if let matrix = model.matrix(ref.accountId) { Task { trust = await matrix.personTrust(userId: userID) } }
             }
+        }
+        .alert(Copy.renameTitle, isPresented: $renaming) {
+            TextField(Copy.renamePlaceholder, text: $newName)
+            Button("Cancel", role: .cancel) {}
+            Button(Copy.rename) { rename(to: newName) }
+        } message: {
+            if room.renamesOnlyForMe { Text(Copy.renamesOnlyForYou) }
         }
         .errorAlert("Something Went Wrong", message: $error)
         .sheet(isPresented: $addingPeople, onDismiss: reloadMembers) {
-            NewConversationView(mode: .invite(roomID: roomID))
+            NewConversationView(mode: .invite(ref), account: ref.accountId)
         }
         .leaveConfirmation($leaving) { dismiss() }
     }
@@ -186,9 +229,25 @@ struct ConversationInfoView: View {
     private func setBlocked(_ blocked: Bool, userID: String) {
         Task {
             do {
-                if blocked { try await model.client.block(userId: userID) } else { try await model.client.unblock(userId: userID) }
+                if blocked {
+                    try await model.messenger.block(accountId: ref.accountId, userId: userID)
+                } else {
+                    try await model.messenger.unblock(accountId: ref.accountId, userId: userID)
+                }
                 withAnimation(Theme.Motion.row) { isBlocked = blocked }
-                model.blockedCount = nil
+                model.blockedCounts[ref.accountId] = nil
+            } catch {
+                self.error = Copy.error(error)
+            }
+        }
+    }
+
+    private func rename(to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != model.conversation(ref)?.name else { return }
+        Task {
+            do {
+                try await model.messenger.setConversationName(conversation: ref, name: trimmed)
             } catch {
                 self.error = Copy.error(error)
             }
@@ -196,17 +255,17 @@ struct ConversationInfoView: View {
     }
 
     private func reloadMembers() {
-        Task { members = (try? await model.client.members(roomId: roomID)) ?? members }
+        Task { members = (try? await model.messenger.members(conversation: ref)) ?? members }
     }
 
-    private func subtitle(_ room: RoomSummary) -> String {
+    private func subtitle(_ room: ConversationSummary) -> String {
         if room.isDm { return room.dmUserId ?? "" }
         var parts = [String(inflecting: "^[\(room.memberCount) member](inflect: true)")]
         if room.isPublic { parts.append(String(localized: "Public")) }
         return parts.joined(separator: " · ")
     }
 
-    private func notificationFooter(_ room: RoomSummary, mode: NotificationMode) -> String {
+    private func notificationFooter(_ room: ConversationSummary, mode: NotificationMode) -> String {
         switch mode {
         case .allMessages:
             String(localized: "You’re notified of every new message.")
@@ -273,28 +332,43 @@ private struct TrustRow: View {
 }
 
 /// The row of quick actions under a conversation's name, as Contacts and Messages set them:
-/// Search, Threads, Mute and Pin, each a symbol over a word.
+/// Search, Threads, Mute and Pin (and Mentions, when its button is off), each a symbol over a word.
 private struct QuickActions: View {
-    let room: RoomSummary
+    let room: ConversationSummary
     let search: () -> Void
     let threads: () -> Void
+    let mentions: () -> Void
     @Environment(AppModel.self) private var model
 
     var body: some View {
         let actions = RoomActions(model: model)
+        let can = actions.can(room)
+        let shown = model.shown(room)
         HStack(spacing: Theme.Spacing.s) {
-            QuickActionButton(title: "Search", systemImage: "magnifyingglass", action: search)
-            QuickActionButton(title: "Threads", systemImage: "bubble.left.and.text.bubble.right", action: threads)
-            QuickActionButton(
-                title: room.isMuted ? "Unmute" : "Mute",
-                systemImage: room.isMuted ? "bell.slash.fill" : "bell.fill",
-                isOn: room.isMuted
-            ) { actions.toggleMute(room) }
-            QuickActionButton(
-                title: room.isFavourite ? "Unpin" : "Pin",
-                systemImage: room.isFavourite ? "pin.fill" : "pin",
-                isOn: room.isFavourite
-            ) { actions.toggleFavourite(room) }
+            if can?.messageSearch == true {
+                QuickActionButton(title: "Search", systemImage: "magnifyingglass", action: search)
+            }
+            if can?.threads == true {
+                QuickActionButton(title: "Threads", systemImage: "bubble.left.and.text.bubble.right", action: threads)
+            }
+            // Here only when the conversation's own button is off, so it's always reachable.
+            if can?.mentionsList == true, room.hasMentionsList, !model.preferences.showsMentionsButton {
+                QuickActionButton(title: "Mentions", systemImage: "at", action: mentions)
+            }
+            if can?.notificationModes == true {
+                QuickActionButton(
+                    title: shown.isMuted ? "Unmute" : "Mute",
+                    systemImage: shown.isMuted ? "bell.slash.fill" : "bell.fill",
+                    isOn: shown.isMuted
+                ) { actions.toggleMute(room) }
+            }
+            if can?.pins == true {
+                QuickActionButton(
+                    title: shown.isPinned ? "Unpin" : "Pin",
+                    systemImage: shown.isPinned ? "pin.fill" : "pin",
+                    isOn: shown.isPinned
+                ) { actions.togglePinned(room) }
+            }
         }
         .frame(maxWidth: 380)
     }

@@ -121,8 +121,7 @@ targets:
         platformFilter: iOS
         embed: true
         codeSign: true
-      - target: XeniaShare
-        platformFilter: iOS
+      - target: XeniaShare_${platform}
         embed: true
         codeSign: true
     settings:
@@ -167,12 +166,15 @@ targets:
           - "Info.plist"
       - Shared/App/NotificationContent.swift
       - Shared/App/NotificationExtras.swift
+      - Shared/App/ConversationKey.swift
       - Shared/App/AppEnvironment.swift
+      - Shared/App/CoreLog.swift
       - Shared/Copy/Copy.swift
       - Shared/Copy/Inflect.swift
       - Shared/Platform/AppGroup.swift
       - Shared/Platform/KeychainStore.swift
       - Shared/Platform/FileSecretStore.swift
+      - Shared/Platform/SrvLookup.swift
       - Privacy/PrivacyInfo.xcprivacy
     dependencies:
       - target: XeniaCore_${platform}
@@ -213,11 +215,15 @@ targets:
           - "*.entitlements"
           - "Info.plist"
       - Shared/App/NotificationContent.swift
+      - Shared/App/ConversationKey.swift
       - Shared/App/AppEnvironment.swift
+      - Shared/App/CoreLog.swift
       - Shared/Copy/Copy.swift
       - Shared/Copy/Inflect.swift
       - Shared/Platform/AppGroup.swift
       - Shared/Platform/KeychainStore.swift
+      - Shared/Platform/SrvLookup.swift
+      - Shared/Platform/OutboxSignal.swift
       - Shared/Design/Theme.swift
       - Shared/Design/SystemColors.swift
       - Shared/Design/PersonColor.swift
@@ -245,31 +251,38 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         APPLICATION_EXTENSION_API_ONLY: YES
 
-  # The share sheet (iPhone): sends text, links, photos, videos and files to a conversation.
-  # Opens the session like the notification extensions, without syncing.
+  # The share sheet (iPhone) and Share menu (Mac): sends text, links, photos, videos and files
+  # to a conversation. Opens the session like the notification extensions, without syncing.
   XeniaShare:
     type: app-extension
-    platform: iOS
+    platform: [iOS, macOS]
     sources:
       - path: ShareExtension
         excludes:
           - "*.entitlements"
           - "Info.plist"
       - Shared/App/AppEnvironment.swift
+      - Shared/App/CoreLog.swift
+      - Shared/App/ConversationKey.swift
       - Shared/Copy/Copy.swift
       - Shared/Copy/Inflect.swift
       - Shared/Copy/ShareCopy.swift
       - Shared/Platform/AppGroup.swift
       - Shared/Platform/KeychainStore.swift
+      - Shared/Platform/FileSecretStore.swift
+      - Shared/Platform/SrvLookup.swift
+      - Shared/Platform/OutboxSignal.swift
       - Shared/Design/Theme.swift
       - Shared/Design/SystemColors.swift
       - Shared/Design/PersonColor.swift
       - Shared/Conversation/AttachmentMaker.swift
       - Shared/Conversation/PickedMedia.swift
       - Shared/Media/BlurHash.swift
+      - Shared/Platform/PlatformImage.swift
+      - Shared/App/ShareTargetCache.swift
       - Privacy/PrivacyInfo.xcprivacy
     dependencies:
-      - target: XeniaCore_iOS
+      - target: XeniaCore_${platform}
         link: true
         embed: false
     settings:
@@ -279,6 +292,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(XENIA_BUNDLE_ID).share
         INFOPLIST_FILE: ShareExtension/Info.plist
         CODE_SIGN_ENTITLEMENTS: ShareExtension/XeniaShare.entitlements
+        CODE_SIGN_ENTITLEMENTS[sdk=macosx*]: ShareExtension/XeniaShare-macOS.entitlements
+        # Notarization needs it on every executable the Mac app carries.
+        ENABLE_HARDENED_RUNTIME: YES
         SWIFT_VERSION: "6.0"
         # A SwiftUI sheet: its model and views live on the main actor, as in the app.
         SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
@@ -286,8 +302,14 @@ targets:
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/XeniaCore/Generated/include
         OTHER_SWIFT_FLAGS: -Xcc -fmodule-map-file=$(SRCROOT)/XeniaCore/Generated/include/module.modulemap
         OTHER_LDFLAGS: $(inherited) $(XENIA_CORE_LIB) -framework Security -framework SystemConfiguration
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY[sdk=iphone*]: "1"
         APPLICATION_EXTENSION_API_ONLY: YES
+      configs:
+        Debug:
+          # Signed to run locally like the Mac app, so without the group: it finds no session.
+          CODE_SIGN_ENTITLEMENTS[sdk=macosx*]: ShareExtension/XeniaShare-macOS-Debug.entitlements
+          CODE_SIGN_IDENTITY[sdk=macosx*]: "-"
+          DEVELOPMENT_TEAM[sdk=macosx*]: ""
 
   XeniaTests:
     type: bundle.unit-test
@@ -337,6 +359,8 @@ schemes:
       config: Debug
     test:
       config: Debug
+      commandLineArguments:
+        "-XeniaTesting": true
       targets:
         - XeniaTests
     archive:
@@ -350,6 +374,8 @@ schemes:
       config: Debug
     test:
       config: Debug
+      commandLineArguments:
+        "-XeniaTesting": true
       targets:
         - XeniaTests_iOS
     archive:

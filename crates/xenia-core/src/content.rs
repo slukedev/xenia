@@ -238,7 +238,9 @@ pub(crate) fn picture_of(content: &TimelineItemContent) -> Option<String> {
         MessageType::Image(image) => {
             let info = image.info.as_deref();
             if let Some(thumbnail) = info.and_then(|i| i.thumbnail_source.as_ref()) {
-                return Some(crate::media::source_handle(thumbnail));
+                let claimed = info.and_then(|i| i.thumbnail_info.as_deref()).and_then(|t| t.size);
+                let fits = claimed.is_none_or(|size| u64::from(size) <= LARGEST_WHOLE_PHOTO);
+                return fits.then(|| crate::media::source_handle(thumbnail));
             }
             // The server scales unencrypted photos itself.
             let fits = matches!(image.source, MediaSource::Plain(_))

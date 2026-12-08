@@ -104,18 +104,20 @@ struct TapbackCluster: View {
         }
     }
 
-    /// One reaction: the emoji in a round bubble, blue when it's mine, ringed in the background so
+    /// One reaction: the emoji in a round bubble, in my bubbles' color when it's mine, ringed in the background so
     /// it stands clear of the message under it.
     private struct Badge: View {
         let emoji: String
         let isMine: Bool
         let size: CGFloat
 
+        @Environment(\.conversationContext) private var context
+
         var body: some View {
             Text(emoji)
                 .font(.system(size: size * 0.52))
                 .frame(width: size, height: size)
-                .background(isMine ? Color.ownBubble : Color.incomingBubble, in: .circle)
+                .background(isMine ? context.ownBubble.fillColor : Color.incomingBubble, in: .circle)
                 .background(Circle().fill(.background).padding(-2))
         }
     }

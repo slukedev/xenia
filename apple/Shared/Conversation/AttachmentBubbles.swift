@@ -43,7 +43,7 @@ struct FileBubbleContent: View {
                             .truncationMode(.middle)
                         Text(failed ? Self.failedText : detail)
                             .font(.caption)
-                            .foregroundStyle(isOwn ? AnyShapeStyle(.white.opacity(0.78)) : AnyShapeStyle(.secondary))
+                            .foregroundStyle(isOwn ? AnyShapeStyle(context.ownBubble.inkColor.opacity(0.78)) : AnyShapeStyle(.secondary))
                             .lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
                     }
                     .frame(minWidth: 80, alignment: .leading)
@@ -175,15 +175,15 @@ struct AudioBubbleContent: View {
             HStack(spacing: Theme.Spacing.s + 2) {
                 Button(action: toggle) {
                     ZStack {
-                        Circle().fill(isOwn ? AnyShapeStyle(.white) : AnyShapeStyle(.tint))
+                        Circle().fill(isOwn ? AnyShapeStyle(context.ownBubble.inkColor) : AnyShapeStyle(.tint))
                         if loading {
                             ProgressView()
                                 .controlSize(.mini)
-                                .tint(isOwn ? Color.ownBubble : .white)
+                                .tint(isOwn ? context.ownBubble.fillColor : .white)
                         } else {
                             Image(systemName: failed ? "exclamationmark" : isPlaying ? "pause.fill" : "play.fill")
                                 .font(.system(size: Self.button * 0.42, weight: .bold))
-                                .foregroundStyle(isOwn ? AnyShapeStyle(Color.ownBubble) : AnyShapeStyle(.white))
+                                .foregroundStyle(isOwn ? AnyShapeStyle(context.ownBubble.fillColor) : AnyShapeStyle(.white))
                                 .offset(x: isPlaying || failed ? 0 : 1)
                                 .contentTransition(.symbolEffect(.replace))
                         }
@@ -222,7 +222,7 @@ struct AudioBubbleContent: View {
                                 Text(verbatim: clock(isCurrent && playback.currentTime > 0 ? playback.currentTime : totalDuration))
                             }
                             .font(.caption.monospacedDigit())
-                            .foregroundStyle(isOwn ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary))
+                            .foregroundStyle(isOwn ? AnyShapeStyle(context.ownBubble.inkColor.opacity(0.85)) : AnyShapeStyle(.secondary))
                     }
                 }
                 .accessibilityHidden(true)
@@ -296,9 +296,11 @@ private struct WaveformBars: View {
     let count: Int
     let isOwn: Bool
 
+    @Environment(\.conversationContext) private var conversation
+
     var body: some View {
-        Canvas { context, size in
-            context.fill(Waveform.path(levels: levels, count: count, in: size), with: .color(isOwn ? .white.opacity(0.4) : .primary.opacity(0.25)))
+        Canvas { [ink = conversation.ownBubble.inkColor] context, size in
+            context.fill(Waveform.path(levels: levels, count: count, in: size), with: .color(isOwn ? ink.opacity(0.4) : .primary.opacity(0.25)))
         }
     }
 }
@@ -332,7 +334,7 @@ private struct PlayedSweep {
 
     @MainActor
     func configure(_ view: SweepView, environment: EnvironmentValues) {
-        let color = (isOwn ? Color.white : Color.primary).resolve(in: environment).cgColor
+        let color = (isOwn ? environment.conversationContext.ownBubble.inkColor : Color.primary).resolve(in: environment).cgColor
         view.update(levels: levels, count: count, color: color, progress: progress, isPlaying: isPlaying, remaining: remaining)
     }
 }

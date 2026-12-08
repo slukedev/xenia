@@ -1,6 +1,7 @@
 import XeniaCore
 import Foundation
 import Observation
+import SwiftUI
 
 /// This device's settings, kept in the app's defaults like any Apple app's preferences.
 @Observable
@@ -8,14 +9,18 @@ final class Preferences {
     @ObservationIgnored var onChange: (() -> Void)?
     /// A setting changed on this device (not one that came from iCloud): iCloud sync sends it up.
     @ObservationIgnored var onSave: ((String, Bool) -> Void)?
+    @ObservationIgnored var onSaveNumber: ((String, Int) -> Void)?
     @ObservationIgnored private var applyingRemote = false
 
     /// Every setting follows you across devices through iCloud.
     nonisolated static let syncedKeys = [
         "mentionsTimeSensitive", "showPreviews", "roomsNotifyForAll", "sounds", "sendReadReceipts",
-        "showMembershipChanges", "unifiedList", "sendTypingNotifications", "colorCodePeople", "sectionedList",
-        "linkPreviews", "linkPreviewsEncrypted", "syncDrafts",
+        "showMembershipChanges", "sendTypingNotifications", "colorCodePeople",
+        "linkPreviews", "linkPreviewsEncrypted", "syncDrafts", "showsThreadsButton", "showsMentionsButton",
+        "bubblesMatchAccount",
     ]
+    /// Settings that are a number rather than a switch.
+    nonisolated static let syncedNumberKeys = ["bubbleColor"]
     // Shared with the notification extension on iPhone, which reads previews, sounds and Time
     // Sensitive when it shows a pushed message.
     @ObservationIgnored private let defaults: UserDefaults
@@ -31,12 +36,8 @@ final class Preferences {
     var sendReadReceipts: Bool { didSet { save(sendReadReceipts, "sendReadReceipts") } }
     /// Conversations show people joining, leaving and changing their names.
     var showMembershipChanges: Bool { didSet { save(showMembershipChanges, "showMembershipChanges") } }
-    /// Chats and rooms in one list, as Messages shows them; off, they're two lists.
-    var unifiedList: Bool { didSet { save(unifiedList, "unifiedList") } }
     /// Show typing to others.
     var sendTypingNotifications: Bool { didSet { save(sendTypingNotifications, "sendTypingNotifications") } }
-    /// With chats and rooms together, they're split under Chats and Rooms headings.
-    var sectionedList: Bool { didSet { save(sectionedList, "sectionedList") } }
     /// Each person's name and initials wear their own color; off, they're gray, as in Messages.
     var colorCodePeople: Bool { didSet { save(colorCodePeople, "colorCodePeople") } }
     /// Links show a card with the page's title and image, read by your server.
@@ -46,6 +47,15 @@ final class Preferences {
     var linkPreviewsEncrypted: Bool { didSet { save(linkPreviewsEncrypted, "linkPreviewsEncrypted") } }
     /// Unsent drafts follow you to your other devices through iCloud, end-to-end encrypted.
     var syncDrafts: Bool { didSet { save(syncDrafts, "syncDrafts") } }
+    /// A conversation's Threads button beside its name. Off unless turned on: threads also open from Details.
+    var showsThreadsButton: Bool { didSet { save(showsThreadsButton, "showsThreadsButton") } }
+    /// A group's Mentions button beside its name. Off unless turned on: mentions also open from Details.
+    var showsMentionsButton: Bool { didSet { save(showsMentionsButton, "showsMentionsButton") } }
+    /// My bubbles wear the color of the account a conversation belongs to; off, `bubbleColor`.
+    var bubblesMatchAccount: Bool { didSet { save(bubblesMatchAccount, "bubblesMatchAccount") } }
+    /// The palette color my bubbles wear when they don't match the account. Blue is Messages blue.
+    var bubbleColor: Int { didSet { save(number: bubbleColor, "bubbleColor") } }
+    static let defaultBubbleColor = Theme.personColors.firstIndex(of: .blue) ?? 0
 
     /// Whether to ask the server for link cards in a conversation.
     func fetchesLinkPreviews(encrypted: Bool) -> Bool {
@@ -72,12 +82,14 @@ final class Preferences {
         sendReadReceipts = read("sendReadReceipts", true)
         sendTypingNotifications = read("sendTypingNotifications", true)
         showMembershipChanges = read("showMembershipChanges", true)
-        unifiedList = read("unifiedList", false)
         colorCodePeople = read("colorCodePeople", false)
-        sectionedList = read("sectionedList", false)
         linkPreviews = read("linkPreviews", true)
         linkPreviewsEncrypted = read("linkPreviewsEncrypted", false)
         syncDrafts = read("syncDrafts", true)
+        showsThreadsButton = read("showsThreadsButton", false)
+        showsMentionsButton = read("showsMentionsButton", false)
+        bubblesMatchAccount = read("bubblesMatchAccount", true)
+        bubbleColor = Self.validBubbleColor(defaults.object(forKey: "xenia.pref.bubbleColor") as? Int) ?? Self.defaultBubbleColor
         if migrates { defaults.set(true, forKey: "xenia.pref.migrated") }
     }
 
@@ -85,6 +97,30 @@ final class Preferences {
         defaults.set(value, forKey: "xenia.pref.\(key)")
         if !applyingRemote { onSave?(key, value) }
         onChange?()
+    }
+
+    private func save(number value: Int, _ key: String) {
+        defaults.set(value, forKey: "xenia.pref.\(key)")
+        if !applyingRemote { onSaveNumber?(key, value) }
+        onChange?()
+    }
+
+    /// A palette index, or nil for anything else (a value from a newer or broken device).
+    static func validBubbleColor(_ value: Int?) -> Int? {
+        guard let value, Theme.personColors.indices.contains(value) else { return nil }
+        return value
+    }
+
+    /// A number from another device. Only a real, valid change is applied.
+    func apply(remote value: Int, forKey key: String) {
+        guard key == "bubbleColor", let valid = Self.validBubbleColor(value), valid != bubbleColor else { return }
+        applyingRemote = true
+        defer { applyingRemote = false }
+        bubbleColor = valid
+    }
+
+    func number(forKey key: String) -> Int? {
+        key == "bubbleColor" ? bubbleColor : nil
     }
 
     /// A value from another device. Only a real change is applied, so nothing echoes back.
@@ -99,13 +135,14 @@ final class Preferences {
         case "sounds": sounds = value
         case "sendReadReceipts": sendReadReceipts = value
         case "showMembershipChanges": showMembershipChanges = value
-        case "unifiedList": unifiedList = value
         case "sendTypingNotifications": sendTypingNotifications = value
         case "colorCodePeople": colorCodePeople = value
-        case "sectionedList": sectionedList = value
         case "linkPreviews": linkPreviews = value
         case "linkPreviewsEncrypted": linkPreviewsEncrypted = value
         case "syncDrafts": syncDrafts = value
+        case "showsThreadsButton": showsThreadsButton = value
+        case "showsMentionsButton": showsMentionsButton = value
+        case "bubblesMatchAccount": bubblesMatchAccount = value
         default: break
         }
     }
@@ -118,33 +155,15 @@ final class Preferences {
         case "sounds": sounds
         case "sendReadReceipts": sendReadReceipts
         case "showMembershipChanges": showMembershipChanges
-        case "unifiedList": unifiedList
         case "sendTypingNotifications": sendTypingNotifications
         case "colorCodePeople": colorCodePeople
-        case "sectionedList": sectionedList
         case "linkPreviews": linkPreviews
         case "linkPreviewsEncrypted": linkPreviewsEncrypted
         case "syncDrafts": syncDrafts
+        case "showsThreadsButton": showsThreadsButton
+        case "showsMentionsButton": showsMentionsButton
+        case "bubblesMatchAccount": bubblesMatchAccount
         default: nil
         }
     }
-
-    /// How chats and rooms are listed, stored as the two settings above so older versions keep
-    /// reading "together" correctly.
-    var listLayout: ListLayout {
-        get { unifiedList ? (sectionedList ? .sections : .together) : .separate }
-        set {
-            if newValue != .separate { sectionedList = newValue == .sections }
-            unifiedList = newValue != .separate
-        }
-    }
-}
-
-enum ListLayout: Hashable, CaseIterable {
-    /// Two lists: tabs on iPhone, Chats and Rooms in the Mac's sidebar.
-    case separate
-    /// One list, newest first, as Messages shows it.
-    case together
-    /// One list with Chats and Rooms headings, like Mail's mailboxes.
-    case sections
 }

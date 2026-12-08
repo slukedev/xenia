@@ -5,6 +5,7 @@ import SwiftUI
 /// recovery key. New encryption keys make this device the verified one; what's lost is said first.
 struct ResetEncryptionView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
     @Environment(\.dismiss) private var dismiss
     @State private var password = ""
     @State private var working = false
@@ -15,20 +16,19 @@ struct ResetEncryptionView: View {
 
     var body: some View {
         #if os(macOS)
-        // A Mac sheet: the hero names it, so no title band; Cancel sits at the bottom.
+        // The hero names it, so no header; a new key's own Done closes it.
         VStack(spacing: 0) {
             form
+                .macSheetForm()
             if newKey == nil {
-                Divider()
-                HStack {
-                    Spacer()
-                    Button("Cancel") { dismiss() }
-                        .keyboardShortcut(.cancelAction)
+                MacSheetBar(followsForm: true) {
+                    EmptyView()
+                } actions: {
+                    SheetCancelButton { dismiss() }
                 }
-                .padding(Theme.Spacing.l)
             }
         }
-        .frame(width: 520, height: 560)
+        .macSheetSize(width: 500)
         .errorAlert("Couldn’t Reset Encryption", message: $error)
         .interactiveDismissDisabled(working || newKey != nil)
         #else
@@ -101,11 +101,12 @@ struct ResetEncryptionView: View {
         Task {
             defer { working = false }
             do {
-                let key = try await model.client.resetEncryptionIdentity(password: typed)
-                newKeyOffersCloud = model.rememberRecoveryKey(key)
+                guard let accountID, let matrix = model.matrix(accountID) else { return }
+                let key = try await matrix.resetEncryptionIdentity(password: typed)
+                newKeyOffersCloud = model.rememberRecoveryKey(key, for: accountID)
                 password = ""
                 withAnimation(Theme.Motion.row) { newKey = key }
-                model.refreshDevices()
+                model.refreshDevices(for: accountID)
             } catch {
                 self.error = Copy.error(error)
             }

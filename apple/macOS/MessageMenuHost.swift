@@ -191,6 +191,7 @@ private struct MessageMenuBuilder {
         let view = TapbackGridView(
             mine: Set(message.reactions.filter(\.isMine).map(\.key)),
             suggested: suggested,
+            tint: actions.context.ownBubble.fillColor,
             choose: { key in
                 menu.cancelTracking()
                 react(key)
@@ -270,8 +271,8 @@ final class TapbackGridView: NSView {
     private var openedOver: String??
     private var didChoose = false
 
-    init(mine: Set<String>, suggested: [String], choose: @escaping (String) -> Void, pickAny: @escaping () -> Void) {
-        model = TapbackGridModel(mine: mine, rows: [suggested + [TapbackGrid.moreKey]])
+    init(mine: Set<String>, suggested: [String], tint: Color, choose: @escaping (String) -> Void, pickAny: @escaping () -> Void) {
+        model = TapbackGridModel(mine: mine, rows: [suggested + [TapbackGrid.moreKey]], tint: tint)
         self.choose = choose
         self.pickAny = pickAny
         hosting = NSHostingView(rootView: TapbackGrid(model: model))
@@ -394,11 +395,14 @@ final class TapbackGridView: NSView {
 final class TapbackGridModel {
     let mine: Set<String>
     let rows: [[String]]
+    /// My bubbles' color in this conversation, behind the reactions I've given.
+    let tint: Color
     var highlighted: String?
 
-    init(mine: Set<String>, rows: [[String]]) {
+    init(mine: Set<String>, rows: [[String]], tint: Color) {
         self.mine = mine
         self.rows = rows
+        self.tint = tint
     }
 }
 
@@ -417,7 +421,7 @@ struct TapbackGrid: View {
             ForEach(model.rows.indices, id: \.self) { row in
                 HStack(spacing: Self.spacing) {
                     ForEach(model.rows[row], id: \.self) { key in
-                        TapbackCell(key: key, isMine: model.mine.contains(key), isHighlighted: model.highlighted == key)
+                        TapbackCell(key: key, isMine: model.mine.contains(key), isHighlighted: model.highlighted == key, tint: model.tint)
                     }
                 }
             }
@@ -430,6 +434,7 @@ private struct TapbackCell: View {
     let key: String
     let isMine: Bool
     let isHighlighted: Bool
+    let tint: Color
 
     var body: some View {
         Group {
@@ -456,7 +461,7 @@ private struct TapbackCell: View {
     }
 
     private var fill: AnyShapeStyle {
-        if isMine { return AnyShapeStyle(Color.ownBubble.opacity(isHighlighted ? 0.32 : 0.22)) }
+        if isMine { return AnyShapeStyle(tint.opacity(isHighlighted ? 0.32 : 0.22)) }
         if isHighlighted { return AnyShapeStyle(.quaternary) }
         return key == TapbackGrid.moreKey ? AnyShapeStyle(.fill.quaternary) : AnyShapeStyle(.clear)
     }
@@ -534,7 +539,7 @@ private final class EmojiCatcher: NSTextView {
 
 #Preview("Tapback Grid") {
     // As it sits at the top of the menu, for "We shipped it!": one already mine, one under the pointer.
-    let model = TapbackGridModel(mine: ["🎉"], rows: [["🎉", "🥳", "👏", "❤️", "😍", "🙌", TapbackGrid.moreKey]])
+    let model = TapbackGridModel(mine: ["🎉"], rows: [["🎉", "🥳", "👏", "❤️", "😍", "🙌", TapbackGrid.moreKey]], tint: .blue)
     model.highlighted = "❤️"
     return TapbackGrid(model: model)
         .background(.regularMaterial, in: .rect(cornerRadius: 12))

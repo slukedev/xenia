@@ -16,7 +16,11 @@ use tracing::warn;
 use super::rules::{UnreadFacts, is_unread, scope_of, unread_kind};
 use crate::{
     content::{Actor, Summary, mentions_me, picture_of, summarize},
-    models::{NotificationMode, PreviewSender, RoomPreview, RoomSummary, SendState},
+    ids::AccountId,
+    models::{
+        ConversationSummary, EncryptionProtocol, EncryptionState, NotificationMode, PreviewSender, RoomPreview,
+        SendState,
+    },
     notifications::IncomingMessage,
     text::first_name,
 };
@@ -27,14 +31,16 @@ pub(crate) const ARCHIVED_TAG: &str = "dev.xenia.archived";
 
 /// What the summary needs from outside the room itself.
 pub(crate) struct SummaryContext<'a> {
+    pub account_id: &'a AccountId,
     pub me: &'a str,
     pub my_name: &'a str,
     /// The user-defined mode from the push rules, if any (the room's cached one lags behind).
     pub mode: Option<matrix_sdk::notification_settings::RoomNotificationMode>,
     pub draft: Option<String>,
+    pub has_threads: bool,
 }
 
-pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> RoomSummary {
+pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> ConversationSummary {
     let id = room.room_id().to_string();
     let is_invite = room.state() == RoomState::Invited;
     let is_direct = room.is_direct().await.unwrap_or(false);
@@ -44,15 +50,10 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> RoomSu
 
     let name = room_name(room, hero.and_then(|h| h.display_name.as_deref()));
 
-    let inviter_name = if is_invite {
-        room.invite_details()
-            .await
-            .ok()
-            .and_then(|d| d.inviter)
-            .map(|m| m.display_name().map(str::to_owned).unwrap_or_else(|| m.user_id().to_string()))
-    } else {
-        None
-    };
+    let inviter = if is_invite { room.invite_details().await.ok().and_then(|d| d.inviter) } else { None };
+    let inviter_name =
+        inviter.as_ref().map(|m| m.display_name().map(str::to_owned).unwrap_or_else(|| m.user_id().to_string()));
+    let inviter_id = inviter.as_ref().map(|m| m.user_id().to_string());
 
     let has_own_notification_mode = cx.mode.is_some();
     // No rule of its own: the defaults in `effective_notification_mode` apply.
@@ -68,7 +69,7 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> RoomSu
     };
 
     let tags = room.tags().await.ok().flatten();
-    let favourite_order =
+    let pin_order =
         if room.is_favourite() { tags.as_ref().and_then(|t| t.get(&TagName::Favorite)?.order) } else { None };
     // A new message leaves it archived, as WhatsApp keeps archived chats: bridged bots and busy
     // groups post all day, and bringing them back each time would undo archiving them.
@@ -83,16 +84,19 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> RoomSu
     };
     let timestamp_ms = timestamp_ms.unwrap_or(0);
 
-    RoomSummary {
+    ConversationSummary {
+        account_id: cx.account_id.clone(),
+        // Given by the list when it keeps this summary.
+        version: 0,
         avatar_url: room.avatar_url().or_else(|| hero.and_then(|h| h.avatar_url.clone())).map(|u| u.to_string()),
         avatar_seed: hero.map(|h| h.user_id.to_string()).unwrap_or_else(|| id.clone()),
         dm_user_id: if is_dm { hero.map(|h| h.user_id.to_string()) } else { None },
         scope: scope_of(is_direct),
         is_direct,
         is_dm,
-        is_encrypted: room.encryption_state().is_encrypted(),
-        is_favourite: room.is_favourite(),
-        favourite_order,
+        encryption: encryption_state(room.encryption_state()),
+        is_pinned: room.is_favourite(),
+        pin_order,
         is_low_priority: room.is_low_priority(),
         is_archived,
         is_invite,
@@ -114,8 +118,21 @@ pub(crate) async fn build_summary(room: &Room, cx: SummaryContext<'_>) -> RoomSu
         timestamp_ms,
         draft: cx.draft.clone().filter(|d| !d.trim().is_empty()),
         last_send_state,
+        renames_only_for_me: false,
+        inviter_id,
+        has_threads: cx.has_threads && !is_invite,
+        join_failed: false,
         id,
         name,
+    }
+}
+
+/// A Matrix room's encryption, in the terms every network shares.
+pub(crate) fn encryption_state(state: matrix_sdk::EncryptionState) -> EncryptionState {
+    match state {
+        matrix_sdk::EncryptionState::Encrypted => EncryptionState::Encrypted { protocol: EncryptionProtocol::Megolm },
+        matrix_sdk::EncryptionState::NotEncrypted => EncryptionState::NotEncrypted,
+        matrix_sdk::EncryptionState::Unknown => EncryptionState::Unknown,
     }
 }
 
@@ -251,7 +268,8 @@ pub(crate) enum LookBack {
 pub(crate) async fn look_further_back(room: &Room, stopped: &AtomicBool) -> LookBack {
     let is_stopped = || stopped.load(Ordering::Relaxed);
     let client = room.client();
-    let mut latest = match client.latest_events().await.listen_and_subscribe_to_room(room.room_id()).await {
+    let Some(latest_events) = client.latest_events().await else { return LookBack::Done { refresh: false } };
+    let mut latest = match latest_events.listen_and_subscribe_to_room(room.room_id()).await {
         Ok(Some(latest)) => latest,
         // Not a room the SDK follows: nothing to look for.
         Ok(None) => return LookBack::Done { refresh: false },
@@ -264,7 +282,7 @@ pub(crate) async fn look_further_back(room: &Room, stopped: &AtomicBool) -> Look
     if settled_value(&mut latest).await.is_some() {
         return LookBack::Done { refresh: false };
     }
-    let Ok((cache, _handles)) = room.event_cache().await else { return LookBack::Failed };
+    let Some((cache, _handles)) = super::event_cache(room).await else { return LookBack::Failed };
     let pagination = cache.pagination();
     for _ in 0..LOOK_BACK_PAGES {
         if is_stopped() {

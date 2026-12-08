@@ -1,12 +1,12 @@
 import XeniaCore
 import SwiftUI
 
-/// Pinned conversations (Matrix favorites) above the list, as Messages pins them: big photos in rows of
+/// Pinned conversations above the list, as Messages pins them: big photos in rows of
 /// three, the name under each, and a dot when something's new. The list below leaves them out.
 struct PinnedConversations: View {
-    let rooms: [RoomSummary]
+    let rooms: [ConversationSummary]
     /// Asks before leaving (the list owns the confirmation dialog).
-    let confirmLeave: (RoomSummary) -> Void
+    let confirmLeave: (ConversationSummary) -> Void
 
     @Environment(AppModel.self) private var model
     #if os(macOS)
@@ -16,19 +16,11 @@ struct PinnedConversations: View {
     @State private var arranged: [String]?
     @State private var dragging: String?
 
-    /// Messages shows nine at most; more favorites stay in the list.
-    static let limit = 9
-
-    /// The favorites to pin, in the order they were arranged, never invitations.
-    static func pins(from rooms: [RoomSummary]) -> [RoomSummary] {
-        Array(PinOrder.sorted(rooms.filter { $0.isFavourite && !$0.isInvite }).prefix(limit))
-    }
-
     /// The pins in the order they're drawn: as arranged by a drag, any new ones after.
-    private var shown: [RoomSummary] {
+    private var shown: [ConversationSummary] {
         guard let arranged else { return rooms }
-        let byID = Dictionary(rooms.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return arranged.compactMap { byID[$0] } + rooms.filter { !arranged.contains($0.id) }
+        let byID = Dictionary(rooms.map { ($0.ref.key, $0) }, uniquingKeysWith: { first, _ in first })
+        return arranged.compactMap { byID[$0] } + rooms.filter { !arranged.contains($0.ref.key) }
     }
 
     var body: some View {
@@ -36,16 +28,16 @@ struct PinnedConversations: View {
         // so it slides to its new place instead of fading out and back in. Short rows keep
         // their pins in columns, as Messages' do.
         LazyVGrid(columns: Self.columns, spacing: Self.rowSpacing) {
-            ForEach(shown) { room in
+            ForEach(shown, id: \.ref) { room in
                 Pin(room: room, isSelected: isSelected(room)) { open(room) }
                     #if os(macOS)
                     // Lifted while the pointer carries it from place to place.
-                    .scaleEffect(dragging == room.id ? 1.08 : 1)
-                    .shadow(color: .black.opacity(dragging == room.id ? 0.2 : 0), radius: 8, y: 3)
-                    .zIndex(dragging == room.id ? 1 : 0)
+                    .scaleEffect(dragging == room.ref.key ? 1.08 : 1)
+                    .shadow(color: .black.opacity(dragging == room.ref.key ? 0.2 : 0), radius: 8, y: 3)
+                    .zIndex(dragging == room.ref.key ? 1 : 0)
                     #else
                     // Its copy follows the finger; its place shows where it will land.
-                    .opacity(dragging == room.id ? 0.35 : 1)
+                    .opacity(dragging == room.ref.key ? 0.35 : 1)
                     #endif
                     // Each pin takes drags itself: the list's rows only take drops whole.
                     .overlay {
@@ -53,27 +45,27 @@ struct PinnedConversations: View {
                         // Its own clicks and menu too: the list's would ring the whole row of pins.
                         PinMenuAnchor(
                             menu: RoomContextMenu(room: room, confirmLeave: confirmLeave).environment(model),
-                            dragID: room.id,
+                            dragID: room.ref.key,
                             open: { open(room) },
-                            drag: dragEvents(room.id)
+                            drag: dragEvents(room.ref.key)
                         )
                         #else
                         // Its own taps, long press and drag, as Messages' pins: in a list row,
                         // SwiftUI would give every long press to the row's first menu and lift
                         // the whole row of pins with it.
                         PinTouchAnchor(
-                            dragID: room.id,
+                            dragID: room.ref.key,
                             open: { open(room) },
                             menu: { PinMenu.make(for: room, actions: RoomActions(model: model), confirmLeave: confirmLeave) },
-                            drag: dragEvents(room.id)
+                            drag: dragEvents(room.ref.key)
                         )
                         #endif
                     }
             }
         }
         .frame(maxWidth: .infinity)
-        .animation(Theme.Motion.row, value: shown.map(\.id))
-        .onChange(of: rooms.map(\.id)) { _, ids in
+        .animation(Theme.Motion.row, value: shown.map(\.ref.key))
+        .onChange(of: rooms.map(\.ref.key)) { _, ids in
             // The server has caught up: its order takes over again.
             if dragging == nil, arranged == ids { arranged = nil }
         }
@@ -94,9 +86,9 @@ struct PinnedConversations: View {
     }
 
     private func beginDrag(_ id: String) {
-        guard dragging == nil, rooms.contains(where: { $0.id == id }) else { return }
+        guard dragging == nil, rooms.contains(where: { $0.ref.key == id }) else { return }
         dragging = id
-        arranged = shown.map(\.id)
+        arranged = shown.map(\.ref.key)
     }
 
     /// Moves the dragged pin to the place of `target`.
@@ -116,11 +108,11 @@ struct PinnedConversations: View {
         guard dragging != nil else { return }
         dragging = nil
         guard let ids = arranged else { return }
-        guard dropped, ids != rooms.map(\.id) else {
+        guard dropped, ids != rooms.map(\.ref.key) else {
             arranged = nil
             return
         }
-        RoomActions(model: model).arrangePins(ids, pins: rooms) { arranged = nil }
+        RoomActions(model: model).arrangePins(ids.compactMap(ConversationRef.init(key:))) { arranged = nil }
     }
 
     private static let columns = Array(repeating: GridItem(.flexible(), spacing: Theme.Spacing.s, alignment: .top), count: 3)
@@ -131,16 +123,16 @@ struct PinnedConversations: View {
     private static let rowSpacing: CGFloat = Theme.Spacing.l
     #endif
 
-    private func isSelected(_ room: RoomSummary) -> Bool {
+    private func isSelected(_ room: ConversationSummary) -> Bool {
         #if os(macOS)
-        model.navigation.selectedRoomID == room.id
+        model.navigation.selected == room.ref
         #else
         false
         #endif
     }
 
-    private func open(_ room: RoomSummary) {
-        model.navigation.open(roomID: room.id, scope: room.scope)
+    private func open(_ room: ConversationSummary) {
+        model.navigation.open(room.ref)
         #if os(macOS)
         // Opening from the keyboard can still select the pins' row, highlighting every pin; the
         // open pin shows its own ring instead. After the list has done its part.
@@ -259,39 +251,49 @@ final class PinTouchView: UIView, UIContextMenuInteractionDelegate, UIDragIntera
 /// A pin's menu on iPhone, made in UIKit to lift the pin from its own place. The same items as
 /// `RoomContextMenu`, which pins never show as an invitation or archived.
 enum PinMenu {
-    static func make(for room: RoomSummary, actions: RoomActions, confirmLeave: @escaping (RoomSummary) -> Void) -> UIMenu {
-        let read = room.isUnread
-            ? UIAction(title: String(localized: "Mark as Read"), image: UIImage(systemName: "checkmark.message")) { _ in actions.toggleRead(room) }
-            : UIAction(title: String(localized: "Mark as Unread"), image: UIImage(systemName: "message.badge")) { _ in actions.toggleRead(room) }
-        let pin = room.isFavourite
-            ? UIAction(title: String(localized: "Unpin"), image: UIImage(systemName: "pin.slash")) { _ in actions.toggleFavourite(room) }
-            : UIAction(title: String(localized: "Pin"), image: UIImage(systemName: "pin")) { _ in actions.toggleFavourite(room) }
-        let archive = UIAction(title: String(localized: "Archive"), image: UIImage(systemName: "archivebox")) { _ in actions.toggleArchived(room) }
-        let current = actions.notificationMode(room)
-        func mode(_ mode: NotificationMode, _ title: String, _ image: String) -> UIAction {
-            UIAction(title: title, image: UIImage(systemName: image), state: mode == current ? .on : .off) { _ in actions.setMode(room, mode) }
+    static func make(for room: ConversationSummary, actions: RoomActions, confirmLeave: @escaping (ConversationSummary) -> Void) -> UIMenu {
+        let shown = actions.model.shown(room)
+        let can = actions.can(room)
+        var items: [UIMenuElement] = []
+        if shown.isUnread || can?.markedUnread == true {
+            items.append(shown.isUnread
+                ? UIAction(title: String(localized: "Mark as Read"), image: UIImage(systemName: "checkmark.message")) { _ in actions.toggleRead(room) }
+                : UIAction(title: String(localized: "Mark as Unread"), image: UIImage(systemName: "message.badge")) { _ in actions.toggleRead(room) })
         }
-        let notifications = UIMenu(
-            title: String(localized: "Notifications"),
-            image: UIImage(systemName: room.isMuted ? "bell.slash" : "bell"),
-            children: [
-                mode(.allMessages, String(localized: "All Messages"), "bell"),
-                mode(.mentionsOnly, String(localized: "Mentions Only"), "at"),
-                mode(.mute, String(localized: "Mute"), "bell.slash"),
-            ]
-        )
+        items.append(shown.isPinned
+            ? UIAction(title: String(localized: "Unpin"), image: UIImage(systemName: "pin.slash")) { _ in actions.togglePinned(room) }
+            : UIAction(title: String(localized: "Pin"), image: UIImage(systemName: "pin")) { _ in actions.togglePinned(room) })
+        if can?.archive == true {
+            items.append(UIAction(title: String(localized: "Archive"), image: UIImage(systemName: "archivebox")) { _ in actions.toggleArchived(room) })
+        }
+        if can?.notificationModes == true {
+            let current = actions.notificationMode(room)
+            func mode(_ mode: NotificationMode, _ title: String, _ image: String) -> UIAction {
+                UIAction(title: title, image: UIImage(systemName: image), state: mode == current ? .on : .off) { _ in actions.setMode(room, mode) }
+            }
+            items.append(UIMenu(
+                title: String(localized: "Notifications"),
+                image: UIImage(systemName: shown.isMuted ? "bell.slash" : "bell"),
+                children: [
+                    mode(.allMessages, String(localized: "All Messages"), "bell"),
+                    mode(.mentionsOnly, String(localized: "Mentions Only"), "at"),
+                    mode(.mute, String(localized: "Mute"), "bell.slash"),
+                ]
+            ))
+        }
         let leave = UIAction(
             title: room.isDm ? String(localized: "Delete Chat…") : String(localized: "Leave…"),
             image: UIImage(systemName: "rectangle.portrait.and.arrow.right"),
             attributes: .destructive
         ) { _ in confirmLeave(room) }
-        return UIMenu(children: [read, pin, archive, notifications, UIMenu(options: .displayInline, children: [leave])])
+        items.append(UIMenu(options: .displayInline, children: [leave]))
+        return UIMenu(children: items)
     }
 }
 #endif
 
 private struct Pin: View {
-    let room: RoomSummary
+    let room: ConversationSummary
     let isSelected: Bool
     let action: () -> Void
 
@@ -316,27 +318,48 @@ private struct Pin: View {
     /// How far the bubble comes down over the photo: its top part, clear of the face.
     private nonisolated static let bubbleOverlap = avatar * 0.38
 
+    /// The selection ring: concentric with the photo, a clear gap between them.
+    private nonisolated static let ringGap: CGFloat = 2.5
+    private nonisolated static let ringWidth: CGFloat = 2.5
+    private nonisolated static let badge = avatar * 0.3
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.showsAccountBadges) private var showsAccountBadges
+
+    private var shown: ShownConversation { model.shown(room) }
+
     /// The newest message, while it's unread and someone else's.
     private var latest: String? {
-        guard room.isUnread, case .message(let sender, let body, _, let isOwn) = room.preview, !isOwn else { return nil }
+        guard shown.isUnread, case .message(let sender, let body, _, let isOwn) = room.preview, !isOwn else { return nil }
         return Copy.messageText(sender, body: body, roomName: room.name)
     }
 
     private var accessibilityLabel: String {
-        guard room.isUnread else { return room.name }
+        guard shown.isUnread else { return room.name }
         if let latest { return String(localized: "\(room.name), Unread, \(latest)") }
         return String(localized: "\(room.name), Unread")
     }
 
     var body: some View {
+        let shown = self.shown
         Button(action: action) {
             VStack(spacing: Theme.Spacing.xs + 2) {
-                AvatarView(name: room.name, seed: room.avatarSeed, url: room.avatarUrl, size: Self.avatar, isRoom: room.isRoom)
-                    .padding(3)
+                ConversationAvatar(room: room, size: Self.avatar)
+                    .environment(\.showsAccountBadges, false)
+                    .padding(Self.ringGap + Self.ringWidth)
                     .overlay {
                         // Selected on the Mac: ringed in the accent, as Messages rings a pin.
-                        AvatarShape(isRoom: room.isRoom)
-                            .strokeInside(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.clear), lineWidth: 2.5)
+                        if isSelected {
+                            AvatarRing(isRoom: room.isRoom, photo: Self.avatar, gap: Self.ringGap, lineWidth: Self.ringWidth)
+                                .stroke(.tint, lineWidth: Self.ringWidth)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        // Over the ring at its lower right, cut out of it, as Messages badges a photo.
+                        if showsAccountBadges, let account = model.account(room.accountId) {
+                            AccountBadge(tint: account.tint, symbol: account.symbolName, side: Self.badge)
+                                .offset(x: Self.badgeOffset(isRoom: room.isRoom), y: Self.badgeOffset(isRoom: room.isRoom))
+                        }
                     }
                     .overlay(alignment: .top) {
                         // The newest message, floating over the photo until it's read, as
@@ -350,17 +373,16 @@ private struct Pin: View {
                     .animation(Theme.Motion.row, value: latest)
                 // The dot sits before the name, as on Messages' pins.
                 HStack(spacing: Theme.Spacing.xs) {
-                    if room.unreadKind != .none {
-                        PinUnreadMark(kind: room.unreadKind)
+                    if shown.unreadKind != .none {
+                        PinUnreadMark(kind: shown.unreadKind)
                             .transition(.scale(scale: 0.5).combined(with: .opacity))
                     }
                     Text(room.name)
-                        .font(Self.nameFont.weight(room.isUnread ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+                        .font(Self.nameFont.weight(shown.isUnread ? .semibold : .regular))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .animation(Theme.Motion.flip, value: room.unreadKind)
+                .animation(Theme.Motion.flip, value: shown.unreadKind)
                 .padding(.horizontal, Theme.Spacing.xxs)
             }
             .frame(maxWidth: .infinity)
@@ -371,6 +393,36 @@ private struct Pin: View {
         .accessibilityLabel(Text(accessibilityLabel))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityHint(Text("Pinned. Opens the conversation."))
+    }
+}
+
+extension Pin {
+    /// Moves the badge from the frame's corner onto the ring's line at 45 degrees.
+    nonisolated static func badgeOffset(isRoom: Bool) -> CGFloat {
+        let frame = avatar + 2 * (ringGap + ringWidth)
+        let radius = AvatarRing.cornerRadius(isRoom: isRoom, photo: avatar, gap: ringGap, lineWidth: ringWidth, frame: frame)
+        let onRing = frame - ringWidth / 2 - radius * (1 - 0.7071)
+        let badgeWidth = badge * 1.2
+        return onRing - (frame - badgeWidth / 2)
+    }
+}
+
+/// A ring around a photo, its line `gap` clear of the photo's edge, its corners concentric with
+/// a room's rounded square.
+nonisolated struct AvatarRing: Shape {
+    var isRoom: Bool
+    var photo: CGFloat
+    var gap: CGFloat
+    var lineWidth: CGFloat
+
+    static func cornerRadius(isRoom: Bool, photo: CGFloat, gap: CGFloat, lineWidth: CGFloat, frame: CGFloat) -> CGFloat {
+        isRoom ? photo * 0.25 + gap + lineWidth / 2 : frame / 2 - lineWidth / 2
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let line = rect.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        let radius = Self.cornerRadius(isRoom: isRoom, photo: photo, gap: gap, lineWidth: lineWidth, frame: rect.width)
+        return RoundedRectangle(cornerRadius: radius, style: isRoom ? .continuous : .circular).path(in: line)
     }
 }
 
@@ -541,9 +593,3 @@ private struct EnclosingTableReader: NSViewRepresentable {
 }
 #endif
 
-private extension Shape {
-    /// A border drawn inside the shape's frame.
-    func strokeInside(_ style: AnyShapeStyle, lineWidth: CGFloat) -> some View {
-        stroke(style, lineWidth: lineWidth).padding(lineWidth / 2)
-    }
-}

@@ -5,6 +5,12 @@ import SwiftUI
 /// recovery key, or replace the key).
 struct ChatBackupView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
+
+    private var isRecoveryKeyInCloud: Bool {
+        model.account(accountID)?.address.map { model.cloudRecoveryKeys.contains($0) } ?? false
+    }
+
     @State private var recoveryKey = ""
     @State private var newKey: String?
     @State private var working = false
@@ -18,7 +24,7 @@ struct ChatBackupView: View {
     @State private var confirmingRemove = false
 
     var body: some View {
-        let backup = model.encryption?.backup
+        let backup = model.encryption[accountID ?? ""]?.backup
         Form {
             SettingsHero(
                 Text("Chat Backup"),
@@ -59,7 +65,7 @@ struct ChatBackupView: View {
                     Section {
                         Button("Change Recovery Key…") { confirmingReset = true }
                     }
-                    if model.isRecoveryKeyInCloud {
+                    if isRecoveryKeyInCloud {
                         Section {
                             Button("Remove Key from iCloud Keychain…", role: .destructive) { confirmingRemove = true }
                         } footer: {
@@ -97,12 +103,12 @@ struct ChatBackupView: View {
             Text("Your old key will stop working. You’ll get a new one to save.")
         }
         .confirmationDialog("Remove Your Recovery Key from iCloud Keychain?", isPresented: $confirmingRemove, titleVisibility: .visible) {
-            Button("Remove Key", role: .destructive) { model.removeRecoveryKeyFromCloud() }
+            Button("Remove Key", role: .destructive) { if let accountID { model.removeRecoveryKeyFromCloud(for: accountID) } }
         } message: {
             Text("Your devices will ask for it to read older messages. Keep it somewhere safe.")
         }
         .offerRecoveryKeyToCloud($keyToOffer)
-        .animation(Theme.Motion.row, value: model.isRecoveryKeyInCloud)
+        .animation(Theme.Motion.row, value: isRecoveryKeyInCloud)
     }
 
     private func symbol(_ backup: BackupStatus?) -> String {
@@ -124,8 +130,9 @@ struct ChatBackupView: View {
 
     private func enable() {
         run(failure: "Couldn’t Turn On Chat Backup") {
-            let key = try await model.client.enableBackup()
-            newKeyOffersCloud = model.rememberRecoveryKey(key)
+            guard let accountID, let matrix = model.matrix(accountID) else { return }
+            let key = try await matrix.enableBackup()
+            newKeyOffersCloud = model.rememberRecoveryKey(key, for: accountID)
             newKey = key
         }
     }
@@ -133,8 +140,9 @@ struct ChatBackupView: View {
     private func unlock() {
         let key = recoveryKey
         run(failure: "Couldn’t Unlock Chat Backup") {
-            try await model.client.recover(recoveryKey: key)
-            if model.rememberRecoveryKey(key) { keyToOffer = key }
+            guard let accountID, let matrix = model.matrix(accountID) else { return }
+            try await matrix.recover(recoveryKey: key)
+            if model.rememberRecoveryKey(key, for: accountID) { keyToOffer = key }
             recoveryKey = ""
             unlocked += 1
         }
@@ -142,8 +150,9 @@ struct ChatBackupView: View {
 
     private func reset() {
         run(failure: "Couldn’t Replace the Recovery Key") {
-            let key = try await model.client.resetRecoveryKey()
-            newKeyOffersCloud = model.rememberRecoveryKey(key)
+            guard let accountID, let matrix = model.matrix(accountID) else { return }
+            let key = try await matrix.resetRecoveryKey()
+            newKeyOffersCloud = model.rememberRecoveryKey(key, for: accountID)
             newKey = key
         }
     }
@@ -228,6 +237,7 @@ private struct RecoveryKeyCloudOffer: ViewModifier {
     @Binding var key: String?
     let then: () -> Void
     @Environment(AppModel.self) private var model
+    @Environment(\.accountID) private var accountID
 
     func body(content: Content) -> some View {
         content.alert(
@@ -236,7 +246,7 @@ private struct RecoveryKeyCloudOffer: ViewModifier {
             presenting: key
         ) { key in
             Button("Keep in iCloud Keychain") {
-                model.keepRecoveryKeyInCloud(key)
+                if let accountID { model.keepRecoveryKeyInCloud(key, for: accountID) }
                 then()
             }
             Button("Not Now", role: .cancel) { then() }

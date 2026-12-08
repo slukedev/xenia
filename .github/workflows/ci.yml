@@ -26,12 +26,14 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: GTK 4 for the Native Shell app
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test -p xenia-core --locked
+        run: cargo test -p xenia-core -p xenia-app --locked
 
   push-gateway:
     name: Push gateway
@@ -44,6 +46,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Install
+        run: npm ci
+      - name: Audit
+        run: npm audit
       - name: Test
         run: npm test
 

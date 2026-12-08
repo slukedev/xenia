@@ -6,7 +6,8 @@ import XeniaCore
 /// One open conversation or thread: its rows from the core, the composer, and what you can do.
 @Observable
 final class ConversationModel {
-    let roomID: String
+    let ref: ConversationRef
+    var roomID: String { ref.id }
     let focus: TimelineFocus
 
     private static let log = Logger(subsystem: "dev.xenia.matrix", category: "conversation")
@@ -22,6 +23,8 @@ final class ConversationModel {
     /// The top is where I joined: the room keeps earlier messages from new members.
     private(set) var historyStartsAtJoin = false
     private(set) var isAtEnd = true
+    /// Whether it's end-to-end encrypted, as the timeline says.
+    private(set) var encryption: EncryptionState = .unknown
     private(set) var focusedRowID: String?
     /// The conversation couldn't be opened (left elsewhere, or the stores failed): there's
     /// nothing to show or send to until it's tried again.
@@ -40,6 +43,8 @@ final class ConversationModel {
         didSet { textChanged(from: oldValue) }
     }
     var mentions: [MentionRef] = []
+    /// Photos and files waiting in the field for Send.
+    let staged = StagedAttachments()
     private(set) var replyingTo: TimelineMessage?
     private(set) var editing: TimelineMessage?
     var errorMessage: String?
@@ -81,8 +86,8 @@ final class ConversationModel {
         if let draftArrivals { NotificationCenter.default.removeObserver(draftArrivals) }
     }
 
-    init(roomID: String, focus: TimelineFocus) {
-        self.roomID = roomID
+    init(ref: ConversationRef, focus: TimelineFocus) {
+        self.ref = ref
         self.focus = focus
         if case .event = focus { isAtEnd = false }
     }
@@ -102,7 +107,7 @@ final class ConversationModel {
         // The draft is local and quick; the timeline can take seconds. Load the draft first so
         // nothing typed meanwhile overwrites it.
         if !draftLoaded {
-            if let draft = await model.client.loadDraft(roomId: roomID, threadRoot: threadRoot), text.isEmpty {
+            if let draft = await model.messenger.loadDraft(conversation: ref, threadRoot: threadRoot), text.isEmpty {
                 restoringDraft = true
                 text = draft
                 restoringDraft = false
@@ -113,7 +118,8 @@ final class ConversationModel {
         let events = TimelineEvents()
         events.conversation = self
         do {
-            controller = try await model.client.timeline(roomId: roomID, focus: focus, listener: events)
+            await model.gate.wait(for: ref.accountId)
+            controller = try await model.messenger.timeline(conversation: ref, focus: focus, listener: events)
             failedToOpen = false
         } catch {
             failedToOpen = true
@@ -134,13 +140,25 @@ final class ConversationModel {
     /// so coming back from Details doesn't load it again.
     func close() {
         saveDraftNow()
+        // Opening it again reads again: a mark that didn't reach the server isn't skipped for good.
+        markedRowID = nil
         typingTask?.cancel()
         if let controller {
             Task { await controller.setTyping(typing: false) }
         }
     }
 
-    func apply(_ update: TimelineUpdate) {
+    /// Rows that changed in place since the timeline last took them, found off the main thread.
+    @ObservationIgnored private var changedRows: Set<String> = []
+
+    /// The rows to redraw in place, once.
+    func takeChangedRows() -> Set<String> {
+        defer { changedRows = [] }
+        return changedRows
+    }
+
+    func apply(_ update: TimelineUpdate, changed: Set<String>, links: [LinkPreviews.FoundLink] = []) {
+        changedRows.formUnion(changed)
         let newest = update.rows.last(where: \.isMessage)?.message
         // Count only other people's new messages; my own sends scroll me down anyway.
         if let lastMessageID, let newest, newest.id != lastMessageID, !newest.isOwn, isReady {
@@ -150,9 +168,14 @@ final class ConversationModel {
         rows = update.rows
         warmFaces(in: update.rows)
         warmBlurs(in: update.rows)
-        if let model, model.preferences.fetchesLinkPreviews(encrypted: model.room(roomID)?.isEncrypted ?? true) {
+        if encryption != update.encryption {
+            encryption = update.encryption
+            if threadRoot == nil { model?.setTimelineEncryption(update.encryption, for: ref) }
+        }
+        if let model, model.account(ref.accountId)?.capabilities.linkPreviews == true,
+           model.preferences.fetchesLinkPreviews(encrypted: update.encryption.isEncrypted || update.encryption == .unknown) {
             // As messages arrive, not when they're scrolled to, so cards are ready to show.
-            model.linkPreviews.prefetch(update.rows) { [weak self] ids in self?.layOutAgain(ids) }
+            model.linkPreviews.prefetch(links, account: ref.accountId) { [weak self] ids in self?.layOutAgain(ids) }
         }
         isReady = update.isReady
         isLoadingOlder = update.isLoadingOlder
@@ -228,7 +251,7 @@ final class ConversationModel {
         guard let controller, let newest = rows.last?.id, newest != markedRowID else { return }
         markedRowID = newest
         Task { await controller.markRead() }
-        model?.notifier.clear(roomID: roomID)
+        model?.notifier.clear(refs: [ref])
     }
 
     // MARK: Composer
@@ -305,18 +328,85 @@ final class ConversationModel {
         } else {
             saveDraftNow()
         }
+        // Words sent with photos go after them, as they were put together.
+        let attachments = editID == nil ? attachmentQueue : nil
         Task {
             await controller.setTyping(typing: false)
-            do {
+            await attachments?.value
+            await attempt {
                 if let editID {
                     try await controller.edit(rowId: editID, message: message)
                 } else {
                     try await controller.send(message: message, replyTo: replyID)
                 }
-            } catch {
-                fail(error)
-                giveBack(typed)
+            } giveBack: {
+                self.giveBack(typed)
             }
+        }
+    }
+
+    // MARK: New devices
+
+    /// Devices of people in the conversation (or mine) that appeared since I last decided, which
+    /// held up a send: shown with Accept and Verify before it goes.
+    struct NewDevices: Identifiable {
+        let id = UUID()
+        let identities: [EncryptionIdentity]
+    }
+
+    var newDevices: NewDevices?
+    /// What new devices held up: sent again once they're decided, given back if not.
+    @ObservationIgnored private var held: (send: () async throws -> Void, giveBack: () -> Void)?
+    @ObservationIgnored private var newDevicesDecided = false
+
+    /// Sends; a send held up by new devices waits for the person to decide on them, and any other
+    /// failure says what happened and gives back what was being sent. Nothing goes unencrypted
+    /// in its place: the core refuses that itself.
+    private func attempt(_ send: @escaping () async throws -> Void, giveBack: @escaping () -> Void) async {
+        do {
+            try await send()
+        } catch XeniaError.UndecidedDevices(let identities) {
+            if let earlier = held {
+                // Two sends held up at once go out together, in order, after the sheet that's
+                // already up. Devices only the second one met are asked about when it's tried.
+                var earlierSent = false
+                held = (
+                    {
+                        if !earlierSent {
+                            try await earlier.send()
+                            earlierSent = true
+                        }
+                        try await send()
+                    },
+                    {
+                        if !earlierSent { earlier.giveBack() }
+                        giveBack()
+                    }
+                )
+            } else {
+                held = (send, giveBack)
+                newDevicesDecided = false
+                newDevices = NewDevices(identities: identities)
+            }
+        } catch {
+            fail(error)
+            giveBack()
+        }
+    }
+
+    /// Every new device has an answer: the held send goes once the sheet is gone.
+    func decidedNewDevices() {
+        newDevicesDecided = true
+    }
+
+    /// The New Devices sheet closed.
+    func closedNewDevices() {
+        guard let held else { return }
+        self.held = nil
+        if newDevicesDecided {
+            Task { await attempt(held.send, giveBack: held.giveBack) }
+        } else {
+            held.giveBack()
         }
     }
 
@@ -372,14 +462,15 @@ final class ConversationModel {
                 return
             }
             Self.log.info("Sending \(attachment.filename, privacy: .private) (\(attachment.mimetype, privacy: .public))")
-            do {
+            // Queued or refused, the core no longer needs the temporary copy; held up by new
+            // devices, it's kept until they're decided.
+            await attempt {
                 try await controller.sendAttachment(attachment: attachment, replyTo: replyID)
-            } catch {
-                Self.log.error("Sending an attachment failed: \(String(describing: error), privacy: .private)")
-                fail(error)
+                AttachmentMaker.remove(attachment)
+            } giveBack: {
+                Self.log.error("An attachment wasn't sent")
+                AttachmentMaker.remove(attachment)
             }
-            // Queued or refused, the core no longer needs the temporary copy.
-            AttachmentMaker.remove(attachment)
         }
     }
 
@@ -422,9 +513,9 @@ final class ConversationModel {
         draftTask?.cancel()
         guard let model, draftLoaded, editing == nil else { return }
         let text = self.text
-        let roomID = self.roomID
+        let ref = self.ref
         let root = threadRoot
-        Task { await model.saveDraft(roomID: roomID, threadRoot: root, text: text) }
+        Task { await model.saveDraft(ref, threadRoot: root, text: text) }
     }
 
     /// A draft typed on another device shows here if nothing's typed here: it never replaces words
@@ -433,10 +524,10 @@ final class ConversationModel {
         guard draftArrivals == nil else { return }
         draftArrivals = NotificationCenter.default.addObserver(forName: .xeniaDraftArrived, object: nil, queue: .main) { [weak self] note in
             let info = note.userInfo
-            guard let room = info?["room"] as? String, let text = info?["text"] as? String else { return }
+            guard let key = info?["conversation"] as? String, let text = info?["text"] as? String else { return }
             let thread = info?["thread"] as? String
             MainActor.assumeIsolated {
-                guard let self, room == self.roomID, thread == self.threadRoot,
+                guard let self, key == self.ref.key, thread == self.threadRoot,
                       self.editing == nil, self.text.isEmpty, !text.isEmpty else { return }
                 self.restoringDraft = true
                 self.text = text
@@ -502,9 +593,9 @@ final class ConversationModel {
     }
 
     /// Sends a copy of a message to another conversation.
-    func forward(_ message: TimelineMessage, to roomID: String) async throws {
+    func forward(_ message: TimelineMessage, to target: ConversationRef) async throws {
         guard let controller else { throw XeniaError.NotFound }
-        try await controller.forward(rowId: message.id, toRoomId: roomID)
+        try await controller.forward(rowId: message.id, to: target)
     }
 
     /// Copies a matrix.to link to the message.

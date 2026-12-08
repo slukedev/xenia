@@ -18,6 +18,14 @@ final class TimelineLayout: UICollectionViewLayout {
     var springsEnabled = false {
         didSet { if !springsEnabled { springs.reset() } }
     }
+    /// Moves the scroll position without the rows trailing it: the keyboard carrying the
+    /// conversation along while the finger tucks it away moves every row together.
+    func withoutSprings(_ body: () -> Void) {
+        holdsSprings = true
+        defer { holdsSprings = false }
+        body()
+    }
+    private var holdsSprings = false
     /// Set for one update: rows added at the end arrive instead of appearing.
     var animatesAppends = false
     /// How each row added at the end arrives, for one update.
@@ -306,8 +314,9 @@ final class TimelineLayout: UICollectionViewLayout {
         guard let collectionView else { return false }
         if newBounds.width != collectionView.bounds.width { return true }
         let delta = newBounds.minY - collectionView.bounds.minY
-        if springsEnabled, delta != 0 { springs.scrolled(by: delta, in: newBounds) }
-        return (springsEnabled && delta != 0) || hasUnmeasuredRows(in: newBounds.insetBy(dx: 0, dy: -Self.overscan))
+        let springs = springsEnabled && !holdsSprings && delta != 0
+        if springs { self.springs.scrolled(by: delta, in: newBounds) }
+        return springs || hasUnmeasuredRows(in: newBounds.insetBy(dx: 0, dy: -Self.overscan))
     }
 
     override func invalidationContext(forBoundsChange newBounds: CGRect) -> UICollectionViewLayoutInvalidationContext {
@@ -329,14 +338,12 @@ final class TimelineLayout: UICollectionViewLayout {
         invalidateLayout(with: SpringContext())
     }
 
-    fileprivate func visibleIDs(in rect: CGRect) -> [(id: String, midY: CGFloat)] {
-        var result: [(String, CGFloat)] = []
+    fileprivate func forEachVisibleRow(in rect: CGRect, _ body: (String, CGFloat) -> Void) {
         var index = firstIndex(atOrBelow: rect.minY)
         while index < frames.count, index < ids.count, frames[index].minY <= rect.maxY {
-            result.append((ids[index], frames[index].midY))
+            body(ids[index], frames[index].midY)
             index += 1
         }
-        return result
     }
 
     // MARK: Updates
@@ -394,7 +401,7 @@ private final class RowSprings {
     /// Weak: the display link keeps this alive, and it can outlive the conversation when someone
     /// leaves mid-flick.
     private weak var layout: TimelineLayout?
-    private var states: [String: (offset: CGFloat, velocity: CGFloat)] = [:]
+    private var states: [String: RowSpring] = [:]
     private var link: CADisplayLink?
     private var touchY: CGFloat?
     private var lastTick: CFTimeInterval = 0
@@ -423,12 +430,10 @@ private final class RowSprings {
             touchY = pan.location(in: collectionView).y
         }
         let anchor = touchY ?? bounds.midY
-        for (id, midY) in layout.visibleIDs(in: bounds) {
-            let distance = abs(anchor - midY)
-            let resistance = min(distance / Self.reach, 1)
-            var state = states[id] ?? (0, 0)
-            state.offset = max(-Self.maxOffset, min(Self.maxOffset, state.offset + delta * resistance))
-            states[id] = state
+        layout.forEachVisibleRow(in: bounds) { id, midY in
+            let resistance = min(abs(anchor - midY) / Self.reach, 1)
+            let offset = states[id, default: RowSpring()].offset + delta * resistance
+            states[id, default: RowSpring()].offset = max(-Self.maxOffset, min(Self.maxOffset, offset))
         }
         start()
     }
@@ -441,6 +446,8 @@ private final class RowSprings {
     private func start() {
         guard link == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        let fastest = Float(layout?.collectionView?.window?.windowScene?.screen.maximumFramesPerSecond ?? 120)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: fastest, preferred: fastest)
         link.add(to: .main, forMode: .common)
         self.link = link
         lastTick = 0
@@ -456,21 +463,18 @@ private final class RowSprings {
         guard let layout else { return stop() }
         let dt = lastTick == 0 ? 1.0 / 120 : min(link.timestamp - lastTick, 1.0 / 30)
         lastTick = link.timestamp
+        // In place, by index: iterating a copy would copy the whole table on every frame.
         var moving = false
-        for (id, state) in states {
-            var (x, v) = state
-            let a = -Self.stiffness * x - Self.damping * v
-            v += a * dt
-            x += v * dt
-            if abs(x) < 0.05 && abs(v) < 0.5 {
-                states[id] = nil
-            } else {
-                states[id] = (x, v)
-                moving = true
-            }
+        var index = states.startIndex
+        while index != states.endIndex {
+            if !states.values[index].advance(by: CGFloat(dt), stiffness: Self.stiffness, damping: Self.damping) { moving = true }
+            states.formIndex(after: &index)
         }
         layout.springsMoved()
         // Settled: stop, even under a resting finger. The next scroll starts it again.
-        if !moving { stop() }
+        if !moving {
+            states.removeAll(keepingCapacity: true)
+            stop()
+        }
     }
 }

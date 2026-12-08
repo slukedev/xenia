@@ -68,11 +68,23 @@ struct LiftPress: UIGestureRecognizerRepresentable {
     let isEnabled: Bool
     let onLift: () -> Void
 
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
     func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
         let press = UILongPressGestureRecognizer()
         press.minimumPressDuration = 0.32
         press.isEnabled = isEnabled
+        press.delegate = context.coordinator
         return press
+    }
+
+    /// A link, a link's card, a photo or a file is a button inside the bubble. Its tap waits
+    /// for the hold to fail (the finger lifting first), so holding it lifts the message instead
+    /// of opening it. Scrolling never waits.
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizer(_ press: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            !(other is UIPanGestureRecognizer)
+        }
     }
 
     func updateUIGestureRecognizer(_ recognizer: UILongPressGestureRecognizer, context: Context) {
@@ -133,6 +145,7 @@ struct LiftedMessageView: View {
                 TapbackBar(message: lifted.message, suggestions: lifted.suggestions, shown: shown, choosingEmoji: $choosingEmoji) { emoji in
                     react(emoji)
                 }
+                .environment(\.conversationContext, lifted.context)
                 .fixedSize()
                 .scaleEffect(shown || reduceMotion ? 1 : 0.4, anchor: lifted.message.isOwn ? .bottomTrailing : .bottomLeading)
                 .opacity(shown ? 1 : 0)
@@ -266,6 +279,8 @@ private struct TapbackBar: View {
     @Binding var choosingEmoji: Bool
     let choose: (String) -> Void
 
+    @Environment(\.conversationContext) private var context
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     static let height: CGFloat = 52
@@ -279,7 +294,7 @@ private struct TapbackBar: View {
                     Text(emoji)
                         .font(.system(size: 27))
                         .frame(width: Self.cell, height: Self.cell)
-                        .background(isMine ? AnyShapeStyle(Color.ownBubble) : AnyShapeStyle(.clear), in: .circle)
+                        .background(isMine ? AnyShapeStyle(context.ownBubble.fillColor) : AnyShapeStyle(.clear), in: .circle)
                         .contentShape(.circle)
                 }
                 .buttonStyle(PressScaleButtonStyle())

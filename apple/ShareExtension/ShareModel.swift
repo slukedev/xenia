@@ -1,9 +1,10 @@
 import Foundation
+import ImageIO
 import Intents
 import LocalAuthentication
 import Observation
 import OSLog
-import UIKit
+import SwiftUI
 import XeniaCore
 
 /// The share sheet's state: the session opened from the app's stores, the conversations to choose
@@ -16,7 +17,10 @@ final class ShareModel {
 
     private(set) var phase = Phase.opening
     private(set) var targets: [ShareTarget] = []
+    /// Every account the conversations come from, to say which each is in when there are several.
+    private(set) var accounts: [AccountLabel] = []
     var query = ""
+    /// The chosen conversation, as a `ConversationRef.key`.
     var selectedID: String?
     var comment = ""
     /// Nil while the shared items are still being read.
@@ -26,14 +30,14 @@ final class ShareModel {
     private(set) var progress: Double = 0
     /// A send that failed, worded.
     var failure: String?
-    private(set) var avatars: [String: UIImage] = [:]
+    private(set) var avatars: [String: PlatformImage] = [:]
     /// Bumped when the share went, for the haptic.
     private(set) var sentCount = 0
 
     /// Called once: true when everything was sent (or handed to the app), false when cancelled.
     @ObservationIgnored var onFinish: ((Bool) -> Void)?
-    @ObservationIgnored private var session: ShareSession?
-    @ObservationIgnored private var pending: (roomID: String, share: PendingShare)?
+    private var session: ShareSession?
+    @ObservationIgnored private var pending: (key: String, share: PendingShare)?
     @ObservationIgnored private var sendTask: Task<Void, Never>?
     @ObservationIgnored private var suggestedID: String?
 
@@ -44,12 +48,36 @@ final class ShareModel {
         return trimmed.isEmpty ? targets : filterShareTargets(targets: targets, query: trimmed)
     }
 
-    var selected: ShareTarget? {
-        targets.first { $0.id == selectedID }
+    nonisolated static func key(_ target: ShareTarget) -> String {
+        ConversationRef(accountId: target.accountId, id: target.id).key
     }
 
+    /// The account a conversation is in, named only when there are several.
+    func account(of target: ShareTarget) -> AccountLabel? {
+        guard accounts.count > 1 else { return nil }
+        return accounts.first { $0.id == target.accountId }
+    }
+
+    var selected: ShareTarget? {
+        targets.first { Self.key($0) == selectedID }
+    }
+
+    /// The accounts are open: until then the cached list shows, and nothing can go yet.
+    var isLive: Bool { session != nil }
+
     var canSend: Bool {
-        phase == .ready && selected != nil && !isSending && !(content?.pieces.isEmpty ?? true)
+        phase == .ready && isLive && selected != nil && !isSending && !(content?.pieces.isEmpty ?? true)
+    }
+
+    /// Whether the app can take over a failed share. An XMPP account sends from here or not at
+    /// all: only one process can hold its session, and the app sends from its own composer.
+    var canSendLater: Bool {
+        guard let target = selected else { return false }
+        return network(of: target) != .xmpp
+    }
+
+    private func network(of target: ShareTarget) -> Network? {
+        accounts.first { $0.id == target.accountId }?.network
     }
 
     /// Once something has gone, the share can't change: trying again sends the rest of it.
@@ -72,6 +100,31 @@ final class ShareModel {
         }
     }
 
+    /// The conversations as the app last listed them, shown at once; the live list replaces them
+    /// once the accounts are open.
+    private func showCached() async {
+        guard targets.isEmpty, let saved = await Self.loadCache(), !saved.targets.isEmpty else { return }
+        guard session == nil else { return }
+        accounts = saved.accountLabels
+        targets = suggestedFirst(saved.shareTargets)
+        phase = .ready
+    }
+
+    @concurrent
+    private static func loadCache() async -> ShareTargetCache.Saved? {
+        ShareTargetCache.load()
+    }
+
+    /// A suggestion the system offered goes first, already chosen.
+    private func suggestedFirst(_ list: [ShareTarget]) -> [ShareTarget] {
+        var list = list
+        if let suggestedID, let index = list.firstIndex(where: { Self.key($0) == suggestedID || $0.id == suggestedID }) {
+            if selectedID == nil || selectedID == suggestedID { selectedID = Self.key(list[index]) }
+            list.insert(list.remove(at: index), at: 0)
+        }
+        return list
+    }
+
     func unlock() {
         Task {
             let context = LAContext()
@@ -86,23 +139,26 @@ final class ShareModel {
     }
 
     private func open() async {
+        let clock = ContinuousClock()
+        let started = clock.now
+        await showCached()
+        Self.log.notice("Cached list in \((clock.now - started).milliseconds, privacy: .public) ms")
         do {
             guard let session = try await openShareSession(
-                config: AppEnvironment.clientConfig(forExtension: true),
+                config: AppEnvironment.clientConfig(forExtension: true, srvResolver: SrvLookup()),
                 secrets: AppEnvironment.secretStore()
             ) else {
                 phase = .signedOut
                 return
             }
             self.session = session
-            var targets = await session.conversations()
-            // A suggestion the system offered goes first, already chosen.
-            if let suggestedID, let index = targets.firstIndex(where: { $0.id == suggestedID }) {
-                targets.insert(targets.remove(at: index), at: 0)
-            } else {
-                selectedID = nil
-            }
-            self.targets = targets
+            let opened = clock.now - started
+            let live = await session.conversations()
+            Self.log.notice("Opened in \(opened.milliseconds, privacy: .public) ms, listed in \((clock.now - started - opened).milliseconds, privacy: .public) ms")
+            accounts = session.accounts()
+            targets = suggestedFirst(live)
+            // A choice made from the cached list stays, if the conversation is still there.
+            if let selectedID, !targets.contains(where: { Self.key($0) == selectedID }) { self.selectedID = nil }
             phase = .ready
         } catch {
             Self.log.error("Couldn't open the session: \(String(describing: error), privacy: .private)")
@@ -112,30 +168,43 @@ final class ShareModel {
 
     func avatar(for target: ShareTarget, pixels: Int) async {
         guard let url = target.avatarUrl, avatars[url] == nil, let session else { return }
-        guard let data = try? await session.loadAvatar(mxcUrl: url, sizePx: UInt32(pixels)),
-              let image = await Self.decode(data) else { return }
+        guard let data = try? await session.loadAvatar(accountId: target.accountId, mxcUrl: url, sizePx: UInt32(pixels)),
+              let image = await Self.decode(data, pixels: pixels) else { return }
         avatars[url] = image
     }
 
+    /// Decoded at the size it's drawn: a server may send a photo far larger than asked for, and
+    /// the extension's memory is small.
     @concurrent
-    private static func decode(_ data: Data) async -> UIImage? {
-        await UIImage(data: data)?.byPreparingForDisplay()
+    private static func decode(_ data: Data, pixels: Int) async -> sending PlatformImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(pixels, 1),
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        #if os(macOS)
+        return NSImage(cgImage: image, size: .zero)
+        #else
+        return UIImage(cgImage: image)
+        #endif
     }
 
     func send() {
         guard canSend, let session, let target = selected, let content else { return }
         failure = nil
         let share: PendingShare
-        if let pending, pending.roomID == target.id {
+        if let pending, pending.key == Self.key(target) {
             share = pending.share
         } else {
             do {
-                share = try session.prepare(roomId: target.id, items: content.items, comment: comment)
+                share = try session.prepare(conversation: ConversationRef(accountId: target.accountId, id: target.id), items: content.items, comment: comment)
             } catch {
                 failure = Copy.error(error)
                 return
             }
-            pending = (target.id, share)
+            pending = (Self.key(target), share)
         }
         isSending = true
         sendTask = Task {
@@ -149,7 +218,16 @@ final class ShareModel {
             do {
                 let outcome = try await share.send()
                 progress = 1
-                if outcome == .sent { Self.donate(target) }
+                switch outcome {
+                case .sent where !AppGroup.isAppLockOn:
+                    // 360 px, as the share sheet's suggestions want; the row's small copy isn't enough.
+                    let face = if let url = target.avatarUrl {
+                        try? await session.loadAvatar(accountId: target.accountId, mxcUrl: url, sizePx: 360)
+                    } else { Data?.none }
+                    Self.donate(target, face: face)
+                case .sent: break
+                case .handedOff: OutboxSignal.post()
+                }
                 finish(sent: true)
             } catch {
                 if Task.isCancelled { return }
@@ -157,7 +235,12 @@ final class ShareModel {
                 isSending = false
                 // Nothing went yet: the choice and the message can still change.
                 if share.nothingSent() { pending = nil }
-                failure = Copy.error(error)
+                // An XMPP account that can't connect from here is most often busy in the app.
+                if network(of: target) == .xmpp, case .ServerUnreachable? = error as? XeniaError {
+                    failure = ShareCopy.accountBusy
+                } else {
+                    failure = Copy.error(error)
+                }
             }
         }
     }
@@ -168,6 +251,7 @@ final class ShareModel {
         Task {
             do {
                 try await share.handOff()
+                OutboxSignal.post()
                 finish(sent: true)
             } catch {
                 failure = Copy.error(error)
@@ -194,14 +278,15 @@ final class ShareModel {
     }
 
     /// Tells the system who was shared to, so the share sheet suggests the conversation next
-    /// time. Names and IDs only, as the app's own donations.
-    private static func donate(_ target: ShareTarget) {
+    /// time. Names, IDs and the face shown here, as the app's own donations.
+    private static func donate(_ target: ShareTarget, face: Data?) {
+        let image = face.map { INImage(imageData: $0) }
         let recipients = target.dmUserId.map { id in
             [INPerson(
                 personHandle: INPersonHandle(value: id, type: .unknown),
                 nameComponents: nil,
                 displayName: target.name,
-                image: nil,
+                image: image,
                 contactIdentifier: nil,
                 customIdentifier: id
             )]
@@ -211,14 +296,19 @@ final class ShareModel {
             outgoingMessageType: .outgoingMessageText,
             content: nil,
             speakableGroupName: target.dmUserId == nil ? INSpeakableString(spokenPhrase: target.name) : nil,
-            conversationIdentifier: target.id,
+            conversationIdentifier: key(target),
             serviceName: nil,
             sender: nil,
             attachments: nil
         )
+        #if os(iOS)
+        if target.dmUserId == nil, let image {
+            intent.setImage(image, forParameterNamed: \.speakableGroupName)
+        }
+        #endif
         let interaction = INInteraction(intent: intent, response: nil)
         interaction.direction = .outgoing
-        interaction.groupIdentifier = target.id
+        interaction.groupIdentifier = key(target)
         Task {
             do {
                 try await interaction.donate()
@@ -227,4 +317,8 @@ final class ShareModel {
             }
         }
     }
+}
+
+private extension Duration {
+    var milliseconds: Int64 { components.seconds * 1000 + components.attoseconds / 1_000_000_000_000_000 }
 }

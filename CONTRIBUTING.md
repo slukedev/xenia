@@ -17,10 +17,16 @@ applies here.
   ```
 
 - **XcodeGen**, which writes the Xcode project from `apple/project.yml`: `brew install xcodegen`.
-- **Node 22** or later, for the test server's scripts and the push gateway.
-- For the local test server: [uv](https://docs.astral.sh/uv/) (`brew install uv`), or Python 3.10
-  or later. `scripts/dev/homeserver.sh` installs Synapse with it the first time it runs, into
+- **Node 22**, for the test server's scripts and the push gateway.
+- For the local Matrix server: [uv](https://docs.astral.sh/uv/) (`brew install uv`), or Python
+  3.10 or later. `scripts/dev/homeserver.sh` installs Synapse with it the first time it runs, into
   `~/.cache/matrix-client/synapse`.
+- For XMPP: a checkout of [Quark](https://github.com/slukedev/quark), built with the same Rust,
+  and [mkcert](https://github.com/FiloSottile/mkcert) (`brew install mkcert`) for a certificate
+  the apps trust.
+
+You don't need `protoc`: the vendored libsignal ships its generated protobuf code
+(`third_party/libsignal/README.md` says how to regenerate it).
 
 ## Building
 
@@ -44,6 +50,22 @@ yours notify while the app runs. On the simulator, run the local gateway with
 Run `xcodegen` whenever you add, move or remove a Swift file. The Xcode project itself isn't
 committed.
 
+### Quark for XMPP
+
+The README's [Getting started](README.md#xmpp) has the whole setup: build Quark, give it a
+certificate for `localhost` from mkcert, write a small `target/quark-dev/quark.toml` and start
+it from the repository's root. Then make accounts with `quark ctl`, which reads one JSON request
+from stdin and prints the answer:
+
+```bash
+echo '{"cmd":"account.create","args":{"host":"localhost","user":"maya","password":"a long password"}}' \
+  | ../quark/target/release/quark --config target/quark-dev/quark.toml ctl
+```
+
+Sign in to Xenia as `maya@localhost`. To chat from the other side, sign in to the same server
+with any XMPP app, or add a second account in Xenia. Quark's settings change live with
+`settings.set` through `quark ctl`; its `docs/config.md` and `docs/admin-api.md` list them.
+
 ### TestFlight
 
 ```bash
@@ -60,19 +82,33 @@ exist in App Store Connect first, under the bundle ID being built.
 ## Tests
 
 ```bash
-cargo test -p xenia-core
+cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 xcodebuild test -project apple/Xenia.xcodeproj -scheme "Xenia macOS"
 (cd services/push-gateway && npm test)
 ```
 
-CI runs all of these except the Swift tests, plus `cargo fmt --check` and a build of the Mac app.
-New rules in the core come with tests in the same file; new copy comes with a test in
-`apple/Tests/CopyTests.swift` when its wording depends on data (counts, names, lists).
+The XMPP tests in `crates/xenia-xmpp` and `crates/xenia-core` start real Quark servers, one per
+test on free loopback ports. Point `QUARK_BIN` at a release build:
+
+```bash
+(cd ../quark && cargo build --release --locked --bin quark)
+QUARK_BIN=../quark/target/release/quark cargo test --workspace
+```
+
+Without a binary there, they print a note and pass without running, so run them yourself for
+anything that touches XMPP. The OMEMO interop test against Gajim's implementation runs when
+`XENIA_OMEMO_INTEROP_PYTHON` names a Python with `oldmemo[xml]` installed; see
+`crates/xenia-omemo/README.md`. Run it for any change to `xenia-omemo` or `third_party/libsignal`.
+
+CI runs clippy, `cargo fmt --check`, `cargo test -p xenia-core` (without Quark), the push
+gateway's tests and a build of the Mac app. New rules in the core come with tests in the same
+file; new copy comes with a test in `apple/Tests/CopyTests.swift` when its wording depends on
+data (counts, names, lists).
 
 ## How the code is organized
 
-Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first. Three rules matter most:
+Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first. Four rules matter most:
 
 - **Decisions live in Rust.** If both platforms would write the same `if`, it belongs in
   `crates/xenia-core`, and the apps receive records that are ready to draw.
@@ -81,12 +117,21 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) first. Three rules matter most
   formatters for lists, counts, dates and sizes instead of joining strings.
 - **Platform services come in through traits** such as `SecretStore`. The core never calls a
   platform API.
+- **Networks stay behind `NetworkAccount`.** The app works with accounts, `ConversationRef`s
+  and each account's capabilities, and goes through `Messenger::matrix` only for what just
+  Matrix has. What a network can't do is a capability flag the app checks, and calls to it fail
+  with `XeniaError::Unsupported`. XMPP protocol work goes in `crates/xenia-xmpp` and OMEMO in
+  `crates/xenia-omemo`; the core's `networks/xmpp` maps them onto the shared records.
 
 ## Style
 
 - Rust: `cargo fmt` (settings in `rustfmt.toml`) and `cargo clippy` with no warnings.
 - Swift: Swift 6 with strict concurrency. Match the code around you: its naming, its structure,
   how much it comments.
+- Treat everything from the network as hostile: bound sizes, validate addresses and ids, and
+  never log message text, keys, tokens or passwords (xenia-xmpp has a test for its logs).
+- Leave `third_party/` as upstream wrote it, apart from the changes its READMEs describe. Add
+  any new one to that README, and for libsignal also as a file in `patches/`.
 - Comments are few and short, and explain why, not what. No commented-out code or leftover
   logging.
 - Copy reads like Apple wrote it: plain, specific, and in sentence case. Errors say what happened

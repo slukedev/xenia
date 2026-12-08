@@ -1,11 +1,11 @@
-//! The Mac app's launch, headless, against the local test server: restore, then sign in when
-//! nothing was saved, as `AppModel.start` does with `-XeniaDevSignIn`. The session secret lives in
-//! a file in the data folder, so several runs at once share it the way copies of the app share the
+//! The Mac app's launch, headless, against the local test server: start, then add an account when
+//! none was saved, as `AppModel.start` does with `-XeniaDevSignIn`. The secrets live in a file in
+//! the data folder, so several runs at once share them the way copies of the app share the
 //! Keychain.
 //!
 //!   cargo run -p xenia-core --example session_flow -- <data dir> <user> <password> <seconds> [sign-out]
 //!
-//! An empty password only restores.
+//! An empty password only restores. `sign-out` removes every account at the end.
 
 use std::{
     collections::HashMap,
@@ -15,6 +15,9 @@ use std::{
 };
 
 use xenia_core::*;
+
+#[path = "common/mod.rs"]
+mod common;
 
 /// Secrets in a JSON file, read and written on every call.
 struct FileSecrets(PathBuf, Mutex<()>);
@@ -47,29 +50,6 @@ impl SecretStore for FileSecrets {
     }
 }
 
-struct Log;
-
-impl ClientListener for Log {
-    fn on_session_changed(&self, state: SessionState) {
-        match state {
-            SessionState::SignedIn { account } => println!("session: signed in as {}", account.user_id),
-            other => println!("session: {other:?}"),
-        }
-    }
-    fn on_account_changed(&self, _: Account) {}
-    fn on_connection_changed(&self, state: ConnectionState) {
-        println!("connection: {state:?}");
-    }
-    fn on_rooms_changed(&self, rooms: Vec<RoomSummary>, is_loaded: bool) {
-        if is_loaded {
-            println!("rooms: {}", rooms.len());
-        }
-    }
-    fn on_incoming_message(&self, _: IncomingMessage) {}
-    fn on_encryption_changed(&self, _: EncryptionStatus) {}
-    fn on_verification_request(&self, _: VerificationPeer) {}
-}
-
 fn folders(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir.join("data/sessions"))
         .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
@@ -85,27 +65,22 @@ async fn main() {
     let seconds: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(5);
     let sign_out = args.next().as_deref() == Some("sign-out");
     std::fs::create_dir_all(&dir).expect("the data dir");
-    let config = ClientConfig {
-        data_dir: dir.join("data").to_string_lossy().into(),
-        cache_dir: dir.join("cache").to_string_lossy().into(),
-        device_name: "Xenia session flow".into(),
-        user_agent: "Xenia/flow".into(),
-        default_server: "localhost:8008".into(),
-    };
     let secrets = Arc::new(FileSecrets(dir.join("secrets.json"), Mutex::new(())));
-    let client = XeniaClient::new(config, secrets, Arc::new(Log));
+    let (messenger, _heard) = common::messenger(common::config(&dir, "session flow"), secrets);
 
-    client.clone().restore().await;
+    messenger.clone().start().await;
     // An empty password stands for launching without a sign-in to fall back on.
-    if client.account().is_none() && !password.is_empty() {
-        let result = client.clone().sign_in("localhost:8008".into(), user, password).await;
-        println!("sign_in: {:?}", result.map(|a| a.user_id));
+    if messenger.accounts().is_empty() && !password.is_empty() {
+        let result = messenger.clone().add_account(common::matrix(&user, &password), common::plain()).await;
+        println!("add_account: {:?}", result.map(|a| a.address));
     }
     tokio::time::sleep(Duration::from_secs(seconds)).await;
-    println!("account: {:?}", client.account().map(|a| a.user_id));
+    println!("accounts: {:?}", messenger.accounts().iter().map(|a| a.address.clone()).collect::<Vec<_>>());
     println!("folders: {:?}", folders(&dir));
     if sign_out {
-        client.sign_out().await;
-        println!("folders after sign-out: {:?}", folders(&dir));
+        for account in messenger.accounts() {
+            messenger.clone().remove_account(account.id).await.unwrap();
+        }
+        println!("folders after removing: {:?}", folders(&dir));
     }
 }

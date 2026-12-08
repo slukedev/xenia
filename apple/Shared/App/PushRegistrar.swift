@@ -17,18 +17,38 @@ import AppKit
 @Observable
 final class PushRegistrar {
     @ObservationIgnored weak var model: AppModel?
-    /// The token and device the pusher was last registered for: a new session on the same phone
-    /// has the same token but needs its own pusher.
-    @ObservationIgnored private var registered: (key: String, device: String)?
+    /// The last registration the servers took. The core registers each account signed in later
+    /// with the same token by itself. A failed refresh keeps it, since the servers still hold the
+    /// pusher, but lets the next try go ahead.
+    @ObservationIgnored private var registered: Registration?
+    /// The token being registered now, so quick returns to the front don't send it twice.
+    @ObservationIgnored private var registering: String?
+    /// Bumped by `reset()`, so a registration still in flight from before it isn't kept.
+    @ObservationIgnored private var generation = 0
+
+    /// A token the servers took, and when. Servers drop a pusher when the gateway rejects its
+    /// token, so it's sent again on each return to the front, at most every ten minutes.
+    struct Registration: Equatable {
+        static let freshFor = Duration.seconds(10 * 60)
+
+        var key: String
+        /// Nil once a refresh failed, so the next return to the front sends it again.
+        var at: ContinuousClock.Instant?
+
+        func covers(_ key: String, now: ContinuousClock.Instant) -> Bool {
+            guard self.key == key, let at else { return false }
+            return at.duration(to: now) < Self.freshFor
+        }
+    }
 
     enum Problem: Equatable {
-        /// Apple didn't give this iPhone a push token (offline, or the build can't receive pushes).
+        /// Apple didn't give this device a push token (offline, or the build can't receive pushes).
         case noToken
-        /// The homeserver didn't accept the pusher.
+        /// A server didn't accept the pusher.
         case serverRefused
     }
 
-    /// Why pushes won't reach this iPhone while Xenia is closed, for Settings. Nil when they will,
+    /// Why pushes won't reach this device while Xenia is closed, for Settings. Nil when they will,
     /// or before the first try.
     private(set) var problem: Problem?
 
@@ -60,7 +80,8 @@ final class PushRegistrar {
         #endif
     }()
 
-    /// This build can receive pushes at all (Mac builds signed to run locally can't).
+    /// This build can receive pushes at all. Mac builds signed to run locally can't, and stay
+    /// quiet about it: they're development copies.
     private static var canReceivePushes: Bool {
         #if os(iOS)
         true
@@ -76,7 +97,12 @@ final class PushRegistrar {
         guard Self.canReceivePushes, AppEnvironment.pushGateway != nil,
               !AppEnvironment.launchFlag("XeniaQuietNotifications") else { return }
         Task {
-            guard await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .authorized else { return }
+            let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+            // Settings asks for permission itself; a push problem would only repeat it.
+            guard status != .denied, status != .notDetermined else {
+                problem = nil
+                return
+            }
             #if targetEnvironment(simulator) && DEBUG
             // The simulator has no real APNs token; the development gateway (scripts/dev)
             // delivers to it by its device ID instead.
@@ -105,30 +131,28 @@ final class PushRegistrar {
 
     func didFail(_ error: Error) {
         Self.log.error("Push registration failed: \(String(describing: error), privacy: .private)")
+        registered = nil
         problem = .noToken
-    }
-
-    /// Before signing out: stop this device's pushes, in case the server keeps the pusher when
-    /// the session ends (it shouldn't, but a failed logout would leave it).
-    func unregister() async {
-        guard let registered, let model else { return }
-        self.registered = nil
-        try? await model.client.unregisterPusher(pushKey: registered.key, appId: Self.appID)
     }
 
     var isRegistered: Bool { registered != nil }
 
-    /// The session ended: the next one registers afresh.
+    /// The last account went: the next one registers afresh.
     func reset() {
+        generation += 1
         registered = nil
+        registering = nil
         problem = nil
     }
 
     private func registerPusher(key: String) async {
-        guard let model, let gateway = AppEnvironment.pushGateway, let device = model.account?.deviceId,
-              registered?.key != key || registered?.device != device else { return }
+        guard let model, let gateway = AppEnvironment.pushGateway, registering != key,
+              registered?.covers(key, now: .now) != true else { return }
+        let started = generation
+        registering = key
+        defer { if generation == started, registering == key { registering = nil } }
         do {
-            try await model.client.registerPusher(registration: PushRegistration(
+            try await model.messenger.registerPush(registration: PushRegistration(
                 pushKey: key,
                 appId: Self.appID,
                 gatewayUrl: gateway,
@@ -136,12 +160,20 @@ final class PushRegistrar {
                 deviceName: AppEnvironment.deviceName,
                 lang: Locale.current.language.languageCode?.identifier ?? "en"
             ))
-            registered = (key, device)
+            guard generation == started else { return }
+            registered = Registration(key: key, at: ContinuousClock.now)
             problem = nil
             Self.log.info("Pushes go to this device through \(gateway, privacy: .public)")
         } catch {
             Self.log.error("Registering the pusher failed: \(String(describing: error), privacy: .private)")
-            problem = .serverRefused
+            guard generation == started else { return }
+            if registered?.key == key {
+                // The servers kept the pusher they took before; only the refresh failed.
+                registered?.at = nil
+            } else {
+                registered = nil
+                problem = .serverRefused
+            }
         }
     }
 }
@@ -153,9 +185,16 @@ final class XeniaAppDelegate: NSObject, UIApplicationDelegate {
     static weak var model: AppModel?
     private var push: PushRegistrar? { Self.model?.push }
 
-    /// The gateway's silent push after something was read on another device.
+    /// The gateway's silent push after something was read on another device. With several
+    /// accounts it carries the account's new count, which the badge takes at once.
     func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
         guard userInfo["xenia_read"] != nil, let model = Self.model else { return .noData }
+        if let account = userInfo["account_id"] as? String, let count = (userInfo["unread_count"] as? NSNumber)?.intValue {
+            var ledger = BadgeLedger.load(from: AppGroup.defaults)
+            ledger.set(count, for: account)
+            ledger.save(to: AppGroup.defaults)
+            model.notifier.updateBadge(ledger.total)
+        }
         await model.catchUp()
         return .newData
     }
@@ -204,10 +243,11 @@ final class XeniaAppDelegate: NSObject, NSApplicationDelegate {
 enum PushSelfTest {
     private static let log = Logger(subsystem: "dev.xenia.matrix", category: "push")
 
-    static func run(roomID: String, eventID: String) async {
+    static func run(accountID: String, roomID: String, eventID: String) async {
         do {
             guard let decoder = try await openPushDecoder(
-                config: AppEnvironment.clientConfig(forExtension: true), secrets: AppEnvironment.secretStore(), extension: .service
+                config: AppEnvironment.clientConfig(forExtension: true), secrets: AppEnvironment.secretStore(), extension: .service,
+                accountId: accountID
             ) else {
                 log.info("PUSHTEST no session")
                 return
@@ -228,7 +268,8 @@ enum PushSelfTest {
             try await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: eventID, content: content, trigger: nil))
             // What the expanded notification shows.
             if let viewer = try await openPushDecoder(
-                config: AppEnvironment.clientConfig(forExtension: true), secrets: AppEnvironment.secretStore(), extension: .content
+                config: AppEnvironment.clientConfig(forExtension: true), secrets: AppEnvironment.secretStore(), extension: .content,
+                accountId: accountID
             ) {
                 let lines = try await viewer.recentMessages(roomId: roomID, limit: 8)
                 log.info("PUSHTEST conversation: \(lines.count) messages, last \(lines.last.map { "\($0.senderName): \(Copy.preview(of: $0.body, sender: nil))" } ?? "-", privacy: .public)")

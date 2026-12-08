@@ -80,7 +80,10 @@ struct MessageBubble: View {
             QuietBubble(symbol: "trash", text: "Message deleted", isOwn: message.isOwn)
         case .encrypted:
             QuietBubble(symbol: "lock", text: "Waiting for this message to unlock", isOwn: message.isOwn)
-                .help(Text("This message is encrypted and this device doesn’t have its key yet. It unlocks when the key arrives from chat backup or another of your devices."))
+                .help(Text(EncryptionCopy.waitingToUnlockHelp))
+        case .undecryptable:
+            QuietBubble(symbol: "lock.slash", text: "Can’t be read on this device", isOwn: message.isOwn)
+                .help(Text(EncryptionCopy.undecryptableHelp))
         case .unsupported:
             QuietBubble(symbol: "questionmark.bubble", text: "Xenia can’t show this message yet", isOwn: message.isOwn)
         }
@@ -119,13 +122,15 @@ struct MessageBubble: View {
     }
 }
 
-/// A bubble for text and files: own messages in the accent color, others in gray, a
+/// A bubble for text and files: own messages in the conversation's color, others in gray, a
 /// mention of me tinted, the tail on the last of a run, and the replied-to message quoted inside.
 struct TextBubble<Content: View>: View {
     let message: TimelineMessage
     /// Off when a link's card below carries the tail.
     var hasTail = true
     @ViewBuilder let content: Content
+
+    @Environment(\.conversationContext) private var context
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.xs + 2) {
@@ -136,23 +141,24 @@ struct TextBubble<Content: View>: View {
         }
         .padding(.horizontal, Theme.Spacing.m)
         .padding(.vertical, Theme.Metrics.bubbleVerticalPadding)
-        .foregroundStyle(message.isOwn ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
-        .tint(message.isOwn ? .white : .accentColor)
+        .foregroundStyle(message.isOwn ? AnyShapeStyle(context.ownBubble.inkColor) : AnyShapeStyle(.primary))
+        .tint(message.isOwn ? context.ownBubble.inkColor : .accentColor)
         .background(
-            BubbleFill(isOwn: message.isOwn, mentionsMe: message.mentionsMe),
+            BubbleFill(isOwn: message.isOwn, mentionsMe: message.mentionsMe, own: context.ownBubble),
             in: BubbleShape(radius: Theme.Metrics.bubbleRadius, tail: message.run.isLast && hasTail ? (message.isOwn ? .trailing : .leading) : nil)
         )
     }
 }
 
-/// The bubble's color. Own: the accent. Others: the Messages gray, tinted orange when they
-/// mention me.
+/// The bubble's color. Own: the conversation's (its account's, or the one chosen in Settings).
+/// Others: the Messages gray, tinted orange when they mention me.
 struct BubbleFill: ShapeStyle {
     let isOwn: Bool
     let mentionsMe: Bool
+    var own = BubblePalette.standard
 
     func resolve(in environment: EnvironmentValues) -> Color.Resolved {
-        if isOwn { return Color.ownBubble.resolve(in: environment) }
+        if isOwn { return own.fill }
         let gray = Color.incomingBubble.resolve(in: environment)
         guard mentionsMe else { return gray }
         let orange = Color.orange.resolve(in: environment)

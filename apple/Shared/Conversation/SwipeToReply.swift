@@ -94,12 +94,33 @@ private struct ReplyPan: UIGestureRecognizerRepresentable {
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        /// Where the finger came down, in the window: a pan's own translation starts again from
+        /// zero as it begins, so it can't tell the drag's direction then.
+        private var start = CGPoint.zero
+
+        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            start = touch.location(in: nil)
+            return true
+        }
+
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = recognizer as? UIPanGestureRecognizer, let view = pan.view else { return false }
+            // Judged by the whole drag so far, which a finger never makes perfectly level.
+            let now = recognizer.location(in: nil)
+            let moved = CGPoint(x: now.x - start.x, y: now.y - start.y)
             // Leave the screen's left edge to the back swipe.
-            if let window = view.window, pan.location(in: window).x < 28 { return false }
-            let velocity = pan.velocity(in: view)
-            return velocity.x > 0 && velocity.x > abs(velocity.y) * 1.8
+            if start.x < 28 { return false }
+            return moved.x > 0 && moved.x > abs(moved.y) * 1.2
+        }
+
+        /// The conversation's scroll and the swipe back from anywhere wait for this to decide,
+        /// or they claim a sideways drag on a bubble first.
+        func gestureRecognizer(_ pan: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            guard let view = pan.view else { return false }
+            if let scroll = other.view as? UIScrollView, other === scroll.panGestureRecognizer, view.isDescendant(of: scroll) {
+                return true
+            }
+            let navigation = sequence(first: view as UIResponder, next: \.next).lazy.compactMap { $0 as? UINavigationController }.first
+            return other === navigation?.interactiveContentPopGestureRecognizer
         }
     }
 }

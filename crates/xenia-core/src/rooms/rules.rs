@@ -2,7 +2,7 @@
 //! notifications, so they always agree. No SDK: these are unit tested.
 
 use crate::{
-    models::{ArchiveSummary, ListFilter, RoomSummary, Scope, UnreadKind},
+    models::{ArchiveSummary, ConversationSummary, ListFilter, Scope, UnreadKind},
     text::normalize_for_search,
 };
 
@@ -38,7 +38,7 @@ pub(crate) fn unread_kind(f: &UnreadFacts) -> UnreadKind {
 
 /// Every word of the query starts a word in the name, address or (for a DM) the other person's
 /// ID, in any order; or appears anywhere in them.
-pub(crate) fn room_matches_query(room: &RoomSummary, query: &str) -> bool {
+pub(crate) fn room_matches_query(room: &ConversationSummary, query: &str) -> bool {
     matches_query(
         query,
         &[&room.name, room.alias.as_deref().unwrap_or_default(), room.dm_user_id.as_deref().unwrap_or_default()],
@@ -60,38 +60,39 @@ pub(crate) fn matches_query(query: &str, fields: &[&str]) -> bool {
 /// One list's conversations, invitations first, then newest activity first. `None` is the unified
 /// list: chats and rooms together, as Messages shows them.
 pub(crate) fn filter_rooms(
-    rooms: &[RoomSummary],
+    rooms: &[ConversationSummary],
     scope: Option<Scope>,
     filter: ListFilter,
     query: &str,
-) -> Vec<RoomSummary> {
+) -> Vec<ConversationSummary> {
     let shown = rooms.iter().filter(|r| {
         scope.is_none_or(|s| r.scope == s)
             && r.is_archived == (filter == ListFilter::Archived)
             && match filter {
                 ListFilter::All | ListFilter::Archived => true,
                 ListFilter::Unread => r.is_unread,
-                ListFilter::Favourites => r.is_favourite,
+                ListFilter::Pinned => r.is_pinned,
             }
             && room_matches_query(r, query)
     });
-    let (mut invites, rest): (Vec<RoomSummary>, Vec<RoomSummary>) = shown.cloned().partition(|r| r.is_invite);
+    let (mut invites, rest): (Vec<ConversationSummary>, Vec<ConversationSummary>) =
+        shown.cloned().partition(|r| r.is_invite);
     invites.extend(rest);
     invites
 }
 
 /// Wants attention from the main list: archived conversations wait in Archived instead.
-pub(crate) fn counts_toward_badge(room: &RoomSummary) -> bool {
+pub(crate) fn counts_toward_badge(room: &ConversationSummary) -> bool {
     room.is_unread && !room.is_archived
 }
 
 /// How many conversations in a scope (or everywhere) want attention, for its tab badge.
-pub(crate) fn unread_total(rooms: &[RoomSummary], scope: Option<Scope>) -> u32 {
+pub(crate) fn unread_total(rooms: &[ConversationSummary], scope: Option<Scope>) -> u32 {
     rooms.iter().filter(|r| scope.is_none_or(|s| r.scope == s) && counts_toward_badge(r)).count() as u32
 }
 
 /// The archived conversations in a scope (or everywhere), for the row that leads to them.
-pub(crate) fn archive_summary(rooms: &[RoomSummary], scope: Option<Scope>) -> ArchiveSummary {
+pub(crate) fn archive_summary(rooms: &[ConversationSummary], scope: Option<Scope>) -> ArchiveSummary {
     let archived = rooms.iter().filter(|r| r.is_archived && scope.is_none_or(|s| r.scope == s));
     let (count, unread) = archived.fold((0, 0), |(count, unread), r| (count + 1, unread + u32::from(r.is_unread)));
     ArchiveSummary { count, unread }
@@ -100,11 +101,16 @@ pub(crate) fn archive_summary(rooms: &[RoomSummary], scope: Option<Scope>) -> Ar
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::models::{NotificationMode, RoomPreview};
+    use crate::models::{EncryptionProtocol, EncryptionState, NotificationMode, RoomPreview};
 
-    pub(crate) fn room(id: &str, name: &str, direct: bool) -> RoomSummary {
-        RoomSummary {
+    /// The account test conversations belong to unless a test says otherwise.
+    pub(crate) const TEST_ACCOUNT: &str = "00000000-0000-4000-8000-000000000001";
+
+    pub(crate) fn room(id: &str, name: &str, direct: bool) -> ConversationSummary {
+        ConversationSummary {
+            account_id: crate::ids::AccountId::parse(TEST_ACCOUNT).expect("a UUID"),
             id: id.into(),
+            version: 0,
             name: name.into(),
             avatar_url: None,
             avatar_seed: id.into(),
@@ -112,9 +118,9 @@ pub(crate) mod tests {
             scope: scope_of(direct),
             is_direct: direct,
             is_dm: direct,
-            is_encrypted: true,
-            is_favourite: false,
-            favourite_order: None,
+            encryption: EncryptionState::Encrypted { protocol: EncryptionProtocol::Megolm },
+            is_pinned: false,
+            pin_order: None,
             is_low_priority: false,
             is_archived: false,
             is_invite: false,
@@ -136,6 +142,10 @@ pub(crate) mod tests {
             timestamp_ms: 0,
             draft: None,
             last_send_state: None,
+            renames_only_for_me: false,
+            inviter_id: None,
+            has_threads: false,
+            join_failed: false,
         }
     }
 
@@ -187,10 +197,10 @@ pub(crate) mod tests {
         let mut unread = room("!a", "Design", false);
         unread.is_unread = true;
         let mut fav = room("!b", "Book Club", false);
-        fav.is_favourite = true;
+        fav.is_pinned = true;
         let rooms = vec![unread, fav];
         assert_eq!(filter_rooms(&rooms, Some(Scope::Rooms), ListFilter::Unread, "").len(), 1);
-        assert_eq!(filter_rooms(&rooms, Some(Scope::Rooms), ListFilter::Favourites, "")[0].id, "!b");
+        assert_eq!(filter_rooms(&rooms, Some(Scope::Rooms), ListFilter::Pinned, "")[0].id, "!b");
         assert_eq!(filter_rooms(&rooms, None, ListFilter::Unread, "").len(), 1);
         assert_eq!(unread_total(&rooms, Some(Scope::Rooms)), 1);
         assert_eq!(unread_total(&rooms, Some(Scope::Chats)), 0);
@@ -202,7 +212,7 @@ pub(crate) mod tests {
         let mut bot = room("!bot", "Telegram bridge bot", true);
         bot.is_archived = true;
         bot.is_unread = true;
-        bot.is_favourite = true;
+        bot.is_pinned = true;
         let mut quiet = room("!old", "Old group", false);
         quiet.is_archived = true;
         let mut maya = room("!maya", "Maya", true);
@@ -215,7 +225,7 @@ pub(crate) mod tests {
         assert_eq!(ids(ListFilter::All, Some(Scope::Chats)), vec!["!maya"]);
         assert_eq!(ids(ListFilter::Unread, None), vec!["!maya"]);
         // Still pinned, so unarchiving puts it back where it was, but not among the pins now.
-        assert!(ids(ListFilter::Favourites, None).is_empty());
+        assert!(ids(ListFilter::Pinned, None).is_empty());
         assert_eq!(ids(ListFilter::Archived, None), vec!["!bot", "!old"]);
         assert_eq!(ids(ListFilter::Archived, Some(Scope::Rooms)), vec!["!old"]);
         assert_eq!(filter_rooms(&rooms, None, ListFilter::Archived, "telegram").len(), 1);

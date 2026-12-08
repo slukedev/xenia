@@ -3,10 +3,10 @@ import XeniaCore
 
 /// A conversation Siri can send to, as plain values so matching runs anywhere.
 nonisolated struct MessageTarget: Sendable, Equatable, Identifiable {
-    /// The room's ID.
+    /// The conversation, as a `ConversationRef.key`.
     let id: String
     let name: String
-    /// For a DM, the other person's Matrix ID.
+    /// For a DM, the other person's address.
     let userID: String?
     let alias: String?
     let isDM: Bool
@@ -17,9 +17,9 @@ nonisolated struct MessageTarget: Sendable, Equatable, Identifiable {
 }
 
 extension MessageTarget {
-    init(_ room: RoomSummary, face: Data? = nil) {
+    init(_ room: ConversationSummary, face: Data? = nil) {
         self.init(
-            id: room.id, name: room.name, userID: room.dmUserId, alias: room.alias,
+            id: room.ref.key, name: room.name, userID: room.dmUserId, alias: room.alias,
             isDM: room.isDm, lastActivity: room.timestampMs, face: face
         )
     }
@@ -115,6 +115,7 @@ nonisolated enum MessageRecipients {
 nonisolated private extension MessageTarget {
     func isIdentified(by identifier: String) -> Bool {
         identifier == id
+            || ConversationRef(key: id)?.id == identifier
             || userID?.caseInsensitiveCompare(identifier) == .orderedSame
             || alias?.caseInsensitiveCompare(identifier) == .orderedSame
     }

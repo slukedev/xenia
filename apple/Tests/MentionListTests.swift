@@ -7,7 +7,7 @@ import Testing
 struct MentionListTests {
     private static func hit(body: Body = .text(text: "hey Luke"), preview: [TextMark], thread: String? = nil) -> MentionHit {
         MentionHit(
-            roomId: "!room:example.org", eventId: "$event", senderId: "@maya:example.org", senderName: "Maya",
+            accountId: "11111111-1111-1111-1111-111111111111", roomId: "!room:example.org", eventId: "$event", senderId: "@maya:example.org", senderName: "Maya",
             senderAvatarUrl: nil, body: body, preview: preview, timestampMs: 0, threadRootId: thread
         )
     }

@@ -4,6 +4,7 @@
 #   scripts/apple/testflight.sh                 # iPhone and Mac
 #   scripts/apple/testflight.sh ios             # one platform (ios or macos)
 #   scripts/apple/testflight.sh --no-upload     # sign and export to target/testflight, upload nothing
+#   scripts/apple/testflight.sh --internal      # a build only internal testers can get
 #
 # Signs with the team in apple/Local.xcconfig. Uploads as the Apple account signed in to Xcode
 # (Settings > Accounts), or with an App Store Connect API key when ASC_KEY_PATH, ASC_KEY_ID and
@@ -16,12 +17,14 @@ APPLE="$ROOT/apple"
 OUT="$ROOT/target/testflight"
 
 upload=true
+internal=false
 platforms=()
 for arg in "$@"; do
   case "$arg" in
     --no-upload) upload=false ;;
+    --internal) internal=true ;;
     ios|macos) platforms+=("$arg") ;;
-    *) echo "usage: $0 [--no-upload] [ios] [macos]" >&2; exit 64 ;;
+    *) echo "usage: $0 [--no-upload] [--internal] [ios] [macos]" >&2; exit 64 ;;
   esac
 done
 (( ${#platforms} )) || platforms=(ios macos)
@@ -51,6 +54,8 @@ cat > "$OUT/ExportOptions.plist" <<PLIST
 	<$upload/>
 	<key>uploadSymbols</key>
 	<true/>
+	<key>testFlightInternalTestingOnly</key>
+	<$internal/>
 </dict>
 </plist>
 PLIST
@@ -65,7 +70,7 @@ for platform in $platforms; do
 
   echo "==> Archiving $scheme"
   xcodebuild archive -quiet -project "$APPLE/Xenia.xcodeproj" -scheme "$scheme" \
-    -destination "$generic" -archivePath "$archive" -allowProvisioningUpdates $auth
+    -destination "$generic" -archivePath "$archive" -derivedDataPath "$OUT/DerivedData" -allowProvisioningUpdates $auth
 
   if $upload; then echo "==> Uploading $scheme"; else echo "==> Exporting $scheme"; fi
   xcodebuild -exportArchive -archivePath "$archive" -exportOptionsPlist "$OUT/ExportOptions.plist" \

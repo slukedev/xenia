@@ -18,6 +18,8 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -28,6 +30,16 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>matrix</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>dev.xenia.xmpp.links</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>xmpp</string>
 			</array>
 		</dict>
 	</array>
@@ -53,7 +65,7 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Xenia uses the camera so you can take photos and videos to send in conversations.</string>
+	<string>Xenia uses the camera to take photos and videos to send in conversations, and to scan codes that add accounts and contacts.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Xenia uses Face ID to unlock your conversations when you turn on the lock in Settings.</string>
 	<key>NSLocalNetworkUsageDescription</key>
@@ -77,6 +89,8 @@
 	<string>$(XENIA_APP_GROUP)</string>
 	<key>XeniaKeychainGroup</key>
 	<string>$(AppIdentifierPrefix)dev.xenia.shared</string>
+	<key>XeniaAccountsKeychainGroup</key>
+	<string>$(AppIdentifierPrefix)dev.xenia.accounts</string>
 	<key>XeniaPushGateway</key>
 	<string>$(XENIA_PUSH_GATEWAY)</string>
 	<key>UIApplicationSceneManifest</key>

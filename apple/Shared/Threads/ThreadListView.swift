@@ -3,7 +3,7 @@ import SwiftUI
 
 /// A room's threads, most recently active first.
 struct ThreadListView: View {
-    let roomID: String
+    let ref: ConversationRef
     let open: (String) -> Void
 
     @Environment(AppModel.self) private var model
@@ -35,7 +35,7 @@ struct ThreadListView: View {
                         Text(failure)
                     } actions: {
                         Button("Try Again") {
-                            Task { await threads.open(roomID: roomID, model: model) }
+                            Task { await threads.open(ref, model: model) }
                         }
                     }
                 } else if threads.isLoading || !threads.hasLoaded {
@@ -53,7 +53,8 @@ struct ThreadListView: View {
                 }
             }
         }
-        .task(id: roomID) { await threads.open(roomID: roomID, model: model) }
+        .environment(\.accountID, ref.accountId)
+        .task(id: ref) { await threads.open(ref, model: model) }
     }
 }
 
@@ -106,18 +107,19 @@ final class ThreadListModel {
     /// Why the list couldn't open (offline, say), until Try Again.
     private(set) var failure: String?
     @ObservationIgnored private var list: ThreadList?
-    @ObservationIgnored private var openedRoom: String?
+    @ObservationIgnored private var openedRoom: ConversationRef?
 
-    func open(roomID: String, model: AppModel) async {
+    func open(_ ref: ConversationRef, model: AppModel) async {
         // Coming back from a thread keeps the list already open.
-        guard list == nil, openedRoom != roomID else { return }
-        openedRoom = roomID
+        guard list == nil, openedRoom != ref else { return }
+        openedRoom = ref
         failure = nil
         isLoading = true
         let events = ThreadEvents()
         events.model = self
         do {
-            list = try await model.client.threadList(roomId: roomID, listener: events)
+            guard let matrix = model.matrix(ref.accountId) else { throw XeniaError.Unsupported }
+            list = try await matrix.threadList(roomId: ref.id, listener: events)
         } catch {
             // Not "No Threads": say what happened, and let Try Again open it afresh.
             failure = Copy.error(error)

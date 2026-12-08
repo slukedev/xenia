@@ -22,7 +22,8 @@ final class DraftSync {
 
     private let store: CloudKeyValueStore
     private let keys: DraftKeyProviding
-    private var account: String?
+    /// The signed-in accounts' addresses (a Matrix ID, an XMPP address): drafts belong to one.
+    private var accounts: Set<String> = []
     private var observer: NSObjectProtocol?
     /// When each draft last changed as far as this device knows, so an older copy never wins.
     private var known: [String: Date] = [:]
@@ -34,13 +35,13 @@ final class DraftSync {
         self.keys = keys
     }
 
-    var isRunning: Bool { account != nil }
+    var isRunning: Bool { !accounts.isEmpty }
 
-    /// Starts for a signed-in account: brings down what other devices left, then follows changes.
-    func start(account: String, center: NotificationCenter = .default, now: Date = .now) {
-        guard self.account != account else { return }
+    /// Starts for the signed-in accounts: brings down what other devices left, then follows changes.
+    func start(accounts: Set<String>, center: NotificationCenter = .default, now: Date = .now) {
+        guard self.accounts != accounts else { return }
         stop(center: center)
-        self.account = account
+        self.accounts = accounts
         observer = center.addObserver(
             forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -57,13 +58,13 @@ final class DraftSync {
     func stop(center: NotificationCenter = .default) {
         if let observer { center.removeObserver(observer) }
         observer = nil
-        account = nil
+        accounts = []
         known = [:]
     }
 
     /// This device's draft changed: the other devices get it.
-    func publish(room: String, thread: String?, text: String, now: Date = .now) {
-        guard let account, let key = keys.key() else { return }
+    func publish(account: String, room: String, thread: String?, text: String, now: Date = .now) {
+        guard accounts.contains(account), let key = keys.key() else { return }
         let cloudKey = Self.cloudKey(account: account, room: room, thread: thread)
         let entry = Entry(account: account, room: room, thread: thread, text: Self.isEmpty(text) ? "" : text, updated: now)
         guard let sealed = Self.seal(entry, with: key) else { return }
@@ -71,20 +72,20 @@ final class DraftSync {
         store.set(sealed, forKey: cloudKey)
     }
 
-    /// Drafts stop syncing: this account's leave iCloud, on every device.
+    /// Drafts stop syncing: these accounts' leave iCloud, on every device.
     func removeAll() {
-        guard let account else { return }
+        guard !accounts.isEmpty else { return }
         for cloudKey in store.keys where cloudKey.hasPrefix(Self.prefix) {
-            if open(cloudKey)?.account == account { store.set(nil, forKey: cloudKey) }
+            if let entry = open(cloudKey), accounts.contains(entry.account) { store.set(nil, forKey: cloudKey) }
         }
         known = [:]
     }
 
     private func receive(keys changed: [String], now: Date = .now) {
-        guard let account else { return }
+        guard !accounts.isEmpty else { return }
         for cloudKey in changed where cloudKey.hasPrefix(Self.prefix) {
             // Removed (tidied away): nothing to apply.
-            guard let entry = open(cloudKey), entry.account == account else { continue }
+            guard let entry = open(cloudKey), accounts.contains(entry.account) else { continue }
             if Self.isEmpty(entry.text), now.timeIntervalSince(entry.updated) > Self.clearedLifetime {
                 store.set(nil, forKey: cloudKey)
                 continue

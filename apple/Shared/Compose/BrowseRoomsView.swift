@@ -3,6 +3,9 @@ import SwiftUI
 
 /// Your server's public rooms, and joining any room by its address.
 struct BrowseRoomsView: View {
+    /// The account whose server to browse, when the screen it opened from says.
+    let account: AccountId?
+
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
@@ -10,32 +13,21 @@ struct BrowseRoomsView: View {
     @State private var isLoading = true
     @State private var failed = false
     @State private var starter = ConversationStarter()
+    @State private var chosen: AccountId?
 
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
-                Text("Browse Rooms").font(.title2.bold())
-                Text("Public rooms on \(serverName). Join one, or enter a room’s address.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding([.horizontal, .top], Theme.Spacing.xl)
-            .padding(.bottom, Theme.Spacing.m)
+        MacSheet(width: MacSheetMetrics.listWidth, dividesBar: true) {
+            MacSheetHeader("Browse Rooms", subtitle: String(localized: "Public rooms on \(serverName). Join one, or enter a room’s address."))
             SearchField(text: $query)
-                .padding(.horizontal, Theme.Spacing.xl)
+                .padding(.horizontal, MacSheetMetrics.margin)
                 .padding(.bottom, Theme.Spacing.s)
-            list.frame(minHeight: 320, maxHeight: 420)
-            Divider()
-            HStack {
-                Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(Theme.Spacing.xl)
+            list.frame(height: MacSheetMetrics.listHeight)
+        } actions: {
+            Button("Done") { dismiss() }
+                .keyboardShortcut(.cancelAction)
         }
-        .frame(width: 480)
-        .task(id: query) { await load() }
+        .task(id: DirectoryQuery(query: query, account: from?.id)) { await load() }
         .errorAlert("Couldn’t Join", message: $starter.error)
         #else
         NavigationStack {
@@ -49,13 +41,21 @@ struct BrowseRoomsView: View {
                     }
                 }
         }
-        .task(id: query) { await load() }
+        .task(id: DirectoryQuery(query: query, account: from?.id)) { await load() }
         .errorAlert("Couldn’t Join", message: $starter.error)
         #endif
     }
 
     private var serverName: String {
-        model.account.map { $0.userId.split(separator: ":").dropFirst().joined(separator: ":") } ?? String(localized: "your server")
+        from?.server.map(SignInModel.display) ?? String(localized: "your server")
+    }
+
+    /// The accounts whose servers list rooms.
+    private var eligible: [AccountInfo] { model.accounts(where: \.publicDirectory) }
+
+    private var from: AccountInfo? {
+        let accounts = eligible
+        return accounts.first { $0.id == chosen } ?? accounts.first { $0.id == account } ?? accounts.first
     }
 
     private var address: String? {
@@ -66,6 +66,11 @@ struct BrowseRoomsView: View {
 
     private var list: some View {
         List {
+            if eligible.count > 1 {
+                Section {
+                    AccountPicker(accounts: eligible, selection: Binding(get: { from?.id }, set: { chosen = $0 }))
+                }
+            }
             if let address {
                 Section {
                     Button { join(address) } label: {
@@ -91,6 +96,7 @@ struct BrowseRoomsView: View {
                 }
             }
         }
+        .environment(\.accountID, from?.id)
         .overlay {
             if isLoading && rooms.isEmpty {
                 ProgressView()
@@ -122,7 +128,8 @@ struct BrowseRoomsView: View {
         let asked = query
         do {
             if !asked.isEmpty { try await Task.sleep(for: .milliseconds(300)) }
-            let found = try await model.client.publicRooms(query: asked)
+            guard let matrix = model.matrix(from?.id) else { return }
+            let found = try await matrix.publicRooms(query: asked)
             guard !Task.isCancelled, asked == query else { return }
             rooms = found
         } catch is CancellationError {
@@ -137,12 +144,18 @@ struct BrowseRoomsView: View {
     }
 
     private func join(_ id: String) {
-        starter.join(id, client: model.client, then: open)
+        guard let account = from?.id else { return }
+        starter.join(id, in: account, messenger: model.messenger) { open($0) }
     }
 
     private func open(_ roomID: String) {
+        guard let account = from?.id else { return }
+        open(ConversationRef(accountId: account, id: roomID))
+    }
+
+    private func open(_ ref: ConversationRef) {
         dismiss()
-        model.navigation.open(roomID: roomID, scope: model.roomsByID[roomID]?.scope ?? .rooms)
+        model.navigation.open(ref)
     }
 }
 

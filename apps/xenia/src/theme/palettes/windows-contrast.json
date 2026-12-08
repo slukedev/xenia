@@ -1,0 +1,22 @@
+{
+  "cssVars": {
+    "light": {
+      "muted-foreground": "#000000E4",
+      "border": "#00000073",
+      "separator": "#00000073",
+      "input": "#000000E4",
+      "primary": "#003E92",
+      "link": "#003E92",
+      "bubble-out": "#003E92"
+    },
+    "dark": {
+      "muted-foreground": "#FFFFFF",
+      "border": "#FFFFFF8B",
+      "separator": "#FFFFFF8B",
+      "input": "#FFFFFF",
+      "link": "#99EBFF",
+      "primary": "#60CDFF",
+      "bubble-out": "#005FB8"
+    }
+  }
+}

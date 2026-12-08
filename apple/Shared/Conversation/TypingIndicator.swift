@@ -7,38 +7,16 @@ struct TypingIndicator: View {
     let people: [Reader]
     let isGroup: Bool
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var isVisible = false
-
-    /// The dots breathe only while someone can see them.
-    private var isPaused: Bool {
-        reduceMotion || !isVisible || scenePhase != .active
-    }
-
     var body: some View {
         HStack(alignment: .bottom, spacing: Theme.Spacing.s) {
             // Faces only where messages show them: in groups, not one-to-one chats.
             if isGroup {
                 TypingFaces(people: people)
             }
-            TimelineView(.animation(minimumInterval: 1 / 30, paused: isPaused)) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                HStack(spacing: 4) {
-                    ForEach(0..<3, id: \.self) { index in
-                        Circle()
-                            .fill(.secondary)
-                            .frame(width: 7, height: 7)
-                            .opacity(reduceMotion ? 0.6 : 0.35 + 0.55 * wave(t, index))
-                            .scaleEffect(reduceMotion ? 1 : 0.9 + 0.12 * wave(t, index))
-                    }
-                }
+            TypingDots()
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
                 .background(Color.incomingBubble, in: ThoughtBubbleShape(radius: Theme.Metrics.bubbleRadius))
-            }
-            .onAppear { isVisible = true }
-            .onDisappear { isVisible = false }
             #if os(iOS)
             if isGroup {
                 Text(label)
@@ -56,10 +34,6 @@ struct TypingIndicator: View {
         #endif
         .accessibilityElement()
         .accessibilityLabel(Text(label))
-    }
-
-    private func wave(_ t: TimeInterval, _ index: Int) -> Double {
-        (sin(t * 6 - Double(index) * 0.9) + 1) / 2
     }
 
     private var label: String {

@@ -21,7 +21,7 @@ struct ReplyQuote: View {
                     Text(name)
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                        .foregroundStyle(isOwn ? AnyShapeStyle(.white) : AnyShapeStyle(barColor))
+                        .foregroundStyle(isOwn ? AnyShapeStyle(context.ownBubble.inkColor) : AnyShapeStyle(barColor))
                     Text(text)
                         .font(.caption)
                         .lineLimit(2)
@@ -32,7 +32,7 @@ struct ReplyQuote: View {
             .padding(.vertical, Theme.Spacing.xs)
             .padding(.horizontal, Theme.Spacing.s)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isOwn ? Color.white.opacity(0.18) : Color.primary.opacity(0.06), in: .rect(cornerRadius: 8, style: .continuous))
+            .background(isOwn ? context.ownBubble.wash : Color.primary.opacity(0.06), in: .rect(cornerRadius: 8, style: .continuous))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -41,7 +41,7 @@ struct ReplyQuote: View {
     }
 
     private var barColor: Color {
-        if isOwn { return .white.opacity(0.8) }
+        if isOwn { return context.ownBubble.inkColor.opacity(0.8) }
         return reply.senderId.map(Color.person) ?? .secondary
     }
 

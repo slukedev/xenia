@@ -20,7 +20,7 @@ use regex::Regex;
 use tracing::warn;
 
 use crate::{
-    client::XeniaClient,
+    client::MatrixAccount,
     content::{Actor, Body, Summary, html_of, mentions_me, one_line, summarize},
     error::Result,
     runtime::run,
@@ -37,6 +37,7 @@ const LOCAL_SCAN: usize = 2_000;
 /// A message that mentions me.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MentionHit {
+    pub account_id: crate::ids::AccountId,
     pub room_id: String,
     pub event_id: String,
     pub sender_id: String,
@@ -288,7 +289,13 @@ fn mark_mentions(text: &str, terms: &[String]) -> Vec<TextMark> {
     out
 }
 
-async fn hit(room: &Room, candidate: Candidate<TimelineEvent>, me: &str, my_name: &str) -> Option<MentionHit> {
+async fn hit(
+    account_id: &crate::ids::AccountId,
+    room: &Room,
+    candidate: Candidate<TimelineEvent>,
+    me: &str,
+    my_name: &str,
+) -> Option<MentionHit> {
     let event = candidate.event;
     let sender = event.sender()?;
     let thread_root_id = thread_root(event.raw());
@@ -306,6 +313,7 @@ async fn hit(room: &Room, candidate: Candidate<TimelineEvent>, me: &str, my_name
     let terms = mention_terms(my_pills(&content, me), me, my_name);
     let preview = mark_mentions(body.text().unwrap_or_default(), &terms);
     Some(MentionHit {
+        account_id: account_id.clone(),
         room_id: candidate.room_id.to_string(),
         event_id: candidate.event_id.to_string(),
         sender_id: sender.to_string(),
@@ -318,11 +326,10 @@ async fn hit(room: &Room, candidate: Candidate<TimelineEvent>, me: &str, my_name
     })
 }
 
-#[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Messages in a conversation that mention me, newest first, at most `limit`. Fails only
     /// when the server can't be asked and this device has nothing to show.
-    pub async fn mentions(&self, room_id: String, limit: u32) -> Result<Vec<MentionHit>> {
+    pub(crate) async fn mentions(&self, room_id: String, limit: u32) -> Result<Vec<MentionHit>> {
         let room = self.sdk_room(&room_id).await?;
         let core = self.core().await?;
         run(async move {
@@ -342,7 +349,7 @@ impl XeniaClient {
             let mut hits = Vec::new();
             // The local copy first: it's decrypted, where the server's might not be.
             for candidate in merge(local.into_iter().chain(server), &room.room_id().to_owned(), limit) {
-                hits.extend(hit(&room, candidate, &me, &my_name).await);
+                hits.extend(hit(&core.account_id, &room, candidate, &me, &my_name).await);
             }
             Ok(hits)
         })

@@ -9,6 +9,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     weak var model: AppModel?
 
     private let center = UNUserNotificationCenter.current()
+    /// What the sweeps read and remove: the system's notifications, or a list in tests.
+    private let shown: any DeliveredNotifications
     private static let log = Logger(subsystem: "dev.xenia.matrix", category: "notifications")
     private static let category = NotificationContent.category
     private static let replyAction = "xenia.reply"
@@ -17,8 +19,11 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// Automated runs (`-XeniaQuietNotifications YES`) never prompt or banner.
     private let isQuiet = AppEnvironment.launchFlag("XeniaQuietNotifications")
     private var placeholderSweep: Task<Void, Never>?
+    /// The badge last set, so an unchanged count isn't set again on every list.
+    private var badge: Int?
 
-    override init() {
+    init(shown: any DeliveredNotifications = SystemDeliveredNotifications()) {
+        self.shown = shown
         super.init()
         center.delegate = self
         Self.registerCategories()
@@ -58,7 +63,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Asks once, after the first sign-in's conversations have loaded, when the reason is clear.
+    /// Asks once, after the first account's conversations have loaded, when the reason is clear.
     func requestAuthorizationIfNeeded() async {
         guard !isQuiet else { return }
         let settings = await center.notificationSettings()
@@ -75,7 +80,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// this one still does.
     func post(_ message: IncomingMessage, preferences: Preferences, unlessPushed: Bool = false) {
         guard !isQuiet else {
-            Self.log.info("Quiet run: skipped a notification for \(message.roomId, privacy: .public)")
+            Self.log.info("Quiet run: skipped a notification for \(message.roomId, privacy: .private(mask: .hash))")
             return
         }
         let wording = NotificationContent.Preferences(
@@ -84,23 +89,28 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             mentionsTimeSensitive: preferences.mentionsTimeSensitive
         )
         let worded = NotificationContent.make(message, preferences: wording)
-        guard let client = model?.client else { return }
+        guard let messenger = model?.messenger else { return }
+        let account = message.accountId
         let media = NotificationMedia(
-            avatar: { mxc, size in try? await client.loadAvatar(mxcUrl: mxc, sizePx: size) },
+            avatar: { mxc, size in try? await messenger.loadAvatar(accountId: account, url: mxc, sizePx: size) },
             picture: { source in
                 let side = NotificationExtras.picturePixels
-                return try? await client.loadThumbnail(source: source, widthPx: side, heightPx: side)
+                return try? await messenger.loadThumbnail(accountId: account, source: source, widthPx: side, heightPx: side)
             }
         )
+        let key = ConversationRef(accountId: message.accountId, id: message.roomId).key
+        let accountAvatar = model?.account(message.accountId)?.avatarUrl
         Task { [center] in
             if unlessPushed {
                 try? await Task.sleep(for: Self.pushGrace)
                 if await Self.wasPushed(message, center: center) { return }
             }
-            let content = await NotificationExtras.finish(worded, message: message, preferences: wording, media: media)
+            let content = await NotificationExtras.finish(
+                worded, message: message, preferences: wording, media: media, accountAvatarURL: accountAvatar
+            )
             // Two messages in the same millisecond keep their own notifications.
             let id = message.eventId ?? String(message.timestampMs)
-            let request = UNNotificationRequest(identifier: "\(message.roomId)-\(id)", content: content, trigger: nil)
+            let request = UNNotificationRequest(identifier: "\(key)-\(id)", content: content, trigger: nil)
             try? await center.add(request)
             if let eventID = message.eventId { await Self.replaceGenericPush(eventID: eventID, center: center) }
         }
@@ -122,56 +132,64 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private static func wasPushed(_ message: IncomingMessage, center: UNUserNotificationCenter) async -> Bool {
-        await center.deliveredNotifications().contains { notification in
+        let key = ConversationRef(accountId: message.accountId, id: message.roomId).key
+        return await center.deliveredNotifications().contains { notification in
             let info = notification.request.content.userInfo
             return notification.request.trigger is UNPushNotificationTrigger
-                && info["roomID"] as? String == message.roomId
+                && notification.request.content.threadIdentifier == key
                 && (info["timestampMs"] as? NSNumber)?.int64Value == message.timestampMs
         }
     }
 
-    func updateBadge(chats: Int, rooms: Int) {
-        guard !isQuiet else { return }
-        center.setBadgeCount(chats + rooms)
+    /// Every account's unread conversations, together.
+    func updateBadge(_ count: Int) {
+        guard !isQuiet, badge != count else { return }
+        badge = count
+        center.setBadgeCount(count)
     }
 
-    /// Removes a conversation's notifications once it's been read.
-    func clear(roomID: String) {
-        clear(roomIDs: [roomID])
+    /// Removes the notifications of every conversation in `refs`, in one pass.
+    func clear(refs: Set<ConversationRef>) {
+        guard !isQuiet, !refs.isEmpty else { return }
+        let keys = Set(refs.map(\.key))
+        sweep { NotificationSweep.inConversations($0, keys: keys) }
     }
 
-    /// Removes the notifications of every conversation in `roomIDs`, in one pass.
-    func clear(roomIDs: Set<String>) {
-        guard !isQuiet else { return }
-        Task { [center] in
-            let delivered = await center.deliveredNotifications()
-            let ids = delivered.filter { roomIDs.contains($0.request.content.threadIdentifier) }.map(\.request.identifier)
-            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
-        }
+    /// Removes every notification of these accounts (marked all read, or removed).
+    func clear(accounts: Set<AccountId>) {
+        guard !isQuiet, !accounts.isEmpty else { return }
+        sweep { NotificationSweep.inAccounts($0, accounts: accounts) }
     }
 
     /// Removes the notifications of conversations read since they arrived, here or on another
     /// device: the conversation is read and nothing newer than the notification came since.
-    func clearRead(in rooms: [RoomSummary]) {
+    func clearRead(in conversations: [ConversationSummary]) {
         guard !isQuiet else { return }
-        let read = Dictionary(rooms.filter { !$0.isUnread }.map { ($0.id, $0.timestampMs) }, uniquingKeysWith: max)
-        guard !read.isEmpty else { return }
-        Task { [center] in
-            let delivered = await center.deliveredNotifications()
-            let ids = delivered.filter { notification in
-                guard let latest = read[notification.request.content.threadIdentifier] else { return false }
-                // A notification the extension couldn't word carries no message time, only when
-                // it arrived, a little after the message was sent.
-                if let sent = (notification.request.content.userInfo["timestampMs"] as? NSNumber)?.int64Value {
-                    return sent <= latest
-                }
-                return Int64(notification.date.timeIntervalSince1970 * 1000) - 30_000 <= latest
-            }.map(\.request.identifier)
-            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+        sweep { delivered in
+            NotificationSweep.read(delivered, readUpTo: NotificationSweep.readUpTo(conversations))
         }
     }
 
+    /// The sweeps queue up, so a burst of read changes never interleaves two passes over the
+    /// same notifications. The matching runs off the main actor.
+    private func sweep(_ choose: @escaping @Sendable ([DeliveredNote]) -> [String]) {
+        let previous = lastSweep
+        lastSweep = Task { [shown] in
+            await previous?.value
+            await Self.run(shown, choose)
+        }
+    }
+
+    @concurrent
+    private static func run(_ shown: any DeliveredNotifications, _ choose: @Sendable ([DeliveredNote]) -> [String]) async {
+        let ids = choose(await shown.delivered())
+        shown.remove(ids)
+    }
+
+    private var lastSweep: Task<Void, Never>?
+
     func clearAll() {
+        badge = 0
         center.removeAllDeliveredNotifications()
         center.setBadgeCount(0)
     }
@@ -196,51 +214,65 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping @Sendable () -> Void
     ) {
-        let info = response.notification.request.content.userInfo
-        guard let roomID = info["roomID"] as? String else { return completionHandler() }
-        let isDirect = info["isDirect"] as? Bool ?? true
+        let content = response.notification.request.content
+        let info = content.userInfo
+        let key = (info[NotificationContent.conversationKey] as? String) ?? content.threadIdentifier
+        let room = info["roomID"] as? String ?? info["room_id"] as? String
+        let pushedAccount = info["account_id"] as? String
         let action = response.actionIdentifier
         let reply = (response as? UNTextInputNotificationResponse)?.userText
         Task { @MainActor in
-            await handle(action: action, roomID: roomID, isDirect: isDirect, reply: reply)
+            await handle(action: action, key: key, room: room, pushedAccount: pushedAccount, reply: reply)
             completionHandler()
         }
     }
 
-    private func handle(action: String, roomID: String, isDirect: Bool, reply: String?) async {
+    private func handle(action: String, key: String, room: String?, pushedAccount: String?, reply: String?) async {
         guard let model else { return }
-        // A reply to a pushed notification can launch Xenia in the background: bring the session
-        // up first (it's a no-op when already running).
+        // A reply to a pushed notification can launch Xenia in the background: bring the
+        // accounts up first (it's a no-op when already running).
         await model.start()
         #if os(iOS)
         // Also gives a reply time to leave before iOS suspends Xenia.
         model.syncWhileAway()
         #endif
+        // A push the extension couldn't word names its room and account; one from before
+        // accounts names only the room, which is the first Matrix account's.
+        let fallback = pushedAccount ?? model.accounts.first { $0.network == .matrix }?.id
+        let pushed = room.flatMap { room in fallback.map { ConversationRef(accountId: $0, id: room) } }
+        guard let ref = ConversationRef(key: key) ?? pushed else { return }
+        // Its account was removed since: nothing to open or answer.
+        guard model.account(ref.accountId) != nil else { return }
+        let messenger = model.messenger
         switch action {
         case Self.replyAction:
             guard let text = reply?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
             // From a notification shown before Xenia's lock went on: nothing goes out without
             // unlocking, but the words aren't lost.
             if AppGroup.isAppLockOn {
-                await saveAsDraft(text, roomID: roomID, model: model)
+                await saveAsDraft(text, ref: ref, model: model)
                 return
             }
+            await model.gate.wait(for: ref.accountId)
             // Replying isn't reading: no receipt, and the conversation stays unread (my own
             // message would otherwise count as reading it).
             do {
-                try await model.client.sendMessage(roomId: roomID, message: composeMessage(text: text, mentions: []))
-                try? await model.client.setMarkedUnread(roomId: roomID, unread: true)
+                try await messenger.sendMessage(conversation: ref, message: composeMessage(text: text, mentions: []))
+                if model.account(ref.accountId)?.capabilities.markedUnread == true {
+                    try? await messenger.setMarkedUnread(conversation: ref, unread: true)
+                }
             } catch {
                 Self.log.error("Couldn't send a reply from a notification: \(String(describing: error), privacy: .private)")
-                await keepUnsentReply(text, roomID: roomID, model: model)
+                await keepUnsentReply(text, ref: ref, model: model)
             }
         case Self.markReadAction:
             guard !AppGroup.isAppLockOn else { return }
+            await model.gate.wait(for: ref.accountId)
             // The banner stays until the read receipt is really sent, so nothing looks read
             // that isn't.
             do {
-                try await model.client.markRead(roomId: roomID)
-                clear(roomID: roomID)
+                try await messenger.markRead(conversation: ref)
+                clear(refs: [ref])
             } catch {
                 Self.log.error("Couldn't mark as read from a notification: \(String(describing: error), privacy: .private)")
             }
@@ -248,31 +280,31 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             #if os(macOS)
             model.showMainWindow()
             #endif
-            // A push that couldn't be decoded doesn't say which list it's in; the list does.
-            let scope = model.roomsByID[roomID]?.scope ?? (isDirect ? .chats : .rooms)
-            model.navigation.open(roomID: roomID, scope: scope)
+            model.navigation.open(ref)
         }
     }
 
     /// A reply that couldn't go: it becomes the conversation's draft (after any draft already
     /// there), and a notification says so, since the banner it was typed into is gone.
-    private func saveAsDraft(_ text: String, roomID: String, model: AppModel) async {
-        let existing = await model.client.loadDraft(roomId: roomID, threadRoot: nil) ?? ""
+    private func saveAsDraft(_ text: String, ref: ConversationRef, model: AppModel) async {
+        let existing = await model.messenger.loadDraft(conversation: ref, threadRoot: nil) ?? ""
         let draft = existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : existing + "\n" + text
-        await model.saveDraft(roomID: roomID, threadRoot: nil, text: draft)
+        await model.saveDraft(ref, threadRoot: nil, text: draft)
     }
 
-    private func keepUnsentReply(_ text: String, roomID: String, model: AppModel) async {
-        await saveAsDraft(text, roomID: roomID, model: model)
+    private func keepUnsentReply(_ text: String, ref: ConversationRef, model: AppModel) async {
+        await saveAsDraft(text, ref: ref, model: model)
         guard !isQuiet else { return }
         let content = UNMutableNotificationContent()
         // With previews off, the conversation's name stays private too.
-        let roomName = model.roomsByID[roomID]?.name
+        let roomName = model.conversation(ref)?.name
         content.title = model.preferences.showPreviews ? roomName ?? String(localized: "Xenia") : String(localized: "Xenia")
         content.body = String(localized: "Your reply couldn’t be sent. It’s saved in the conversation.")
-        content.threadIdentifier = roomID
-        content.userInfo = ["roomID": roomID, "isDirect": model.roomsByID[roomID]?.isDirect ?? true]
+        content.threadIdentifier = ref.key
+        content.userInfo = [
+            NotificationContent.conversationKey: ref.key, "roomID": ref.id, "isDirect": model.conversation(ref)?.isDirect ?? true,
+        ]
         content.sound = model.preferences.sounds ? .default : nil
-        try? await center.add(UNNotificationRequest(identifier: "\(roomID)-unsent-\(UUID().uuidString)", content: content, trigger: nil))
+        try? await center.add(UNNotificationRequest(identifier: "\(ref.key)-unsent-\(UUID().uuidString)", content: content, trigger: nil))
     }
 }

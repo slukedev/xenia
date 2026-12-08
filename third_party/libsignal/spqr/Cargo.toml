@@ -1,0 +1,39 @@
+# Vendored for Xenia: dev and build dependencies removed (the prost code is committed
+# under src/proto/generated) and the sha2 "asm" feature dropped (it compiles C/asm
+# with cc and would switch every sha2 user in the build to it). See ../README.md.
+
+[package]
+name = "spqr"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+rust-version = "1.83.0"
+publish = false
+
+[dependencies]
+displaydoc = "0.2"
+hax-lib = "0.3.1"
+hkdf = "0.12"
+libcrux-hkdf = "0.0.2"
+libcrux-hmac = "0.0.2"
+# 0.0.10 instead of 0.0.2, defaults off, as in ../protocol/Cargo.toml. curve25519-dalek is
+# dropped: only the cfg(test) code in src/test/ uses it. See ../README.md.
+libcrux-ml-kem = { version = "0.0.10", default-features = false, features = ["alloc", "incremental", "mlkem768"] }
+num_enum = "0.7.3"
+prost = "0.13.1"
+rand = "0.9"
+rand_core = "0.9"
+sha2 = "0.10"
+sorted-vec = "0.8.6"
+thiserror = "2.0.11"
+
+[features]
+proof = []
+
+[target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "x86"))'.dependencies]
+cpufeatures = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(hax)',
+] }

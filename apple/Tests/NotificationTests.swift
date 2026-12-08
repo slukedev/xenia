@@ -6,9 +6,12 @@ import UserNotifications
 
 @Suite("Notifications")
 struct NotificationTests {
-    private static func message(direct: Bool = false, ping: Bool = false) -> IncomingMessage {
+    private static let account = "11111111-1111-1111-1111-111111111111"
+    private static let conversation = ConversationRef(accountId: account, id: "!book:localhost")
+
+    private static func message(direct: Bool = false, ping: Bool = false, account: String = account) -> IncomingMessage {
         IncomingMessage(
-            roomId: "!book:localhost", roomName: direct ? "Maya Okafor" : "Book Club", isDirect: direct,
+            accountId: account, roomId: "!book:localhost", roomName: direct ? "Maya Okafor" : "Book Club", isDirect: direct,
             senderName: direct ? nil : "Maya", body: .text(text: "Chapter 3 tonight?"), isPing: ping,
             timestampMs: 1_790_000_000_000, avatarUrl: nil, avatarSeed: "!book:localhost",
             senderId: "@maya:localhost", senderFullName: "Maya Okafor", senderAvatarUrl: "mxc://localhost/maya",
@@ -22,7 +25,7 @@ struct NotificationTests {
         #expect(content.title == "Book Club")
         #expect(content.subtitle == "Maya")
         #expect(content.body == "Chapter 3 tonight?")
-        #expect(content.threadIdentifier == "!book:localhost")
+        #expect(content.threadIdentifier == Self.conversation.key)
         #expect(content.categoryIdentifier == NotificationContent.category)
     }
 
@@ -42,8 +45,24 @@ struct NotificationTests {
         #expect(content.userInfo["senderID"] == nil)
         #expect(content.userInfo["senderName"] == nil)
         // Still enough to open the conversation and clear it once read.
-        #expect(content.userInfo["roomID"] as? String == "!book:localhost")
-        #expect(content.threadIdentifier == "!book:localhost")
+        #expect(NotificationContent.conversation(in: content.userInfo) == Self.conversation)
+        #expect(content.threadIdentifier == Self.conversation.key)
+    }
+
+    @Test("The same room in two accounts groups apart")
+    func twoAccounts() {
+        let other = "22222222-2222-2222-2222-222222222222"
+        let first = NotificationContent.make(Self.message(), preferences: .init())
+        let second = NotificationContent.make(Self.message(account: other), preferences: .init())
+        #expect(first.threadIdentifier != second.threadIdentifier)
+        #expect(NotificationContent.conversation(in: second.userInfo)?.accountId == other)
+    }
+
+    @Test("A notification from before accounts opens in the account it's handed")
+    func legacyNotification() {
+        let info: [AnyHashable: Any] = ["roomID": "!book:localhost"]
+        #expect(NotificationContent.conversation(in: info) == nil)
+        #expect(NotificationContent.conversation(in: info, account: Self.account) == Self.conversation)
     }
 
     @Test("Mentions are Time Sensitive only while that setting is on", arguments: [

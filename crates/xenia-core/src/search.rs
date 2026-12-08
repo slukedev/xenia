@@ -4,6 +4,8 @@
 //! conversation, a walk back through its history covers what neither can: encrypted messages
 //! this device never received, and filters without words ("photos from Maya").
 
+mod matcher;
+
 use std::{
     collections::{HashSet, VecDeque},
     pin::Pin,
@@ -20,7 +22,7 @@ use matrix_sdk::{
     room::MessagesOptions,
     ruma::OwnedEventId,
     ruma::{
-        OwnedRoomId, OwnedUserId, UInt,
+        MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, UInt,
         api::client::search::search_events::v3::{Categories, Criteria, EventContext, OrderBy, Request},
         events::AnySyncTimelineEvent,
         serde::Raw,
@@ -32,13 +34,17 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::{
-    client::XeniaClient,
+    client::MatrixAccount,
     content::{Body, Summary, mentions_me, summarize_msg_like},
-    error::{XeniaError, Result},
+    error::{Result, XeniaError},
+    ids::{AccountId, ConversationRef},
     models::Scope,
+    network::{SearchArea, SearchEngine},
     runtime::run,
-    text::normalize_for_search,
+    text::TextMark,
 };
+
+pub(crate) use matcher::Terms;
 
 /// Results asked for per batch, from each source.
 const BATCH: usize = 20;
@@ -46,6 +52,8 @@ const BATCH: usize = 20;
 /// before handing back what it has, so the app can say how far back it got.
 const WALK_PAGE: u32 = 100;
 const WALK_PAGES_PER_BATCH: usize = 8;
+/// Rounds one batch asks its sources for before handing back nothing new.
+const ROUNDS: usize = 8;
 
 /// What a search can be narrowed to besides its words.
 #[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
@@ -102,7 +110,7 @@ static LINK: LazyLock<Regex> =
 /// What a message is, as far as the filters care.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Facts {
-    /// Its words (and a file's name), lowercased without accents.
+    /// Its words, and a file's name.
     text: String,
     kind: Option<MessageKind>,
     has_link: bool,
@@ -126,35 +134,21 @@ impl Facts {
             Body::Poll { .. } => Some(MessageKind::Poll),
             _ => None,
         };
-        Facts {
-            has_link: LINK.is_match(words),
-            text: fold(&text),
-            kind,
-            sender: sender.to_owned(),
-            mentions_me,
-            timestamp_ms,
-        }
+        Facts { has_link: LINK.is_match(words), text, kind, sender: sender.to_owned(), mentions_me, timestamp_ms }
     }
 }
 
 /// The words and filters of one search, checked against each message found.
 #[derive(Debug, Clone)]
 struct Query {
-    /// The query's words, normalized: a message must contain every one.
-    terms: Vec<String>,
+    /// The query's words: a message must have every one.
+    terms: Terms,
     filters: SearchFilters,
 }
 
 impl Query {
     fn new(query: &str, filters: SearchFilters) -> Query {
-        // Quotes and punctuation around a word ("lunch", lunch?) aren't part of it.
-        let terms = fold(query)
-            .split_whitespace()
-            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
-            .filter(|word| !word.is_empty())
-            .map(str::to_owned)
-            .collect();
-        Query { terms, filters }
+        Query { terms: Terms::new(query), filters }
     }
 
     fn has_words(&self) -> bool {
@@ -166,9 +160,9 @@ impl Query {
         self.terms.is_empty() && self.filters.is_empty()
     }
 
-    /// `check_words` is off for what the index or the server found: they matched the words
-    /// already, by their own rules (stems, word boundaries), which a substring check would undo.
-    fn matches(&self, facts: &Facts, check_words: bool) -> bool {
+    /// Every source's results are checked here, by one rule: the index and the server match
+    /// loosely (any word, stems), which would list messages that don't answer the query.
+    fn matches(&self, facts: &Facts) -> bool {
         let f = &self.filters;
         if !f.senders.is_empty() && !f.senders.contains(&facts.sender) {
             return false;
@@ -190,7 +184,7 @@ impl Query {
             return false;
         }
         // Words in a message must be in its text; a filter alone matches captionless photos too.
-        !check_words || self.terms.iter().all(|term| facts.text.contains(term.as_str()))
+        self.terms.is_empty() || self.terms.answer(&facts.text).is_some()
     }
 
     /// Filters only the walk can apply: the server's search narrows by sender, nothing else.
@@ -200,26 +194,21 @@ impl Query {
     }
 }
 
-/// Lowercased, without accents, with curly apostrophes made straight: "Don’t" finds "don't".
-fn fold(text: &str) -> String {
-    normalize_for_search(text).replace(['\u{2019}', '\u{2018}'], "'")
-}
-
 /// Where to search.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum SearchScope {
-    Everywhere,
-    Chats,
-    Rooms,
+    /// Some accounts' conversations, or every account's when `accounts` is empty; only chats or
+    /// only rooms when `kind` says so.
+    Accounts { accounts: Vec<AccountId>, kind: Option<Scope> },
     /// One conversation, from its Details.
-    Room {
-        room_id: String,
-    },
+    Conversation { conversation: ConversationRef },
 }
 
 /// A message that matched.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MessageHit {
+    /// The account it's in: with `room_id`, the conversation to open.
+    pub account_id: AccountId,
     pub room_id: String,
     pub event_id: String,
     pub sender_id: String,
@@ -227,9 +216,32 @@ pub struct MessageHit {
     pub sender_avatar_url: Option<String>,
     pub is_own: bool,
     pub body: Body,
-    /// The words that matched against, for snippets and highlighting.
+    /// The words that matched against.
     pub text: String,
     pub timestamp_ms: i64,
+    /// How well it answers the query, to rank by before time: the words side by side outrank
+    /// the same words apart. Zero for a search by filters alone.
+    pub score: u32,
+    /// `text` on one line, cut to start near the match, with the matching words marked.
+    pub snippet: Vec<TextMark>,
+}
+
+impl MessageHit {
+    /// Best first: the better answer, then the newer message.
+    pub(crate) fn rank(hits: &mut [MessageHit]) {
+        hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.timestamp_ms.cmp(&a.timestamp_ms)));
+    }
+}
+
+/// How well `text` answers and the snippet to show of it. A file's caption shows when it holds
+/// the words, its name otherwise.
+pub(crate) fn scored(terms: &Terms, text: &str, name: Option<&str>) -> (String, u32, Vec<TextMark>) {
+    let answer = |text: &str| terms.answer(text).map(|a| a.score);
+    let text = match name {
+        Some(name) if answer(text).is_none() && (text.is_empty() || answer(name).is_some()) => name,
+        _ => text,
+    };
+    (text.to_owned(), answer(text).unwrap_or(0), matcher::snippet(text, terms))
 }
 
 /// A result and, from the server, who sent it (the server's search carries profiles along).
@@ -272,8 +284,12 @@ impl<T> IndexResults<T> {
 
 enum LocalSearch {
     /// Every joined room, or only those in `rooms` (one list's, by the list's own rules).
-    Everywhere(Client, IndexResults<(OwnedRoomId, f32, OwnedEventId)>, Option<HashSet<OwnedRoomId>>),
-    Room(Room, IndexResults<(f32, OwnedEventId)>),
+    Everywhere(
+        Client,
+        IndexResults<(OwnedRoomId, MilliSecondsSinceUnixEpoch, OwnedEventId)>,
+        Option<HashSet<OwnedRoomId>>,
+    ),
+    Room(Room, IndexResults<(MilliSecondsSinceUnixEpoch, OwnedEventId)>),
 }
 
 impl LocalSearch {
@@ -285,7 +301,7 @@ impl LocalSearch {
                 loop {
                     let ids = results.next().await?;
                     let mut out = Vec::with_capacity(ids.len());
-                    for (room_id, _score, event_id) in ids {
+                    for (room_id, _timestamp, event_id) in ids {
                         if rooms.as_ref().is_some_and(|rooms| !rooms.contains(&room_id)) {
                             continue;
                         }
@@ -303,7 +319,7 @@ impl LocalSearch {
             LocalSearch::Room(room, results) => {
                 let ids = results.next().await?;
                 let mut out = Vec::with_capacity(ids.len());
-                for (_score, event_id) in ids {
+                for (_timestamp, event_id) in ids {
                     if let Ok(event) = room.load_or_fetch_event(&event_id, None).await {
                         out.push((room.clone(), event, None));
                     }
@@ -402,7 +418,7 @@ impl HistoryWalk {
 
     /// Reads up to `WALK_PAGES_PER_BATCH` pages, stopping early once `BATCH` messages match.
     /// `None` once the walk has reached the start.
-    async fn next(&mut self, search: &MessageSearch) -> Option<Vec<Found>> {
+    async fn next(&mut self, search: &MatrixSearch) -> Option<Vec<Found>> {
         if self.reached_start {
             return None;
         }
@@ -437,7 +453,7 @@ impl HistoryWalk {
             for event in page.chunk {
                 let Some(at) = event.timestamp().map(|t| i64::from(t.get())) else { continue };
                 self.oldest_ms = Some(self.oldest_ms.map_or(at, |oldest| oldest.min(at)));
-                if is_searchable_event(event.raw()) && search.examine(&self.room, &event, true).await.is_some() {
+                if is_searchable_event(event.raw()) && search.examine(&self.room, &event).await.is_some() {
                     out.push((self.room.clone(), event, None));
                 }
             }
@@ -459,8 +475,9 @@ fn is_searchable_event(raw: &Raw<AnySyncTimelineEvent>) -> bool {
         && !crate::push::is_edit(raw)
 }
 
-#[derive(uniffi::Object)]
-pub struct MessageSearch {
+/// One Matrix account's part of a search.
+pub(crate) struct MatrixSearch {
+    account_id: AccountId,
     client: Client,
     me: String,
     my_name: String,
@@ -474,10 +491,10 @@ pub struct MessageSearch {
     cancelled: AtomicBool,
 }
 
-impl MessageSearch {
+impl MatrixSearch {
     /// What a message reads as and whether it matches, before anything slower (its sender's
     /// name) is looked up: most of a history walk's messages stop here.
-    async fn examine(&self, room: &Room, event: &TimelineEvent, check_words: bool) -> Option<(Body, i64)> {
+    async fn examine(&self, room: &Room, event: &TimelineEvent) -> Option<(Body, i64)> {
         let sender = event.sender()?;
         let timestamp_ms = event.timestamp().map(|t| i64::from(t.get())).unwrap_or(0);
         let highlighted = event.push_actions().is_some_and(|actions| actions.iter().any(|a| a.is_highlight()));
@@ -497,7 +514,7 @@ impl MessageSearch {
             && self.query.filters.mentions_me
             && (highlighted || mentions_me(&content, &self.me, &self.my_name));
         let facts = Facts::of(&body, sender.as_str(), mentions, timestamp_ms);
-        self.query.matches(&facts, check_words).then_some((body, timestamp_ms))
+        self.query.matches(&facts).then_some((body, timestamp_ms))
     }
 
     async fn hit(
@@ -505,9 +522,8 @@ impl MessageSearch {
         room: &Room,
         event: TimelineEvent,
         known: Option<(String, Option<String>)>,
-        check_words: bool,
     ) -> Option<MessageHit> {
-        let (body, timestamp_ms) = self.examine(room, &event, check_words).await?;
+        let (body, timestamp_ms) = self.examine(room, &event).await?;
         let sender = event.sender()?;
         let event_id = event.event_id()?;
         let is_own = sender.as_str() == self.me;
@@ -524,11 +540,14 @@ impl MessageSearch {
                 (name, avatar)
             }
         };
-        let text = match &body {
-            Body::File { name, caption } => caption.clone().unwrap_or_else(|| name.clone()),
-            body => body.text().unwrap_or_default().to_owned(),
+        let (text, score, snippet) = match &body {
+            Body::File { name, caption } => {
+                scored(&self.query.terms, caption.as_deref().unwrap_or_default(), Some(name.as_str()))
+            }
+            body => scored(&self.query.terms, body.text().unwrap_or_default(), None),
         };
         Some(MessageHit {
+            account_id: self.account_id.clone(),
             room_id: room.room_id().to_string(),
             event_id: event_id.to_string(),
             sender_id: sender.to_string(),
@@ -538,20 +557,23 @@ impl MessageSearch {
             body,
             text,
             timestamp_ms,
+            score,
+            snippet,
         })
     }
 }
 
-#[uniffi::export]
-impl MessageSearch {
+#[async_trait::async_trait]
+impl SearchEngine for MatrixSearch {
     /// The next batch of results, newest first within the batch, or `None` when there are no
     /// more. Each batch asks every source together. A batch can be empty while a history walk
     /// is still going: ask again, and `coverage` says how far back it got.
-    pub async fn next_batch(self: Arc<Self>) -> Result<Option<Vec<MessageHit>>> {
-        let this = Arc::clone(&self);
-        run(async move {
-            // A batch whose results were all seen already asks again, a few times at most.
-            for _ in 0..3 {
+    async fn next_batch(&self) -> Result<Option<Vec<MessageHit>>> {
+        let this = self;
+        {
+            // A batch whose results were all seen already, or didn't answer the query after all,
+            // asks again, a few times at most.
+            for _ in 0..ROUNDS {
                 if this.cancelled.load(Ordering::Relaxed) {
                     return Ok(None);
                 }
@@ -569,7 +591,7 @@ impl MessageSearch {
                 let server = async { this.server.lock().await.next(&this.client).await };
                 let walk = async {
                     match this.walk.lock().await.as_mut() {
-                        Some(walk) => walk.next(&this).await,
+                        Some(walk) => walk.next(this).await,
                         None => None,
                     }
                 };
@@ -579,42 +601,33 @@ impl MessageSearch {
                 }
                 let walked = walk.is_some();
                 let mut hits = Vec::new();
-                // The walk reads every message, so only its results need the words checked.
-                let found = local
-                    .into_iter()
-                    .flatten()
-                    .chain(server.into_iter().flatten())
-                    .map(|found| (found, false))
-                    .chain(walk.into_iter().flatten().map(|found| (found, true)));
-                for ((room, event, known), check_words) in found {
+                let found =
+                    local.into_iter().flatten().chain(server.into_iter().flatten()).chain(walk.into_iter().flatten());
+                for (room, event, known) in found {
                     let Some(id) = event.event_id().map(ToOwned::to_owned) else { continue };
                     if this.seen.lock().await.contains(id.as_str()) {
                         continue;
                     }
-                    if let Some(hit) = this.hit(&room, event, known, check_words).await {
+                    if let Some(hit) = this.hit(&room, event, known).await {
                         this.seen.lock().await.insert(id.to_string());
                         hits.push(hit);
                     }
                 }
                 // A walk's batch is worth reporting even when empty: it got further back.
                 if !hits.is_empty() || walked {
-                    hits.sort_by_key(|a| std::cmp::Reverse(a.timestamp_ms));
+                    MessageHit::rank(&mut hits);
                     return Ok(Some(hits));
                 }
             }
             Ok(Some(Vec::new()))
-        })
-        .await
+        }
     }
 
-    /// Stops the search: batches already asked for end early and send nothing more. Swift's task
-    /// cancellation doesn't reach Rust, so the app calls this when the query changes.
-    pub fn cancel(&self) {
+    fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    /// What the results so far cover, for the app to say.
-    pub async fn coverage(&self) -> SearchCoverage {
+    async fn coverage(&self) -> SearchCoverage {
         let includes_server = self.server.lock().await.answered;
         match self.walk.lock().await.as_ref() {
             Some(walk) => SearchCoverage {
@@ -629,26 +642,27 @@ impl MessageSearch {
     }
 }
 
-#[uniffi::export]
-impl XeniaClient {
-    /// Starts a message search: words, filters, or both. Ask for batches with `next_batch`.
-    /// Filters without words only work in one conversation, where the history can be walked.
-    pub async fn search_messages(
+impl MatrixAccount {
+    /// Starts this account's part of a message search: words, filters, or both. Filters without
+    /// words only work in one conversation, where the history can be walked.
+    pub(crate) async fn search_messages(
         &self,
         query: String,
-        scope: SearchScope,
+        area: SearchArea,
         filters: SearchFilters,
-    ) -> Result<Arc<MessageSearch>> {
+    ) -> Result<Arc<MatrixSearch>> {
         let core = self.core().await?;
         let snapshot = self.room_snapshot();
         run(async move {
             let term = query.trim().to_owned();
             let query = Query::new(&term, filters);
             let has_words = query.has_words();
+            let index_query = Terms::index_query(&term);
             let client = core.client.clone();
             let senders = (!query.filters.senders.is_empty())
                 .then(|| query.filters.senders.iter().filter_map(|s| s.parse().ok()).collect::<Vec<OwnedUserId>>());
-            let index = |iterator| has_words.then_some(iterator);
+            let index = |iterator| index_query.is_some().then_some(iterator);
+            let asked = index_query.clone().unwrap_or_default();
             let in_scope = |scope: Scope| -> Vec<OwnedRoomId> {
                 snapshot.iter().filter(|r| r.scope == scope && !r.is_invite).filter_map(|r| r.id.parse().ok()).collect()
             };
@@ -658,7 +672,7 @@ impl XeniaClient {
                 let rooms = in_scope(scope);
                 let local = index(LocalSearch::Everywhere(
                     client.clone(),
-                    IndexResults::new(client.search_messages(term.clone()).build()),
+                    IndexResults::new(client.search_messages(asked.clone()).build()),
                     Some(rooms.iter().cloned().collect()),
                 ));
                 // The server can't read encrypted rooms: it would only learn the term.
@@ -669,20 +683,19 @@ impl XeniaClient {
             };
             // The server is asked only when something it could read is in scope: otherwise it
             // would only learn the term.
-            let (local, rooms, readable, walk) = match &scope {
-                SearchScope::Everywhere => {
+            let (local, rooms, readable, walk) = match &area {
+                SearchArea::Everywhere { kind: None } => {
                     // Every room, without listing them (an account can have thousands).
                     let readable = client.joined_rooms().iter().any(server_can_read);
                     let local = index(LocalSearch::Everywhere(
                         client.clone(),
-                        IndexResults::new(client.search_messages(term.clone()).build()),
+                        IndexResults::new(client.search_messages(asked.clone()).build()),
                         None,
                     ));
                     (local, None, readable, None)
                 }
-                SearchScope::Chats => listed(Scope::Chats),
-                SearchScope::Rooms => listed(Scope::Rooms),
-                SearchScope::Room { room_id } => {
+                SearchArea::Everywhere { kind: Some(kind) } => listed(*kind),
+                SearchArea::Conversation { id: room_id } => {
                     let id: OwnedRoomId = room_id.parse()?;
                     let room = client.get_room(&id).ok_or(XeniaError::NotFound)?;
                     let readable = server_can_read(&room);
@@ -690,12 +703,15 @@ impl XeniaClient {
                     // words and senders; anything else needs the walk.
                     let walk = (!query.is_empty() && (!readable || !has_words || query.needs_walk()))
                         .then(|| HistoryWalk::new(room.clone()));
-                    let local =
-                        index(LocalSearch::Room(room.clone(), IndexResults::new(room.search_messages(term.clone()))));
+                    let local = index(LocalSearch::Room(
+                        room.clone(),
+                        IndexResults::new(room.search_messages(asked.clone()).map(|page| page.map(|page| page.events))),
+                    ));
                     (local, Some(vec![id]), readable, walk)
                 }
             };
-            Ok(Arc::new(MessageSearch {
+            Ok(Arc::new(MatrixSearch {
+                account_id: core.account_id.clone(),
                 client,
                 me: core.user_id.clone(),
                 my_name: core.my_name(),
@@ -713,6 +729,96 @@ impl XeniaClient {
                 seen: Mutex::default(),
                 cancelled: AtomicBool::new(false),
             }))
+        })
+        .await
+    }
+}
+
+/// A message search across one or more accounts, from `Messenger::search_messages`. Each batch
+/// asks every account's search together and merges what they found, newest first.
+#[derive(uniffi::Object)]
+pub struct MessageSearch {
+    parts: Vec<SearchPart>,
+}
+
+struct SearchPart {
+    engine: Arc<dyn SearchEngine>,
+    /// It has nothing more to give (or failed, with others still answering).
+    done: AtomicBool,
+}
+
+impl MessageSearch {
+    pub(crate) fn new(engines: Vec<Arc<dyn SearchEngine>>) -> Arc<Self> {
+        let parts = engines.into_iter().map(|engine| SearchPart { engine, done: AtomicBool::new(false) }).collect();
+        Arc::new(Self { parts })
+    }
+}
+
+#[uniffi::export]
+impl MessageSearch {
+    /// The next batch of results, newest first, or `None` when there are no more. A batch can be
+    /// empty while a history walk is still going: ask again, and `coverage` says how far back it
+    /// got. One account's search failing ends only its part, unless it's the only one.
+    pub async fn next_batch(self: Arc<Self>) -> Result<Option<Vec<MessageHit>>> {
+        let this = Arc::clone(&self);
+        run(async move {
+            let asking: Vec<&SearchPart> = this.parts.iter().filter(|p| !p.done.load(Ordering::Relaxed)).collect();
+            if asking.is_empty() {
+                return Ok(None);
+            }
+            let answers = futures_util::future::join_all(asking.iter().map(|p| p.engine.next_batch())).await;
+            let mut hits = Vec::new();
+            let mut failure = None;
+            let mut answered = false;
+            for (part, answer) in asking.iter().zip(answers) {
+                match answer {
+                    Ok(Some(found)) => {
+                        answered = true;
+                        hits.extend(found);
+                    }
+                    Ok(None) => part.done.store(true, Ordering::Relaxed),
+                    Err(error) => {
+                        warn!("One account's search failed: {error}");
+                        part.done.store(true, Ordering::Relaxed);
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            let finished = this.parts.iter().all(|p| p.done.load(Ordering::Relaxed));
+            if !answered && finished {
+                // Alone, its failure is the search's; among others, it only ends its part.
+                return match (failure, this.parts.len()) {
+                    (Some(error), 1) => Err(error),
+                    _ => Ok(None),
+                };
+            }
+            MessageHit::rank(&mut hits);
+            Ok(Some(hits))
+        })
+        .await
+    }
+
+    /// Stops the search: batches already asked for end early and send nothing more. Swift's task
+    /// cancellation doesn't reach Rust, so the app calls this when the query changes.
+    pub fn cancel(&self) {
+        for part in &self.parts {
+            part.engine.cancel();
+        }
+    }
+
+    /// What the results so far cover, for the app to say. Across accounts, the server counts as
+    /// asked when any account's was; only one conversation's search walks its history.
+    pub async fn coverage(self: Arc<Self>) -> SearchCoverage {
+        let this = Arc::clone(&self);
+        run(async move {
+            if let [only] = this.parts.as_slice() {
+                return only.engine.coverage().await;
+            }
+            let mut merged = SearchCoverage::default();
+            for part in &this.parts {
+                merged.includes_server |= part.engine.coverage().await.includes_server;
+            }
+            merged
         })
         .await
     }
@@ -749,26 +855,65 @@ mod tests {
     #[test]
     fn every_word_must_appear_ignoring_case_and_accents() {
         let message = facts(&text("Lunch at the Café on Friday?"));
-        assert!(query("cafe friday", SearchFilters::default()).matches(&message, true));
-        assert!(query("  LUNCH  ", SearchFilters::default()).matches(&message, true));
-        assert!(!query("cafe saturday", SearchFilters::default()).matches(&message, true));
+        assert!(query("cafe friday", SearchFilters::default()).matches(&message));
+        assert!(query("  LUNCH  ", SearchFilters::default()).matches(&message));
+        assert!(!query("cafe saturday", SearchFilters::default()).matches(&message));
     }
 
     #[test]
     fn punctuation_and_curly_quotes_around_words_dont_count() {
         let message = facts(&text("Don’t forget: lunch at noon"));
-        assert!(query("\"lunch\" noon?", SearchFilters::default()).matches(&message, true));
-        assert!(query("don't", SearchFilters::default()).matches(&message, true));
+        assert!(query("\"lunch\" noon?", SearchFilters::default()).matches(&message));
+        assert!(query("don't", SearchFilters::default()).matches(&message));
         assert!(query("?!", SearchFilters::default()).is_empty());
     }
 
     #[test]
-    fn what_the_index_or_server_found_keeps_its_own_word_match() {
-        // The server stems "meetings" to find "meeting"; only the filters are checked again.
-        let message = facts(&text("The meeting moved"));
-        assert!(query("meetings", SearchFilters::default()).matches(&message, false));
+    fn what_the_index_or_server_found_must_have_every_word() {
+        // The index matches any one word; the server stems. Neither decides for the app.
+        let message = facts(&text("Is 7 too early for you, or should I book for 7:30?"));
+        assert!(!query("I switched to a finer grind", SearchFilters::default()).matches(&message));
         let photos = SearchFilters { kinds: vec![MessageKind::Photo], ..SearchFilters::default() };
-        assert!(!query("meetings", photos).matches(&message, false));
+        assert!(!query("early", photos).matches(&message));
+    }
+
+    #[test]
+    fn results_rank_by_answer_then_time() {
+        let terms = Terms::new("finer grind");
+        let hit = |words: &str, timestamp_ms| {
+            let (text, score, snippet) = scored(&terms, words, None);
+            MessageHit {
+                account_id: AccountId::new_random(),
+                room_id: "!r".into(),
+                event_id: format!("${timestamp_ms}"),
+                sender_id: "@maya:x".into(),
+                sender_name: "Maya".into(),
+                sender_avatar_url: None,
+                is_own: false,
+                body: Body::Text { text: text.clone() },
+                text,
+                timestamp_ms,
+                score,
+                snippet,
+            }
+        };
+        let mut hits = vec![
+            hit("grind it finer", 3),
+            hit("I switched to a finer grind (#1)", 1),
+            hit("I switched to a finer grind (#2)", 2),
+        ];
+        MessageHit::rank(&mut hits);
+        let order: Vec<i64> = hits.iter().map(|h| h.timestamp_ms).collect();
+        assert_eq!(order, vec![2, 1, 3]);
+    }
+
+    #[test]
+    fn a_file_shows_its_caption_when_the_words_are_there_and_its_name_otherwise() {
+        let terms = Terms::new("budget");
+        assert_eq!(scored(&terms, "", Some("Q3 Budget.pdf")).0, "Q3 Budget.pdf");
+        assert_eq!(scored(&terms, "the budget, finally", Some("q3.pdf")).0, "the budget, finally");
+        assert_eq!(scored(&terms, "see attached", Some("Budget.pdf")).0, "Budget.pdf");
+        assert_eq!(scored(&Terms::new("attached"), "see attached", Some("Budget.pdf")).0, "see attached");
     }
 
     #[test]
@@ -782,30 +927,28 @@ mod tests {
     #[test]
     fn a_files_name_counts_as_its_words() {
         let file = facts(&Body::File { name: "Q3 Budget.pdf".to_owned(), caption: None });
-        assert!(query("budget", SearchFilters::default()).matches(&file, true));
+        assert!(query("budget", SearchFilters::default()).matches(&file));
     }
 
     #[test]
     fn a_filter_alone_matches_media_without_words() {
         let photos = SearchFilters { kinds: vec![MessageKind::Photo], ..SearchFilters::default() };
-        assert!(query("", photos.clone()).matches(&facts(&Body::Image { caption: None }), true));
-        assert!(query("", photos.clone()).matches(&facts(&Body::Gallery { count: 3 }), true));
-        assert!(!query("", photos.clone()).matches(&facts(&Body::Video { caption: None }), true));
-        assert!(!query("", photos).matches(&facts(&text("a photo, honestly")), true));
+        assert!(query("", photos.clone()).matches(&facts(&Body::Image { caption: None })));
+        assert!(query("", photos.clone()).matches(&facts(&Body::Gallery { count: 3 })));
+        assert!(!query("", photos.clone()).matches(&facts(&Body::Video { caption: None })));
+        assert!(!query("", photos).matches(&facts(&text("a photo, honestly"))));
     }
 
     #[test]
     fn kinds_are_any_of_and_links_come_from_the_words() {
         let links_or_files =
             SearchFilters { kinds: vec![MessageKind::Link, MessageKind::File], ..SearchFilters::default() };
-        assert!(query("", links_or_files.clone()).matches(&facts(&text("see https://example.org/a")), true));
-        assert!(query("", links_or_files.clone()).matches(&facts(&text("www.example.org")), true));
-        assert!(
-            query("", links_or_files.clone()).matches(&facts(&Body::File { name: "a".into(), caption: None }), true)
-        );
-        assert!(!query("", links_or_files).matches(&facts(&text("http is a protocol")), true));
+        assert!(query("", links_or_files.clone()).matches(&facts(&text("see https://example.org/a"))));
+        assert!(query("", links_or_files.clone()).matches(&facts(&text("www.example.org"))));
+        assert!(query("", links_or_files.clone()).matches(&facts(&Body::File { name: "a".into(), caption: None })));
+        assert!(!query("", links_or_files).matches(&facts(&text("http is a protocol"))));
         let audio = SearchFilters { kinds: vec![MessageKind::Audio], ..SearchFilters::default() };
-        assert!(query("", audio).matches(&facts(&Body::Voice), true));
+        assert!(query("", audio).matches(&facts(&Body::Voice)));
     }
 
     #[test]
@@ -815,17 +958,17 @@ mod tests {
             senders: ids.iter().map(|s| (*s).to_owned()).collect(),
             ..SearchFilters::default()
         };
-        assert!(query("ping", from(&["@sam:x", "@maya:x"])).matches(&message, true));
-        assert!(!query("ping", from(&["@sam:x"])).matches(&message, true));
+        assert!(query("ping", from(&["@sam:x", "@maya:x"])).matches(&message));
+        assert!(!query("ping", from(&["@sam:x"])).matches(&message));
 
         let mentions = SearchFilters { mentions_me: true, ..SearchFilters::default() };
-        assert!(query("", mentions.clone()).matches(&message, true));
-        assert!(!query("", mentions).matches(&Facts::of(&text("ping"), "@maya:x", false, 5_000), true));
+        assert!(query("", mentions.clone()).matches(&message));
+        assert!(!query("", mentions).matches(&Facts::of(&text("ping"), "@maya:x", false, 5_000)));
 
         let window = |after, before| SearchFilters { after_ms: after, before_ms: before, ..SearchFilters::default() };
-        assert!(query("", window(Some(5_000), Some(5_001))).matches(&message, true));
-        assert!(!query("", window(Some(5_001), None)).matches(&message, true));
-        assert!(!query("", window(None, Some(5_000))).matches(&message, true));
+        assert!(query("", window(Some(5_000), Some(5_001))).matches(&message));
+        assert!(!query("", window(Some(5_001), None)).matches(&message));
+        assert!(!query("", window(None, Some(5_000))).matches(&message));
     }
 
     #[test]

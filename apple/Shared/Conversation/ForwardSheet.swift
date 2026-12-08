@@ -5,7 +5,8 @@ import SwiftUI
 /// closes; the person stays where they are, as in Messages.
 struct ForwardSheet: View {
     let message: TimelineMessage
-    let fromRoomID: String
+    /// Forwarding stays in this conversation's account.
+    let from: ConversationRef
 
     @Environment(AppModel.self) private var model
     @Environment(ConversationModel.self) private var conversation
@@ -14,29 +15,23 @@ struct ForwardSheet: View {
     @State private var sending: String?
     @State private var sent: String?
     @State private var error: String?
+    @State private var targets: [ConversationSummary] = []
 
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.s) {
-                Text("Forward")
-                    .font(.title2.bold())
+        MacSheet(width: MacSheetMetrics.listWidth, dividesBar: true) {
+            MacSheetHeader("Forward")
+            VStack(alignment: .leading, spacing: Theme.Spacing.m) {
                 quote
                 SearchField(text: $query, prompt: "Search Conversations")
             }
-            .padding([.horizontal, .top], Theme.Spacing.xl)
+            .padding(.horizontal, MacSheetMetrics.margin)
             .padding(.bottom, Theme.Spacing.m)
             list
-                .frame(minHeight: 280, maxHeight: 380)
-            Divider()
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(Theme.Spacing.xl)
+                .frame(height: MacSheetMetrics.listHeight)
+        } actions: {
+            SheetCancelButton { dismiss() }
         }
-        .frame(width: 440)
         .errorAlert("Couldn’t Forward the Message", message: $error)
         #else
         NavigationStack {
@@ -80,18 +75,18 @@ struct ForwardSheet: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var rooms: [RoomSummary] {
-        let all = model.rooms.filter { !$0.isInvite }
+    private var rooms: [ConversationSummary] {
+        let all = targets
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return all }
         return all.filter { $0.name.localizedStandardContains(trimmed) }
     }
 
     private var list: some View {
-        List(rooms, id: \.id) { room in
+        List(rooms, id: \.ref) { room in
             ForwardRow(
                 room: room,
-                isHere: room.id == fromRoomID,
+                isHere: room.ref == from,
                 state: sending == room.id ? .sending : sent == room.id ? .sent : .idle
             ) {
                 forward(to: room)
@@ -108,13 +103,16 @@ struct ForwardSheet: View {
             }
         }
         .sensoryFeedback(.success, trigger: sent)
+        .task(id: from) {
+            targets = model.allConversations.filter { $0.accountId == from.accountId && !$0.isInvite }
+        }
     }
 
-    private func forward(to room: RoomSummary) {
+    private func forward(to room: ConversationSummary) {
         sending = room.id
         Task {
             do {
-                try await conversation.forward(message, to: room.id)
+                try await conversation.forward(message, to: room.ref)
                 sending = nil
                 withAnimation(Theme.Motion.flip) { sent = room.id }
                 // Long enough to see it went, then out of the way.
@@ -131,7 +129,7 @@ struct ForwardSheet: View {
 private struct ForwardRow: View {
     enum State { case idle, sending, sent }
 
-    let room: RoomSummary
+    let room: ConversationSummary
     let isHere: Bool
     let state: State
     let action: () -> Void

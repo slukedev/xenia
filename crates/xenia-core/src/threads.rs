@@ -14,7 +14,7 @@ use matrix_sdk_ui::timeline::{
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedUserId, UserId};
 
 use crate::{
-    client::XeniaClient,
+    client::MatrixAccount,
     content::{Actor, Body, Summary, summarize},
     error::Result,
     models::UnreadKind,
@@ -52,7 +52,7 @@ pub struct ThreadListUpdate {
     pub is_at_end: bool,
 }
 
-#[uniffi::export(with_foreign)]
+#[uniffi::export(rust, foreign)]
 pub trait ThreadListListener: Send + Sync {
     fn on_update(&self, update: ThreadListUpdate);
 }
@@ -129,7 +129,7 @@ impl ThreadList {
 }
 
 #[uniffi::export]
-impl XeniaClient {
+impl MatrixAccount {
     /// Follows a room's threads. The first page loads right away.
     pub async fn thread_list(&self, room_id: String, listener: Arc<dyn ThreadListListener>) -> Result<Arc<ThreadList>> {
         let room = self.sdk_room(&room_id).await?;
@@ -258,7 +258,7 @@ pub(crate) async fn thread_unread(room: &matrix_sdk::Room, root: &EventId, me: &
             read.push(id);
         }
     }
-    let Ok((cache, _handles)) = room.event_cache().await else { return UnreadKind::None };
+    let Some((cache, _handles)) = crate::rooms::event_cache(room).await else { return UnreadKind::None };
     let Ok(replies) = cache.find_event_relations(root, Some(vec![RelationType::Thread])).await else {
         return UnreadKind::None;
     };

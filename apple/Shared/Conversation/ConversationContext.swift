@@ -7,6 +7,8 @@ struct ConversationContext {
     var isThread = false
     /// The widest a bubble may be in this conversation's width.
     var bubbleMaxWidth: CGFloat = Theme.Metrics.bubbleMaxWidth
+    /// My bubbles' colors here: the account's, or the one chosen in Settings.
+    var ownBubble = BubblePalette.standard
     /// Opens a thread from its root message.
     var openThread: (String) -> Void = { _ in }
     /// Scrolls to a message by its event ID (a reply's original), if it's loaded.

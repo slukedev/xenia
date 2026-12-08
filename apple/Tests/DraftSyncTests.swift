@@ -42,8 +42,8 @@ struct DraftSyncTests {
     @Test("A draft typed on one device reaches the other, and iCloud sees neither the words nor the room")
     func roundTrip() throws {
         let (mac, _) = device()
-        mac.start(account: "@luke:example.org", center: center, now: now)
-        mac.publish(room: "!design:example.org", thread: "$root", text: "See you at the review", now: now)
+        mac.start(accounts: ["@luke:example.org"], center: center, now: now)
+        mac.publish(account: "@luke:example.org", room: "!design:example.org", thread: "$root", text: "See you at the review", now: now)
 
         let stored = try #require(store.values.first)
         #expect(stored.key.hasPrefix(DraftSync.prefix))
@@ -53,7 +53,7 @@ struct DraftSyncTests {
         #expect(sealed.range(of: Data("design".utf8)) == nil)
 
         let (phone, received) = device()
-        phone.start(account: "@luke:example.org", center: center, now: now)
+        phone.start(accounts: ["@luke:example.org"], center: center, now: now)
         #expect(received() == [DraftSync.Entry(
             account: "@luke:example.org", room: "!design:example.org", thread: "$root", text: "See you at the review", updated: now
         )])
@@ -62,10 +62,10 @@ struct DraftSyncTests {
     @Test("Live changes apply once, older copies never win, and other accounts' drafts are left alone")
     func ordering() throws {
         let (phone, received) = device()
-        phone.start(account: "@luke:example.org", center: center, now: now)
+        phone.start(accounts: ["@luke:example.org"], center: center, now: now)
         let (mac, _) = device()
-        mac.start(account: "@luke:example.org", center: NotificationCenter(), now: now)
-        mac.publish(room: "!a:example.org", thread: nil, text: "Newer", now: now)
+        mac.start(accounts: ["@luke:example.org"], center: NotificationCenter(), now: now)
+        mac.publish(account: "@luke:example.org", room: "!a:example.org", thread: nil, text: "Newer", now: now)
         let cloudKey = DraftSync.cloudKey(account: "@luke:example.org", room: "!a:example.org", thread: nil)
         changed([cloudKey])
         changed([cloudKey])
@@ -79,7 +79,7 @@ struct DraftSyncTests {
         #expect(received().map(\.text) == ["Newer"])
 
         // Sent on the Mac: the draft clears here too.
-        mac.publish(room: "!a:example.org", thread: nil, text: "  ", now: now.addingTimeInterval(5))
+        mac.publish(account: "@luke:example.org", room: "!a:example.org", thread: nil, text: "  ", now: now.addingTimeInterval(5))
         changed([cloudKey])
         #expect(received().last?.text == "")
 
@@ -94,16 +94,16 @@ struct DraftSyncTests {
     @Test("Cleared drafts are tidied away after a week; turning sync off removes only this account's")
     func tidying() {
         let (mac, _) = device()
-        mac.start(account: "@luke:example.org", center: center, now: now)
-        mac.publish(room: "!old:example.org", thread: nil, text: "", now: now.addingTimeInterval(-8 * 24 * 3600))
-        mac.publish(room: "!kept:example.org", thread: nil, text: "Still writing", now: now)
+        mac.start(accounts: ["@luke:example.org"], center: center, now: now)
+        mac.publish(account: "@luke:example.org", room: "!old:example.org", thread: nil, text: "", now: now.addingTimeInterval(-8 * 24 * 3600))
+        mac.publish(account: "@luke:example.org", room: "!kept:example.org", thread: nil, text: "Still writing", now: now)
         let other = DraftSync.cloudKey(account: "@maya:example.org", room: "!a:example.org", thread: nil)
         store.values[other] = DraftSync.seal(DraftSync.Entry(
             account: "@maya:example.org", room: "!a:example.org", thread: nil, text: "Hers", updated: now
         ), with: key)
 
         let (phone, received) = device()
-        phone.start(account: "@luke:example.org", center: NotificationCenter(), now: now)
+        phone.start(accounts: ["@luke:example.org"], center: NotificationCenter(), now: now)
         #expect(received().map(\.text) == ["Still writing"])
         #expect(store.values[DraftSync.cloudKey(account: "@luke:example.org", room: "!old:example.org", thread: nil)] == nil)
 
@@ -114,11 +114,25 @@ struct DraftSyncTests {
     @Test("A key that reaches this device late is picked up rather than the drafts being lost")
     func lateKey() {
         let (mac, _) = device()
-        mac.start(account: "@luke:example.org", center: center, now: now)
-        mac.publish(room: "!a:example.org", thread: nil, text: "Hello", now: now)
+        mac.start(accounts: ["@luke:example.org"], center: center, now: now)
+        mac.publish(account: "@luke:example.org", room: "!a:example.org", thread: nil, text: "Hello", now: now)
 
         let (phone, received) = device(key: FixedKey(SymmetricKey(size: .bits256), reloaded: key))
-        phone.start(account: "@luke:example.org", center: NotificationCenter(), now: now)
+        phone.start(accounts: ["@luke:example.org"], center: NotificationCenter(), now: now)
         #expect(received().map(\.text) == ["Hello"])
+    }
+
+    @Test("Each account signed in here syncs its own drafts, and one that isn't publishes nothing")
+    func severalAccounts() {
+        let (mac, _) = device()
+        mac.start(accounts: ["@luke:example.org", "luke@example.net"], center: center, now: now)
+        mac.publish(account: "@luke:example.org", room: "!a:example.org", thread: nil, text: "Matrix", now: now)
+        mac.publish(account: "luke@example.net", room: "sam@example.net", thread: nil, text: "XMPP", now: now)
+        mac.publish(account: "@maya:example.org", room: "!a:example.org", thread: nil, text: "Not here", now: now)
+        #expect(store.values.count == 2)
+
+        let (phone, received) = device()
+        phone.start(accounts: ["luke@example.net"], center: NotificationCenter(), now: now)
+        #expect(received().map(\.text) == ["XMPP"])
     }
 }
