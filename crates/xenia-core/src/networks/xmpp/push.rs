@@ -8,15 +8,23 @@
 //! the node for the same device id and issues a new secret, which is enabled again. A server
 //! without an app server simply has no push; that's looked up again a day later or when the
 //! device token changes, not on every launch, and only an answer counts (a server that couldn't
-//! be asked is asked again next time).
+//! be asked is asked again next time, or an hour later when a search couldn't finish).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::time::{Duration, Instant};
 use xenia_xmpp::{ApnsRegistration, BareJid, XmppAccount, XmppError};
 
 use super::{
     convert,
     state::{LocalState, NoPush, PushState},
 };
-use crate::{error::Result, ids::AccountId, network::PushTarget};
+use crate::{
+    error::{Result, XeniaError},
+    ids::AccountId,
+    network::PushTarget,
+    sync::MutexExt,
+};
 
 /// The APNs topic (the app's bundle ID) and environment for a pusher app ID like
 /// "dev.xenia.matrix.ios.dev": builds from Xcode are sandbox, the others production.
@@ -39,14 +47,31 @@ pub(crate) struct Registered {
     pub result: Result<()>,
 }
 
+/// How long a whole registration may take: two answers from the known app server, or a
+/// search through the server's components, and the registration itself. Past it the attempt
+/// fails and is tried again later, so the turn isn't held for minutes.
+const REGISTRATION_DEADLINE: Duration = Duration::from_secs(30);
+/// How long an unregistration waits for a registration to finish before going ahead anyway:
+/// signing out mustn't wait on a server that doesn't answer.
+const UNREGISTER_TURN_WAIT: Duration = Duration::from_secs(5);
+/// How long an unregistration waits for the servers' answers.
+const UNREGISTER_DEADLINE: Duration = Duration::from_secs(10);
+/// How long a search that couldn't finish isn't started again, so a component that never
+/// answers doesn't cost a full search on every connect. Kept in memory only.
+const SEARCH_BACKOFF: Duration = Duration::from_secs(60 * 60);
+
 /// Lets one registration or unregistration run at a time for an account. After every connect,
 /// after a refresh and when the app hands over its token, a registration starts; each one
 /// makes the app server issue a new secret, so two at once could leave the server enabled with
 /// the older secret, and wake-ups signed with the newer one would be refused.
 #[derive(Default)]
 pub(crate) struct Registrar {
+    turn: tokio::sync::Mutex<()>,
     /// What the current connection has registered.
-    done: tokio::sync::Mutex<Option<Done>>,
+    done: std::sync::Mutex<Option<Done>>,
+    /// Bumped by every unregistration, so a registration it didn't wait for doesn't count as
+    /// done afterwards.
+    unregistrations: AtomicU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,26 +93,53 @@ impl Registrar {
     where
         Fut: Future<Output = Registered>,
     {
-        let mut done = self.done.lock().await;
+        let _turn = self.turn.lock().await;
+        let unregistrations = self.unregistrations.load(Ordering::Acquire);
         let (connection, target) = current()?;
         let key = Done {
             connection,
             token: target.registration.push_key.to_ascii_lowercase(),
             app_id: target.registration.app_id.clone(),
         };
-        if done.as_ref() == Some(&key) {
+        if self.done.locked().as_ref() == Some(&key) {
             return None;
         }
-        let outcome = register(target).await;
-        *done = outcome.result.is_ok().then_some(key);
+        let outcome = tokio::time::timeout(REGISTRATION_DEADLINE, register(target)).await.unwrap_or_else(|_| {
+            tracing::info!("An XMPP push registration took too long");
+            Registered { available: None, result: Err(XeniaError::ServerUnreachable) }
+        });
+        let unchanged = self.unregistrations.load(Ordering::Acquire) == unregistrations;
+        *self.done.locked() = (outcome.result.is_ok() && unchanged).then_some(key);
         Some(outcome)
     }
 
-    /// Unregisters, in turn with registrations.
+    /// Unregisters, in turn with registrations when the running one finishes soon; otherwise
+    /// beside it.
     pub(crate) async fn unregister(&self, unregister: impl Future<Output = ()>) {
-        let mut done = self.done.lock().await;
-        *done = None;
+        self.unregistrations.fetch_add(1, Ordering::AcqRel);
+        *self.done.locked() = None;
+        let _turn = tokio::time::timeout(UNREGISTER_TURN_WAIT, self.turn.lock()).await.ok();
         unregister.await;
+    }
+}
+
+/// Remembers, for an hour and in memory only, that a search for an app server couldn't finish.
+#[derive(Default)]
+pub(crate) struct SearchBackoff(std::sync::Mutex<Option<(String, Instant)>>);
+
+impl SearchBackoff {
+    /// Whether a search for `token` failed (or was cut off) recently. A new token searches again.
+    fn holds(&self, token: &str) -> bool {
+        self.0.locked().as_ref().is_some_and(|(t, at)| t == token && at.elapsed() < SEARCH_BACKOFF)
+    }
+
+    /// Set before a search and cleared once it settles, so one cut off by the deadline counts too.
+    fn start(&self, token: &str) {
+        *self.0.locked() = Some((token.to_owned(), Instant::now()));
+    }
+
+    fn clear(&self) {
+        *self.0.locked() = None;
     }
 }
 
@@ -106,6 +158,7 @@ pub(crate) async fn register(
     state: &LocalState,
     account_id: &AccountId,
     target: &PushTarget,
+    search: &SearchBackoff,
 ) -> Registered {
     let domain = account.jid().domain().to_string();
     let token = target.registration.push_key.to_ascii_lowercase();
@@ -125,7 +178,16 @@ pub(crate) async fn register(
             if saved.push.is_none() && !should_look_again(saved.no_push.as_ref(), &domain, &token, now) {
                 return Registered { available: Some(false), result: Ok(()) };
             }
-            match account.find_push_app_server().await {
+            if search.holds(&token) {
+                tracing::info!("An XMPP push server search failed lately; not searching again yet");
+                return Registered { available: None, result: Err(XeniaError::ServerUnreachable) };
+            }
+            search.start(&token);
+            let found = account.find_push_app_server().await;
+            if found.is_ok() {
+                search.clear();
+            }
+            match found {
                 Ok(Some(found)) => found,
                 Ok(None) => {
                     let no_push = NoPush { domain, checked_at: now, token };
@@ -178,18 +240,24 @@ fn failed(available: Option<bool>, what: &str, error: XmppError) -> Registered {
     Registered { available, result: Err(convert::error(error)) }
 }
 
-/// Stops this device's pushes: on the account's server, and at the app server.
+/// Stops this device's pushes: on the account's server, and at the app server. Forgets them
+/// here even when the servers don't answer in time.
 pub(crate) async fn unregister(account: &XmppAccount, state: &LocalState) {
     let Some(push) = state.get().push else { return };
-    if let Ok(service) = BareJid::new(&push.service)
-        && let Err(error) = account.disable_push(&service, Some(&push.node)).await
-    {
-        tracing::info!("Couldn't disable an XMPP account's pushes: {error}");
-    }
-    if let Ok(app_server) = BareJid::new(&push.app_server)
-        && let Err(error) = account.unregister_apns(&app_server, &push.device_id).await
-    {
-        tracing::info!("Couldn't unregister from an XMPP push server: {error}");
+    let ask = async {
+        if let Ok(service) = BareJid::new(&push.service)
+            && let Err(error) = account.disable_push(&service, Some(&push.node)).await
+        {
+            tracing::info!("Couldn't disable an XMPP account's pushes: {error}");
+        }
+        if let Ok(app_server) = BareJid::new(&push.app_server)
+            && let Err(error) = account.unregister_apns(&app_server, &push.device_id).await
+        {
+            tracing::info!("Couldn't unregister from an XMPP push server: {error}");
+        }
+    };
+    if tokio::time::timeout(UNREGISTER_DEADLINE, ask).await.is_err() {
+        tracing::info!("Unregistering an XMPP account's pushes took too long");
     }
     state.change(|s| s.push = None).await;
 }
@@ -299,5 +367,78 @@ mod tests {
             .register(|| Some((1, target("aa"))), |_| async { Registered { available: Some(true), result: Ok(()) } })
             .await;
         assert!(retried.is_some());
+    }
+
+    /// A registration stuck on a component that never answers gives up at the deadline, and
+    /// fails, so it's tried again.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_registration_gives_up_at_the_deadline() {
+        let registrar = Registrar::default();
+        let started = Instant::now();
+        let stuck = registrar
+            .register(
+                || Some((1, target("aa"))),
+                |_| async {
+                    tokio::time::sleep(REGISTRATION_DEADLINE * 10).await;
+                    Registered { available: Some(true), result: Ok(()) }
+                },
+            )
+            .await;
+        assert_eq!(started.elapsed(), REGISTRATION_DEADLINE);
+        assert!(stuck.is_some_and(|r| r.available.is_none() && r.result.is_err()));
+        let retried = registrar
+            .register(|| Some((1, target("aa"))), |_| async { Registered { available: Some(true), result: Ok(()) } })
+            .await;
+        assert!(retried.is_some());
+    }
+
+    /// Signing out waits only briefly for a running registration, and that registration then
+    /// doesn't count as done.
+    #[tokio::test(start_paused = true)]
+    async fn unregistering_doesnt_wait_out_a_slow_registration() {
+        use std::sync::Arc;
+
+        let registrar = Arc::new(Registrar::default());
+        let slow = tokio::spawn({
+            let registrar = Arc::clone(&registrar);
+            async move {
+                registrar
+                    .register(
+                        || Some((1, target("aa"))),
+                        |_| async {
+                            tokio::time::sleep(REGISTRATION_DEADLINE - Duration::from_secs(1)).await;
+                            Registered { available: Some(true), result: Ok(()) }
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let started = Instant::now();
+        registrar.unregister(async {}).await;
+        assert_eq!(started.elapsed(), UNREGISTER_TURN_WAIT);
+        assert!(slow.await.unwrap().is_some_and(|r| r.result.is_ok()));
+        // The same token registers again: the slow one ran beside the unregistration.
+        let again = registrar
+            .register(|| Some((1, target("aa"))), |_| async { Registered { available: Some(true), result: Ok(()) } })
+            .await;
+        assert!(again.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_search_that_failed_waits_an_hour_unless_the_token_changes() {
+        let search = SearchBackoff::default();
+        assert!(!search.holds("aa"));
+        // Started and never settled: failed, or cut off by the deadline.
+        search.start("aa");
+        assert!(search.holds("aa"));
+        assert!(!search.holds("bb"), "a new token");
+        tokio::time::advance(SEARCH_BACKOFF - Duration::from_secs(1)).await;
+        assert!(search.holds("aa"));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!search.holds("aa"));
+        search.start("aa");
+        search.clear();
+        assert!(!search.holds("aa"), "a settled search");
     }
 }

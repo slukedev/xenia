@@ -35,6 +35,8 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     conversations: Mutex<Arc<Vec<crate::models::ConversationSummary>>>,
     pushes: Mutex<Vec<PushTarget>>,
+    /// Registering for push fails, as with a server that doesn't answer.
+    push_fails: std::sync::atomic::AtomicBool,
 }
 
 impl Fake {
@@ -246,6 +248,9 @@ impl NetworkAccount for Fake {
     }
     async fn register_push(&self, target: PushTarget) -> Result<()> {
         self.pushes.lock().unwrap().push(target);
+        if self.push_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(XeniaError::ServerUnreachable);
+        }
         Ok(())
     }
     async fn unregister_push(&self, _: String, _: String) -> Result<()> {
@@ -433,6 +438,7 @@ impl Device {
                 calls: Mutex::default(),
                 conversations: Mutex::default(),
                 pushes: Mutex::default(),
+                push_fails: Default::default(),
             });
             fakes.lock().unwrap().insert(record.id.clone(), Arc::clone(&fake));
             Some(fake as Arc<dyn NetworkAccount>)
@@ -822,6 +828,35 @@ async fn each_account_registers_its_pusher_with_its_id_and_only_a_lone_one_sets_
     until(|| added_fake.pushes.lock().unwrap().iter().any(|p| !p.sets_badge)).await;
     until(|| device.fake(1).pushes.lock().unwrap().last().is_some_and(|p| !p.sets_badge)).await;
     assert_eq!(added_fake.pushes.lock().unwrap().last().unwrap().account_id, added.id);
+}
+
+/// One account that can't register doesn't make the device unregistered; only all of them
+/// failing does.
+#[tokio::test]
+async fn registering_for_push_fails_only_when_every_account_fails() {
+    use std::sync::atomic::Ordering;
+    let registration = crate::push::PushRegistration {
+        push_key: "ab".into(),
+        app_id: "dev.xenia.matrix.ios".into(),
+        gateway_url: "https://gateway/_matrix/push/v1/notify".into(),
+        app_name: "Xenia".into(),
+        device_name: "iPhone".into(),
+        lang: "en".into(),
+    };
+    let device = Device::with_accounts(&[1, 2]);
+    let messenger = device.messenger();
+    messenger.clone().start().await;
+    device.fake(1).push_fails.store(true, Ordering::Relaxed);
+    messenger.clone().register_push(registration.clone()).await.expect("the other account registered");
+    assert_eq!(device.fake(2).pushes.lock().unwrap().len(), 1, "every account was asked");
+
+    device.fake(2).push_fails.store(true, Ordering::Relaxed);
+    assert_eq!(messenger.clone().register_push(registration.clone()).await, Err(XeniaError::ServerUnreachable));
+
+    // No accounts: nothing failed.
+    let empty = Device::new().messenger();
+    empty.clone().start().await;
+    assert!(empty.register_push(registration).await.is_ok());
 }
 
 #[tokio::test]

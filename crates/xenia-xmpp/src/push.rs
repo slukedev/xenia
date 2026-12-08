@@ -6,15 +6,19 @@
 //! business: this module only finds one, registers a device token with it and enables pushes
 //! through what it answers.
 
+use futures_util::StreamExt;
 use jid::{BareJid, Jid};
 use xmpp_parsers::{
     data_forms::{DataForm, DataFormType, Field},
+    disco::{DiscoInfoQuery, DiscoInfoResult, DiscoItemsQuery, DiscoItemsResult},
     ns,
     push::{Disable, Enable},
+    stanza_error::{DefinedCondition, ErrorType, StanzaError},
 };
 
 use crate::{
     XmppAccount,
+    connection::IqFailure,
     error::{Result, XmppError},
     limits::clean_id,
     payloads::{Command, NS_COMMANDS},
@@ -27,6 +31,8 @@ pub const NODE_UNREGISTER_APNS: &str = "unregister-push-apns";
 
 /// Components of the server looked at when searching for an app server.
 const MAX_COMPONENTS: usize = 32;
+/// Components asked at once.
+const PROBES_AT_ONCE: usize = 4;
 
 /// What an app server is told about this device. Nothing here names the account's address:
 /// `account` is a label of the app's own that comes back with every wake-up.
@@ -79,43 +85,61 @@ impl XmppAccount {
     /// Apple devices: a `pubsub/push` identity offering the `register-push-apns` command.
     /// `None` only when every component answered and none is one, which is no error: pushes
     /// are then unavailable. A component that couldn't be asked (a timeout, a dropped
-    /// connection) makes it an error instead, so a passing failure isn't taken for "no push".
+    /// connection, a component the server can't reach right now) makes it an error instead, so
+    /// a passing failure isn't taken for "no push".
     pub async fn find_push_app_server(&self) -> Result<Option<BareJid>> {
         let domain = Jid::from(BareJid::from_parts(None, self.jid().domain()));
         let items = crate::disco::items(&self.inner, domain, None).await?;
+        // Only components: a node or a resource is something else (a room, a user).
+        let components: Vec<BareJid> = items
+            .items
+            .into_iter()
+            .filter(|item| item.jid.node().is_none() && item.jid.resource().is_none() && item.node.is_none())
+            .take(MAX_COMPONENTS)
+            .map(|item| item.jid.to_bare())
+            .collect();
+        // A few at a time: one that never answers mustn't hold up the rest, and a server with
+        // many components isn't flooded. In order, so the first app server listed wins.
+        let mut probes =
+            futures_util::stream::iter(components.into_iter().map(|jid| async move { (self.probe(&jid).await, jid) }))
+                .buffered(PROBES_AT_ONCE);
         let mut failure = None;
-        for item in items.items.iter().take(MAX_COMPONENTS) {
-            // Only components: a node or a resource is something else (a room, a user).
-            if item.jid.node().is_some() || item.jid.resource().is_some() || item.node.is_some() {
-                continue;
-            }
-            match self.is_apns_app_server(&item.jid.to_bare()).await {
-                Ok(true) => return Ok(Some(item.jid.to_bare())),
+        while let Some((probe, jid)) = probes.next().await {
+            match probe {
+                Ok(true) => return Ok(Some(jid)),
                 Ok(false) => {}
+                Err(IqFailure::Stanza(error)) if means_not_here(&error) => {}
                 Err(error) => {
-                    failure.get_or_insert(error);
+                    failure.get_or_insert(error.into_error());
                 }
             }
         }
         failure.map_or(Ok(None), Err)
     }
 
-    /// Whether `jid` is an app server Apple devices can register with. An error when it
-    /// couldn't be asked; a component that refuses or doesn't know disco is simply not one.
+    /// Whether `jid` is an app server Apple devices can register with. `false` only when it
+    /// answered disco and doesn't offer the push identity or the command; any error answer is
+    /// an error, since a component the server can't reach right now answers with one too.
     pub async fn is_apns_app_server(&self, jid: &BareJid) -> Result<bool> {
-        let info = match crate::disco::info(&self.inner, Jid::from(jid.clone()), None).await {
-            Ok(info) => info,
-            Err(error) if means_not_here(&error) => return Ok(false),
-            Err(error) => return Err(error),
-        };
+        self.probe(jid).await.map_err(IqFailure::into_error)
+    }
+
+    /// Asks `jid` about itself, keeping an error answer whole for the caller to judge.
+    async fn probe(&self, jid: &BareJid) -> std::result::Result<bool, IqFailure> {
+        let to = Jid::from(jid.clone());
+        let answer = self.inner.link.iq_get_raw(Some(to.clone()), DiscoInfoQuery { node: None }).await?;
+        let info = answer
+            .and_then(|el| DiscoInfoResult::try_from(el).ok())
+            .ok_or_else(|| IqFailure::Local(XmppError::other("invalid disco#info answer")))?;
         if !info.identities.iter().any(|i| i.category == "pubsub" && i.type_ == "push") {
             return Ok(false);
         }
-        match crate::disco::items(&self.inner, Jid::from(jid.clone()), Some(NS_COMMANDS)).await {
-            Ok(commands) => Ok(commands.items.iter().any(|i| i.node.as_deref() == Some(NODE_REGISTER_APNS))),
-            Err(error) if means_not_here(&error) => Ok(false),
-            Err(error) => Err(error),
-        }
+        let query = DiscoItemsQuery { node: Some(NS_COMMANDS.to_owned()), rsm: None };
+        let answer = self.inner.link.iq_get_raw(Some(to), query).await?;
+        let commands = answer
+            .and_then(|el| DiscoItemsResult::try_from(el).ok())
+            .ok_or_else(|| IqFailure::Local(XmppError::other("invalid disco#items answer")))?;
+        Ok(commands.items.iter().any(|i| i.node.as_deref() == Some(NODE_REGISTER_APNS)))
     }
 
     /// Registers this device with `app_server`. Registering again with the same device id keeps
@@ -194,15 +218,22 @@ impl XmppAccount {
 }
 
 /// An error answer that settles the question: the entity isn't there, doesn't do this, or won't
-/// tell us. Anything else (a timeout, a lost connection, a server error) may pass.
-fn means_not_here(error: &XmppError) -> bool {
-    matches!(
-        error,
-        XmppError::NotFound
-            | XmppError::Unsupported { .. }
-            | XmppError::Forbidden { .. }
-            | XmppError::InvalidInput { .. }
-    )
+/// tell us. A `wait` answer may pass, and so may the server's own word that it can't reach the
+/// entity: Prosody and ejabberd answer a configured component that's momentarily disconnected
+/// with service-unavailable or remote-server-not-found.
+fn means_not_here(error: &StanzaError) -> bool {
+    error.type_ != ErrorType::Wait
+        && matches!(
+            error.defined_condition,
+            DefinedCondition::ItemNotFound
+                | DefinedCondition::Gone { .. }
+                | DefinedCondition::FeatureNotImplemented
+                | DefinedCondition::Forbidden
+                | DefinedCondition::NotAllowed
+                | DefinedCondition::RegistrationRequired
+                | DefinedCondition::BadRequest
+                | DefinedCondition::JidMalformed
+        )
 }
 
 /// A value for a registration field: short, one line, no spaces.
@@ -226,13 +257,18 @@ mod tests {
 
     #[test]
     fn only_settled_answers_mean_no_app_server() {
-        assert!(means_not_here(&XmppError::NotFound));
-        assert!(means_not_here(&XmppError::Unsupported { feature: String::new() }));
-        assert!(means_not_here(&XmppError::Forbidden { message: String::new() }));
-        assert!(!means_not_here(&XmppError::Timeout));
-        assert!(!means_not_here(&XmppError::NotConnected));
-        assert!(!means_not_here(&XmppError::RateLimited));
-        assert!(!means_not_here(&XmppError::ServerUnreachable { message: String::new() }));
-        assert!(!means_not_here(&XmppError::other("internal-server-error")));
+        let answer = |type_, condition| StanzaError::new(type_, condition, "en", "because");
+        assert!(means_not_here(&answer(ErrorType::Cancel, DefinedCondition::ItemNotFound)));
+        assert!(means_not_here(&answer(ErrorType::Cancel, DefinedCondition::FeatureNotImplemented)));
+        assert!(means_not_here(&answer(ErrorType::Auth, DefinedCondition::Forbidden)));
+        assert!(means_not_here(&answer(ErrorType::Modify, DefinedCondition::BadRequest)));
+        // A configured component that's disconnected for now.
+        assert!(!means_not_here(&answer(ErrorType::Cancel, DefinedCondition::ServiceUnavailable)));
+        assert!(!means_not_here(&answer(ErrorType::Cancel, DefinedCondition::RemoteServerNotFound)));
+        assert!(!means_not_here(&answer(ErrorType::Wait, DefinedCondition::RemoteServerTimeout)));
+        // Any wait answer, whatever its condition.
+        assert!(!means_not_here(&answer(ErrorType::Wait, DefinedCondition::ItemNotFound)));
+        assert!(!means_not_here(&answer(ErrorType::Wait, DefinedCondition::ServiceUnavailable)));
+        assert!(!means_not_here(&answer(ErrorType::Cancel, DefinedCondition::InternalServerError)));
     }
 }

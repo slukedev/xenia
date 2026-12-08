@@ -448,8 +448,9 @@ impl Messenger {
 
     /// Registers (or refreshes) this device's pushes with every signed-in account, and with
     /// accounts signed in later. Safe to call on every launch: servers replace a pusher with
-    /// the same key and app ID. One account failing doesn't stop the others; the first failure
-    /// is returned.
+    /// the same key and app ID. One account failing doesn't stop the others, and the device
+    /// counts as registered while any account registered; a failure is returned only when
+    /// every account failed.
     pub async fn register_push(self: Arc<Self>, registration: PushRegistration) -> Result<()> {
         *self.push.locked() = Some(registration.clone());
         let me = Arc::clone(&self);
@@ -508,6 +509,10 @@ impl Messenger {
 }
 
 impl Messenger {
+    /// Hands the registration to every signed-in account at once. `Ok` when at least one
+    /// account registered, or there are none: one flaky server (an XMPP push component that's
+    /// away) mustn't make the app think the device has no pushes. Every failure is logged; the
+    /// first is returned only when every account failed.
     pub(crate) async fn register_all(&self, registration: PushRegistration) -> Result<()> {
         // Every account learns the token, even one whose server had no push so far: each
         // engine finds out itself whether its server can push now.
@@ -522,13 +527,20 @@ impl Messenger {
             async move { engine.register_push(target).await }
         }))
         .await;
-        let mut first = Ok(());
-        for error in results.into_iter().filter_map(Result::err) {
-            warn!("Couldn't register an account for push: {error}");
-            if first.is_ok() {
-                first = Err(error);
+        let mut registered = results.is_empty();
+        let mut first = None;
+        for result in results {
+            match result {
+                Ok(()) => registered = true,
+                Err(error) => {
+                    warn!("Couldn't register an account for push: {error}");
+                    first.get_or_insert(error);
+                }
             }
         }
-        first
+        match first {
+            Some(error) if !registered => Err(error),
+            _ => Ok(()),
+        }
     }
 }

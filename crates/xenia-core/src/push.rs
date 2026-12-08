@@ -187,10 +187,14 @@ impl PushDecoder {
     }
 }
 
-/// How long the extension waits to open a session or describe a push. iOS ends a Notification
-/// Service Extension after about 30 seconds and then shows Apple's bare fallback; giving up
-/// sooner leaves time to show the extension's own.
-const EXTENSION_DEADLINE: Duration = Duration::from_secs(20);
+/// How long the extension waits to open a session, and again to describe a push. iOS ends a
+/// Notification Service Extension after about 30 seconds and then shows Apple's bare fallback;
+/// both steps together must end well before that, leaving time to show the extension's own.
+/// Each step has its own: a decoder is kept across pushes, so `describe` can't tell how long
+/// ago the push it serves arrived.
+const EXTENSION_DEADLINE: Duration = Duration::from_secs(12);
+// Opening and describing together, with a few seconds left for the fallback.
+const _: () = assert!(EXTENSION_DEADLINE.as_secs() * 2 <= 25);
 
 /// Gives up on `work` with `ServerUnreachable` once the extension's deadline passes.
 async fn within_deadline<T>(work: impl Future<Output = Result<T>>) -> Result<T> {

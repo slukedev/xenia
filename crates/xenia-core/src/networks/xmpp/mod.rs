@@ -169,6 +169,7 @@ pub(crate) struct XmppNetwork {
     /// Where pushes go, once the app has said; registered after every connect.
     push_target: Arc<Mutex<Option<PushTarget>>>,
     push_registrar: push::Registrar,
+    push_search: push::SearchBackoff,
     /// Counts connects, so a registration is known to be this connection's.
     connects: AtomicU64,
     paused: AtomicBool,
@@ -190,6 +191,7 @@ impl XmppNetwork {
             rooms_service: Arc::new(AtomicBool::new(true)),
             push_target: Arc::default(),
             push_registrar: push::Registrar::default(),
+            push_search: push::SearchBackoff::default(),
             connects: AtomicU64::new(0),
             paused: AtomicBool::new(false),
         })
@@ -371,7 +373,7 @@ impl XmppNetwork {
                     let target = self.push_target.locked().clone()?;
                     Some((self.connects.load(Ordering::Acquire), target))
                 },
-                |target| async move { push::register(account, state, &self.id, &target).await },
+                |target| async move { push::register(account, state, &self.id, &target, &self.push_search).await },
             )
             .await;
         let Some(outcome) = outcome else { return Ok(()) };
