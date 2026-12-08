@@ -124,11 +124,16 @@ struct NotificationSettingsSections: View {
             }
         }
         #endif
-        #if os(macOS)
-        OpenAtLoginSection()
-        #else
         if permission == .allowed, let problem = model.push.problem {
             Section {
+                #if os(macOS)
+                SettingsDetailRow(
+                    title: Text("Only While Xenia Is Open"), detail: Text(SettingsCopy.pushProblem(problem)),
+                    systemImage: "exclamationmark.triangle.fill", tint: .orange
+                ) {
+                    Button("Try Again") { model.push.register() }
+                }
+                #else
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Only While Xenia Is Open")
@@ -140,8 +145,11 @@ struct NotificationSettingsSections: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 }
                 Button("Try Again") { model.push.register() }
+                #endif
             }
         }
+        #if os(macOS)
+        OpenAtLoginSection()
         #endif
         if permission == .allowed {
             #if os(macOS)
@@ -193,6 +201,7 @@ struct NotificationSettingsSections: View {
                 Task {
                     await model.notifier.requestAuthorizationIfNeeded()
                     await refresh()
+                    model.push.register()
                 }
             }
         case .denied:

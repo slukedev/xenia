@@ -17,18 +17,33 @@ import AppKit
 @Observable
 final class PushRegistrar {
     @ObservationIgnored weak var model: AppModel?
-    /// The token pushers were last registered with. The core registers each account signed in
-    /// later with the same token by itself.
-    @ObservationIgnored private var registered: String?
+    /// The last registration the servers took. The core registers each account signed in later
+    /// with the same token by itself. Any failure clears it, so the next try goes ahead.
+    @ObservationIgnored private var registered: Registration?
+    /// The token being registered now, so quick returns to the front don't send it twice.
+    @ObservationIgnored private var registering: String?
+
+    /// A token the servers took, and when. Servers drop a pusher when the gateway rejects its
+    /// token, so it's sent again on each return to the front, at most every ten minutes.
+    struct Registration: Equatable {
+        static let freshFor = Duration.seconds(10 * 60)
+
+        var key: String
+        var at: ContinuousClock.Instant
+
+        func covers(_ key: String, now: ContinuousClock.Instant) -> Bool {
+            self.key == key && at.duration(to: now) < Self.freshFor
+        }
+    }
 
     enum Problem: Equatable {
-        /// Apple didn't give this iPhone a push token (offline, or the build can't receive pushes).
+        /// Apple didn't give this device a push token (offline, or the build can't receive pushes).
         case noToken
         /// A server didn't accept the pusher.
         case serverRefused
     }
 
-    /// Why pushes won't reach this iPhone while Xenia is closed, for Settings. Nil when they will,
+    /// Why pushes won't reach this device while Xenia is closed, for Settings. Nil when they will,
     /// or before the first try.
     private(set) var problem: Problem?
 
@@ -60,7 +75,8 @@ final class PushRegistrar {
         #endif
     }()
 
-    /// This build can receive pushes at all (Mac builds signed to run locally can't).
+    /// This build can receive pushes at all. Mac builds signed to run locally can't, and stay
+    /// quiet about it: they're development copies.
     private static var canReceivePushes: Bool {
         #if os(iOS)
         true
@@ -76,7 +92,12 @@ final class PushRegistrar {
         guard Self.canReceivePushes, AppEnvironment.pushGateway != nil,
               !AppEnvironment.launchFlag("XeniaQuietNotifications") else { return }
         Task {
-            guard await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .authorized else { return }
+            let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+            // Settings asks for permission itself; a push problem would only repeat it.
+            guard status != .denied, status != .notDetermined else {
+                problem = nil
+                return
+            }
             #if targetEnvironment(simulator) && DEBUG
             // The simulator has no real APNs token; the development gateway (scripts/dev)
             // delivers to it by its device ID instead.
@@ -105,6 +126,7 @@ final class PushRegistrar {
 
     func didFail(_ error: Error) {
         Self.log.error("Push registration failed: \(String(describing: error), privacy: .private)")
+        registered = nil
         problem = .noToken
     }
 
@@ -117,7 +139,10 @@ final class PushRegistrar {
     }
 
     private func registerPusher(key: String) async {
-        guard let model, let gateway = AppEnvironment.pushGateway, registered != key else { return }
+        guard let model, let gateway = AppEnvironment.pushGateway, registering != key,
+              registered?.covers(key, now: .now) != true else { return }
+        registering = key
+        defer { if registering == key { registering = nil } }
         do {
             try await model.messenger.registerPush(registration: PushRegistration(
                 pushKey: key,
@@ -127,11 +152,12 @@ final class PushRegistrar {
                 deviceName: AppEnvironment.deviceName,
                 lang: Locale.current.language.languageCode?.identifier ?? "en"
             ))
-            registered = key
+            registered = Registration(key: key, at: .now)
             problem = nil
             Self.log.info("Pushes go to this device through \(gateway, privacy: .public)")
         } catch {
             Self.log.error("Registering the pusher failed: \(String(describing: error), privacy: .private)")
+            registered = nil
             problem = .serverRefused
         }
     }

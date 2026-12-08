@@ -238,7 +238,7 @@ enum SettingsCopy {
                     : String(localized: "Chats always notify.")
     }
 
-    /// Why pushes can't reach this iPhone while Xenia is closed.
+    /// Why pushes can't reach this device while Xenia is closed.
     static func pushProblem(_ problem: PushRegistrar.Problem) -> String {
         switch problem {
         case .noToken:
