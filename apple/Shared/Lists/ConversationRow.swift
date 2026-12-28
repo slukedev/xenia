@@ -12,6 +12,7 @@ struct ConversationRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.reservesUnreadSpace) private var reservesUnreadSpace
     @Environment(\.dayClock) private var clock
+    @Environment(\.listIsSidebar) private var isSidebar
 
     var body: some View {
         Group {
@@ -107,11 +108,14 @@ struct ConversationRow: View {
                             .monospacedDigit()
                             .layoutPriority(1)
                         #if os(iOS)
-                        // Messages sets the disclosure chevron right after the time.
-                        Image(systemName: "chevron.forward")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
+                        // Messages sets the disclosure chevron right after the time; a sidebar
+                        // row opens beside the list, so it has none.
+                        if !isSidebar {
+                            Image(systemName: "chevron.forward")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                        }
                         #endif
                     }
                     HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.s) {

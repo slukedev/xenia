@@ -79,7 +79,7 @@ struct ThreadOverlay: View {
     }
     #else
     private func content(room: RoomSummary?) -> some View {
-        MacThreadColumn(thread: thread, room: room, close: dismiss)
+        ThreadColumn(thread: thread, room: room, close: dismiss)
     }
     #endif
 
@@ -193,16 +193,41 @@ private struct ThreadPresentation: ViewModifier {
     #if os(macOS)
     @State private var isSideBySide = true
     private nonisolated static let panelWidth: CGFloat = 400
+    private nonisolated static let conversationMinWidth: CGFloat = 440
 
     private func closeThread() {
         model.navigation.thread = nil
     }
+    #else
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    /// iPad, wide enough for both: the thread sits beside the conversation, as on the Mac.
+    @State private var isSideBySide = false
+    private nonisolated static let panelWidth: CGFloat = 380
+    private nonisolated static let conversationMinWidth: CGFloat = 400
     #endif
 
     func body(content: Content) -> some View {
         let navigation = model.navigation
         content
             #if os(iOS)
+            .safeAreaInset(edge: .trailing, spacing: 0) {
+                if isSideBySide, let thread = navigation.thread, thread.roomID == roomID {
+                    ThreadPanel(thread: thread) {
+                        navigation.threadOrigin = nil
+                        navigation.thread = nil
+                    }
+                    .frame(width: Self.panelWidth)
+                    .padding([.vertical, .trailing], Theme.Spacing.s)
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .animation(Theme.Motion.panel, value: isSideBySide ? navigation.thread : nil)
+            .onGeometryChange(for: Bool.self) {
+                PadRootView.isPad && $0.size.width >= Self.panelWidth + Self.conversationMinWidth
+            } action: { wide in
+                isSideBySide = wide
+                navigation.threadCoversConversation = !wide
+            }
             .fullScreenCover(item: openThread) { thread in
                 ThreadOverlay(thread: thread) { closeThread() }
                     .presentationBackground(.clear)
@@ -242,7 +267,7 @@ private struct ThreadPresentation: ViewModifier {
             .animation(Theme.Motion.panel, value: navigation.thread)
             // Wide enough for both: the thread sits beside the conversation. Only which layout
             // to use comes from the width; nothing is sized from it.
-            .onGeometryChange(for: Bool.self) { $0.size.width >= Self.panelWidth + 440 } action: { wide in
+            .onGeometryChange(for: Bool.self) { $0.size.width >= Self.panelWidth + Self.conversationMinWidth } action: { wide in
                 isSideBySide = wide
                 navigation.threadCoversConversation = !wide
             }
@@ -253,7 +278,7 @@ private struct ThreadPresentation: ViewModifier {
     /// The cover appears without UIKit's slide; the overlay fades itself in, as Messages does.
     private var openThread: Binding<ThreadRef?> {
         Binding(
-            get: { model.navigation.thread?.roomID == roomID ? model.navigation.thread : nil },
+            get: { !isSideBySide && model.navigation.thread?.roomID == roomID ? model.navigation.thread : nil },
             set: { model.navigation.thread = $0 }
         )
     }
@@ -272,7 +297,8 @@ private struct ThreadPresentation: ViewModifier {
 
     private var showingList: Binding<Bool> {
         Binding(
-            get: { model.navigation.threadsRoomID == roomID },
+            // On a wide iPad the list is a popover from the Threads button instead.
+            get: { !PadRootView.usesPopovers(sizeClass) && model.navigation.threadsRoomID == roomID },
             set: { if !$0 { model.navigation.threadsRoomID = nil } }
         )
     }
@@ -293,10 +319,9 @@ extension Navigation {
     }
 }
 
-#if os(macOS)
-/// A thread on the Mac: its header, the replies, and the field that replies in the thread. Shown
-/// beside the conversation in a wide window, over it in a narrow one.
-struct MacThreadColumn: View {
+/// A thread on the Mac and a wide iPad: its header, the replies, and the field that replies in
+/// the thread. Shown beside the conversation in a wide window, over it in a narrow one (Mac).
+struct ThreadColumn: View {
     let thread: ThreadRef
     let room: RoomSummary?
     let close: () -> Void
@@ -336,7 +361,7 @@ struct MacThreadColumn: View {
             Button(action: close) {
                 Image(systemName: "xmark")
                     .font(.body.weight(.semibold))
-                    .frame(width: 28, height: 28)
+                    .frame(width: Theme.Metrics.minTarget, height: Theme.Metrics.minTarget)
                     .contentShape(.circle)
             }
             .buttonStyle(.plain)
@@ -363,7 +388,7 @@ struct MacThreadColumn: View {
     }
 }
 
-/// The thread beside its conversation, in a wide window: both stay readable and live, the
+/// The thread beside its conversation, in a wide window or on a wide iPad: both stay readable and live, the
 /// conversation on the left, the thread as a card on the right.
 private struct ThreadPanel: View {
     let thread: ThreadRef
@@ -372,7 +397,7 @@ private struct ThreadPanel: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        MacThreadColumn(thread: thread, room: model.room(thread.roomID), close: close)
+        ThreadColumn(thread: thread, room: model.room(thread.roomID), close: close)
             .background(.background)
             .clipShape(.rect(cornerRadius: 14, style: .continuous))
             .overlay {
@@ -380,7 +405,8 @@ private struct ThreadPanel: View {
                     .strokeBorder(.separator, lineWidth: 1)
             }
             .shadow(color: .black.opacity(0.08), radius: 10, y: 2)
+            #if os(macOS)
             .onExitCommand(perform: close)
+            #endif
     }
 }
-#endif

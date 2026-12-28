@@ -1,5 +1,8 @@
 import XeniaCore
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Xenia's tokens. Screens use these, never raw numbers, so both platforms stay consistent and
 /// each keeps its own density (the Mac's body text is 13 pt and its rows 28 pt; never a blown-up
@@ -43,6 +46,13 @@ enum Theme {
         static let tapback: CGFloat = 30
         static let pageMargin: CGFloat = 16
         static let minTarget: CGFloat = 44
+        #endif
+        /// The space between a conversation's edges and its bubbles and message field: wider on
+        /// iPad, where the conversation sits beside the list on a large screen.
+        #if os(iOS)
+        static let conversationMargin: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? Spacing.xxl : Spacing.m
+        #else
+        static let conversationMargin: CGFloat = Spacing.m
         #endif
         /// Bubbles never run wider than this share of the conversation.
         static let bubbleWidthFraction: CGFloat = 0.75

@@ -96,7 +96,7 @@ private struct ListStack: View {
     }
 }
 
-private struct ListToolbar: ToolbarContent {
+struct ListToolbar: ToolbarContent {
     let scope: Scope
     @Environment(AppModel.self) private var model
 
@@ -151,8 +151,8 @@ private struct ListToolbar: ToolbarContent {
     }
 }
 
-/// What each route shows on iPhone.
-private struct RouteView: View {
+/// What each route shows on iPhone, and in the iPad's detail column.
+struct RouteView: View {
     let route: Route
     @Binding var path: [Route]
 
@@ -194,8 +194,11 @@ private struct PhoneConversationScreen: View {
     @Binding var path: [Route]
 
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var showingMentions = false
     @State private var chosenMention: MentionDestination?
+
+    private var usesPopovers: Bool { PadRootView.usesPopovers(sizeClass) }
 
     var body: some View {
         let room = model.room(roomID)
@@ -241,12 +244,39 @@ private struct PhoneConversationScreen: View {
                         model.navigation.threadsRoomID = roomID
                     }
                     .accessibilityLabel(Text("Show All Threads"))
+                    .popover(isPresented: threadsPopover, arrowEdge: .top) {
+                        NavigationStack {
+                            ThreadListView(roomID: roomID) { root in
+                                model.navigation.threadsRoomID = nil
+                                openThreadFromPopover(root)
+                            }
+                            .navigationTitle("Threads")
+                            .navigationBarTitleDisplayMode(.inline)
+                        }
+                        .frame(width: 380, height: 480)
+                    }
                 }
                 // In a chat with one person, every message is to you: nothing to list.
                 if room?.isDm != true {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { showingMentions = true } label: {
                             MentionsButtonLabel(unread: room?.mentionCount ?? 0)
+                        }
+                        .popover(isPresented: usesPopovers ? $showingMentions : .constant(false), arrowEdge: .top) {
+                            NavigationStack {
+                                MentionListView(roomID: roomID) { destination in
+                                    showingMentions = false
+                                    switch destination {
+                                    case .message(let eventID):
+                                        path.append(.message(roomID: roomID, eventID: eventID))
+                                    case .thread(let root):
+                                        openThreadFromPopover(root)
+                                    }
+                                }
+                                .navigationTitle("Mentions")
+                                .navigationBarTitleDisplayMode(.inline)
+                            }
+                            .frame(width: 380, height: 480)
                         }
                     }
                 }
@@ -262,7 +292,7 @@ private struct PhoneConversationScreen: View {
                     .accessibilityHidden(true)
             }
         }
-        .sheet(isPresented: $showingMentions, onDismiss: openChosenMention) {
+        .sheet(isPresented: usesPopovers ? .constant(false) : $showingMentions, onDismiss: openChosenMention) {
             NavigationStack {
                 MentionListView(roomID: roomID) { destination in
                     // Goes there once the sheet is gone: one presentation at a time.
@@ -281,6 +311,27 @@ private struct PhoneConversationScreen: View {
         }
         .continuesOnOtherDevices(room)
         .onAppear { model.pushNotificationContext() }
+    }
+
+    private var threadsPopover: Binding<Bool> {
+        Binding(
+            get: { usesPopovers && model.navigation.threadsRoomID == roomID },
+            set: { if !$0 { model.navigation.threadsRoomID = nil } }
+        )
+    }
+
+    /// Beside the conversation the thread opens at once. Over it, it waits for the popover to
+    /// go: one presentation at a time.
+    private func openThreadFromPopover(_ root: String) {
+        let navigation = model.navigation
+        guard navigation.threadCoversConversation else {
+            navigation.openThread(roomID: roomID, root: root)
+            return
+        }
+        Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            navigation.openThread(roomID: roomID, root: root)
+        }
     }
 
     private func openChosenMention() {

@@ -6,6 +6,9 @@ import SwiftUI
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     var body: some View {
         ZStack {
@@ -25,9 +28,17 @@ struct RootView: View {
                     .matrixLinks(model.links)
                     .transition(.opacity)
                 #else
-                PhoneRootView()
-                    .matrixLinks(model.links)
-                    .transition(.opacity)
+                Group {
+                    // An iPad at full width (or most of it) shows the list beside the
+                    // conversation; a narrow window, as on iPhone, stacks them.
+                    if PadRootView.isPad && horizontalSizeClass == .regular {
+                        PadRootView()
+                    } else {
+                        PhoneRootView()
+                    }
+                }
+                .matrixLinks(model.links)
+                .transition(.opacity)
                 #endif
             }
         }

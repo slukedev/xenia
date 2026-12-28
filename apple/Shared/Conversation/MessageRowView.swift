@@ -64,7 +64,7 @@ struct MessageRowView: View {
         }
         .padding(.top, message.run.isFirst ? Theme.Spacing.s : Theme.Spacing.xxs)
         .padding(.bottom, message.run.isLast ? Theme.Spacing.xs : 0)
-        .padding(.horizontal, Theme.Spacing.m)
+        .padding(.horizontal, Theme.Metrics.conversationMargin)
         .overlay(alignment: Alignment(horizontal: .trailing, vertical: .bubbleCenter)) {
             RevealedDetail(message: message)
         }

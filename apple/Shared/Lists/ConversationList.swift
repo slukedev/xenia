@@ -1,14 +1,15 @@
 import XeniaCore
 import SwiftUI
 
-/// One list: Chats or Rooms, or both (headed Chats and Rooms when Settings says so). On iPhone each row pushes the conversation; on the Mac the list is
-/// the sidebar and selection shows the conversation beside it.
+/// One list: Chats or Rooms, or both (headed Chats and Rooms when Settings says so). On iPhone each row pushes the conversation; on the Mac and
+/// the iPad the list is the sidebar and selection shows the conversation beside it.
 struct ConversationList: View {
     let scope: Scope
     /// Shows the list's archived conversations instead of the list.
     var isArchive = false
 
     @Environment(AppModel.self) private var model
+    @Environment(\.listIsSidebar) private var isSidebar
     @State private var leaving: RoomSummary?
     /// Counts swipe actions, so each one taps once (never synced changes).
     @State private var swipeFeedback = 0
@@ -42,8 +43,7 @@ struct ConversationList: View {
                     .listRowInsets(EdgeInsets(top: Theme.Spacing.s, leading: Theme.Spacing.s, bottom: Theme.Spacing.m, trailing: Theme.Spacing.s))
                     .selectionDisabled()
             }
-            #if os(macOS)
-            if isArchive {
+            if isArchive && isSidebar {
                 Button { model.navigation.isShowingArchive = false } label: {
                     Label("Back", systemImage: "chevron.backward")
                 }
@@ -51,7 +51,6 @@ struct ConversationList: View {
                 .foregroundStyle(.tint)
                 .selectionDisabled()
             }
-            #endif
             if let archive {
                 archiveLink(archive)
                     .listRowSeparator(.hidden, edges: .top)
@@ -183,20 +182,23 @@ struct ConversationList: View {
         .tint(.indigo)
     }
 
-    /// On iPhone it pushes the archive; in the Mac's sidebar the archive takes the list's place.
+    /// On iPhone it pushes the archive; in a sidebar the archive takes the list's place.
     @ViewBuilder
     private func archiveLink(_ summary: ArchiveSummary) -> some View {
-        #if os(macOS)
-        Button { model.navigation.isShowingArchive = true } label: {
-            ArchivedRow(summary: summary)
+        if isSidebar {
+            Button { model.navigation.isShowingArchive = true } label: {
+                ArchivedRow(summary: summary)
+            }
+            .buttonStyle(.plain)
+            #if os(iOS)
+            .conversationRowInsets(reservesUnreadSpace: false)
+            #endif
+        } else {
+            NavigationLink(value: Route.archived(scope: scope)) {
+                ArchivedRow(summary: summary)
+            }
+            .conversationRowInsets(reservesUnreadSpace: false)
         }
-        .buttonStyle(.plain)
-        #else
-        NavigationLink(value: Route.archived(scope: scope)) {
-            ArchivedRow(summary: summary)
-        }
-        .conversationRowInsets(reservesUnreadSpace: false)
-        #endif
     }
 
     /// A heading over chats or rooms: on the Mac a sidebar section that folds away, as in Mail.
@@ -227,7 +229,16 @@ struct ConversationList: View {
             }
         )
         #else
-        nil
+        // iPad: the selection is the conversation open beside the list.
+        guard isSidebar else { return nil }
+        let navigation = model.navigation
+        return Binding(
+            get: { navigation.openRoomID.flatMap { pinnedIDs.contains($0) ? nil : $0 } },
+            set: { id in
+                guard let id, id != navigation.openRoomID else { return }
+                navigation.open(roomID: id, scope: model.room(id)?.scope ?? scope)
+            }
+        )
         #endif
     }
 
@@ -236,15 +247,29 @@ struct ConversationList: View {
         #if os(macOS)
         ConversationRow(room: room, showsSeparator: separator)
         #else
-        NavigationLink(value: Route.conversation(roomID: room.id)) {
+        if isSidebar {
             ConversationRow(room: room)
+        } else {
+            NavigationLink(value: Route.conversation(roomID: room.id)) {
+                ConversationRow(room: room)
+            }
+            .navigationLinkIndicatorVisibility(.hidden)
         }
-        .navigationLinkIndicatorVisibility(.hidden)
         #endif
     }
 }
 
 extension RoomSummary: @retroactive Identifiable {}
+
+extension EnvironmentValues {
+    /// The list is a sidebar beside the conversation (the Mac, and the iPad at full width), so
+    /// a row selects rather than pushes.
+    #if os(macOS)
+    @Entry var listIsSidebar = true
+    #else
+    @Entry var listIsSidebar = false
+    #endif
+}
 
 extension AppModel {
     /// The Archived row's counts, in the plain list only (filtering and finding leave archived

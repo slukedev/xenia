@@ -42,7 +42,7 @@ struct ComposerView: View {
                 field
             }
         }
-        .padding(.horizontal, Theme.Spacing.m)
+        .padding(.horizontal, Theme.Metrics.conversationMargin)
         .padding(.top, Theme.Spacing.s)
         .padding(.bottom, bottomPadding)
         #if os(macOS)
