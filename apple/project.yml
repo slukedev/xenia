@@ -146,7 +146,7 @@ targets:
         ENABLE_PREVIEWS: YES
         SUPPORTS_MACCATALYST: NO
         ENABLE_HARDENED_RUNTIME: YES
-        TARGETED_DEVICE_FAMILY[sdk=iphone*]: "1"
+        TARGETED_DEVICE_FAMILY[sdk=iphone*]: "1,2"
       configs:
         Debug:
           # Local Mac builds sign to run locally, so they build without a provisioning profile,
@@ -194,7 +194,7 @@ targets:
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/XeniaCore/Generated/include
         OTHER_SWIFT_FLAGS: -Xcc -fmodule-map-file=$(SRCROOT)/XeniaCore/Generated/include/module.modulemap
         OTHER_LDFLAGS: $(inherited) $(XENIA_CORE_LIB) -framework Security -framework SystemConfiguration
-        TARGETED_DEVICE_FAMILY[sdk=iphone*]: "1"
+        TARGETED_DEVICE_FAMILY[sdk=iphone*]: "1,2"
         APPLICATION_EXTENSION_API_ONLY: YES
       configs:
         Debug:
@@ -242,7 +242,7 @@ targets:
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/XeniaCore/Generated/include
         OTHER_SWIFT_FLAGS: -Xcc -fmodule-map-file=$(SRCROOT)/XeniaCore/Generated/include/module.modulemap
         OTHER_LDFLAGS: $(inherited) $(XENIA_CORE_LIB) -framework Security -framework SystemConfiguration
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         APPLICATION_EXTENSION_API_ONLY: YES
 
   # The share sheet (iPhone): sends text, links, photos, videos and files to a conversation.
@@ -286,7 +286,7 @@ targets:
         SWIFT_INCLUDE_PATHS: $(SRCROOT)/XeniaCore/Generated/include
         OTHER_SWIFT_FLAGS: -Xcc -fmodule-map-file=$(SRCROOT)/XeniaCore/Generated/include/module.modulemap
         OTHER_LDFLAGS: $(inherited) $(XENIA_CORE_LIB) -framework Security -framework SystemConfiguration
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         APPLICATION_EXTENSION_API_ONLY: YES
 
   XeniaTests:
